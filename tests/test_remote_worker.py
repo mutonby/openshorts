@@ -1716,3 +1716,85 @@ def test_the_worker_brings_the_windows_in_or_says_it_could_not(tmp_path, monkeyp
     worker.fetch_windows("j", "c", str(other), [[0.0, 1.0]])
     assert (other / light_source.FAILED_FILE).exists() and light_source.read_plan(str(other)) is None
     assert not (tmp_path / "escape.mp4").exists()
+
+
+STUB_LIGHT_MAIN = r'''
+import json, os, sys, time
+a = sys.argv
+src, out = a[a.index("-i") + 1], a[a.index("-o") + 1]
+assert open(src, "rb").read() == b"light-copy", "light copy not fetched whole"
+assert os.environ.get("LIGHT_SOURCE") == "1", "not told it is a light job"
+os.makedirs(out, exist_ok=True)
+print("LIGHT_WINDOWS_WANTED [[12.0, 38.0]]", flush=True)
+plan = os.path.join(out, ".light.json")
+deadline = time.time() + 20
+while not os.path.exists(plan) and time.time() < deadline:
+    time.sleep(0.1)
+w = json.load(open(plan))["windows"][0]
+print("WINDOW %s %s %s" % (w["start"], w["end"],
+                           open(os.path.join(out, w["file"]), "rb").read().decode()), flush=True)
+json.dump({"shorts": [{"title": "a"}]}, open(os.path.join(out, "V_metadata.json"), "w"))
+open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
+print("CLIP_READY 0 V_clip_1.mp4", flush=True)
+'''
+
+
+def test_end_to_end_a_light_job_on_the_real_worker(api, monkeypatch, tmp_path):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("requests")
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import light_source
+    m = api
+    m._admitting.add("someone-waiting-for-the-gpu")
+    job_id, d = _queued(m)
+    fetched = []
+
+    async def fake_main(jid, cmd, env, tick=None):
+        if "--fetch-windows" in cmd:
+            fetched.append((rw.source_url(cmd), light_source.read_want(d)))
+            win = os.path.join(d, light_source.WINDOW_PREFIX + "0.mp4")
+            open(win, "wb").write(b"window-bytes")
+            light_source.write_plan(d, os.path.join(d, "V.mp4"),
+                                    [{"file": win, "start": 10.0, "end": 40.0}])
+            return 0
+        open(os.path.join(d, "V.mp4"), "wb").write(b"light-copy")
+        open(os.path.join(d, light_source.HANDLE_FILE), "w").write("{}")
+        m._handle_job_line(jid, f"SOURCE_READY {os.path.join(d, 'V.mp4')}")
+        return 0
+    monkeypatch.setattr(m, "_run_main", fake_main)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(m.app, host="127.0.0.1", port=port,
+                                           lifespan="off", log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    host = tmp_path / "workerhost"
+    host.mkdir()
+    (host / "main.py").write_text(STUB_LIGHT_MAIN)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
+    worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
+                              cwd=str(host), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 40
+        job = m.jobs[job_id]
+        while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
+            time.sleep(0.2)
+    finally:
+        worker.terminate()
+        out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
+        server.should_exit = True
+    assert job["status"] == "completed", out + "\n" + "\n".join(map(str, job["logs"]))
+    # The worker asked for the clip's window; this host fetched it once, for
+    # the job's own link, and the worker cut from the very bytes it was sent.
+    assert fetched == [("https://youtu.be/x", [(12.0, 38.0)])]
+    assert "WINDOW 10.0 40.0 window-bytes" in job["logs"]
+    assert open(os.path.join(d, "V_clip_1.mp4"), "rb").read() == b"1" * 70000
+    assert os.listdir(str(host / "output")) == []          # the worker kept nothing
