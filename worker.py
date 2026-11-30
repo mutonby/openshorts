@@ -179,8 +179,9 @@ def link_settled(job_id, fetched=None, now=None):
 def claim_body():
     """What this worker says of itself when it asks for a job. It always
     sends hook recipes (``Uploader.publish_recipes``), so the API may let it
-    skip encoding the hooked-only picture (HOOK_LAZY)."""
-    body = {"worker": NAME, "hook_recipes": True}
+    skip encoding the hooked-only picture (HOOK_LAZY), and it asks for a
+    light job's windows (``fetch_windows``), so it may be sent a light copy."""
+    body = {"worker": NAME, "hook_recipes": True, "light_windows": True}
     if SOURCE_ONLY:
         body["source_only"] = True
     if asks_for_a_link():

@@ -366,9 +366,9 @@ def test_the_worker_asks_for_the_source_alone_only_when_told_to(monkeypatch):
     worker = pytest.importorskip("worker")
     monkeypatch.setattr(worker, "NAME", "w1")
     monkeypatch.setattr(worker, "SOURCE_ONLY", False)
-    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True}
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True}
     monkeypatch.setattr(worker, "SOURCE_ONLY", True)
-    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "source_only": True}
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True}
 
 
 # --- inside the API -----------------------------------------------------------
@@ -757,17 +757,20 @@ def test_a_restarting_worker_can_hand_back_a_job_that_is_still_preparing(api, cl
     assert rw.read_done(d) == -15 and rw.read_stopping(d)
 
 
-@pytest.mark.parametrize("switch", ["", "1"])
-def test_a_light_job_goes_to_the_worker_light_only_when_switched_on(api, monkeypatch, switch):
+@pytest.mark.parametrize("announced,switch,light", [
+    (False, "", False), (True, "", True), (True, "0", False), (False, "1", False)])
+def test_a_light_job_goes_light_only_to_a_worker_that_asks_for_windows(
+        api, monkeypatch, announced, switch, light):
     """A worker build older than light_source.py drops the option and would
-    render the light copy: until REMOTE_LIGHT_SOURCE=1 it gets the whole source."""
+    render the light copy: it gets the whole source. REMOTE_LIGHT_SOURCE=0
+    sends every worker the whole source."""
     m = api
     monkeypatch.setenv("REMOTE_LIGHT_SOURCE", switch)
     job_id, d = _queued(m, enqueue=False)
     m.jobs[job_id]["env"]["LIGHT_SOURCE"] = "1"
     m._running_jobs.add(job_id)
     m._remote_jobs.add(job_id)
-    rw.begin(d, "w1")
+    rw.begin(d, "w1", light_windows=announced)
     seen = {}
 
     async def run_main(job_id, cmd, env, tick=None):
@@ -775,8 +778,15 @@ def test_a_light_job_goes_to_the_worker_light_only_when_switched_on(api, monkeyp
         return 1
     monkeypatch.setattr(m, "_run_main", run_main)
     asyncio.run(m._run_job_remote(job_id, m.jobs[job_id]))
-    assert (seen.get("LIGHT_SOURCE") == "1") is (switch == "1")
+    assert (seen.get("LIGHT_SOURCE") == "1") is light
     assert m.jobs[job_id]["env"]["LIGHT_SOURCE"] == "1"     # a retry here still runs light
+
+
+def test_the_claim_carries_what_the_worker_said(tmp_path):
+    rw.begin(str(tmp_path), "w1", light_windows=True)
+    assert rw.light_windows(str(tmp_path))
+    rw.begin(str(tmp_path), "w1")
+    assert not rw.light_windows(str(tmp_path))
 
 
 def test_a_job_handed_back_while_preparing_does_not_trip_the_breaker(api, monkeypatch):
@@ -1216,9 +1226,9 @@ def test_the_worker_says_it_downloads_only_when_told_to(monkeypatch):
     monkeypatch.setattr(worker, "NAME", "w1")
     monkeypatch.setattr(worker, "SOURCE_ONLY", True)
     monkeypatch.setattr(worker, "DOWNLOADS", False)
-    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "source_only": True}
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True}
     monkeypatch.setattr(worker, "DOWNLOADS", True)
-    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "source_only": True,
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True,
                                    "downloads": True}
 
 

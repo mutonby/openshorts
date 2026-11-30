@@ -5421,12 +5421,14 @@ def _remote_eligible(job_id, priority) -> bool:
     return os.path.exists(_manifest_path(job_id))
 
 
-def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=False):
+def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=False,
+                      light_windows=False):
     """Hand the next eligible queued job to the remote worker, or None.
     ``(job_id, claim)``. Loop thread only: it edits the heap.
     ``source_only``: the worker wants the source alone (it has its own card).
     ``downloads``: it fetches a video link itself (``_worker_link``).
     ``hook_recipes``: it sends hook recipes (remote_worker.adopt_recipe).
+    ``light_windows``: it asks for a light job's windows (light_source.py).
 
     Only while a job is already waiting for a GPU slot: with room on the card
     the job runs here, where it is faster."""
@@ -5465,7 +5467,8 @@ def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=F
         job['run_started'] = time.time()
         _touch_manifest(job_id, started=True)
         claim = remote_worker.begin(job['output_dir'], worker, source_only=source_only,
-                                    downloads=downloads, hook_recipes=hook_recipes)
+                                    downloads=downloads, hook_recipes=hook_recipes,
+                                    light_windows=light_windows)
         print(f"🛰️ Job {job_id} goes to the remote worker {str(worker)[:40]!r}.")
         asyncio.create_task(run_job_wrapper(job_id))
         return job_id, claim
@@ -5503,11 +5506,13 @@ def _worker_link(output_dir, cmd, env):
     return link
 
 
-def _remote_light_source() -> bool:
-    """Light-source jobs go to the remote worker only once every worker runs
-    a build that knows the option (``REMOTE_LIGHT_SOURCE=1``): an older one
-    would render from the light copy. Until then they get the whole source."""
-    return os.environ.get("REMOTE_LIGHT_SOURCE", "").strip() == "1"
+def _remote_light_source(output_dir) -> bool:
+    """A light-source job stays light on the remote worker only when the
+    worker holding it said it asks for the windows (an older build drops the
+    option and would render the light copy as the source), and while
+    ``REMOTE_LIGHT_SOURCE`` is not ``0``. Otherwise it gets the whole source."""
+    return (os.environ.get("REMOTE_LIGHT_SOURCE", "1").strip() != "0"
+            and remote_worker.light_windows(output_dir))
 
 
 async def _run_job_remote(job_id, job_data):
@@ -5527,7 +5532,7 @@ async def _run_job_remote(job_id, job_data):
     try:
         parsed = remote_worker.worker_args(cmd)
         env = dict(job_data['env'])
-        if not _remote_light_source():
+        if not _remote_light_source(output_dir):
             # A worker older than light_source.py drops the option and
             # renders the light copy as if it were the source.
             env.pop("LIGHT_SOURCE", None)
@@ -5724,7 +5729,8 @@ async def worker_claim(request: Request):
     claimed = _claim_remote_job(str(body.get("worker") or "worker"),
                                 source_only=body.get("source_only") is True,
                                 downloads=body.get("downloads") is True,
-                                hook_recipes=body.get("hook_recipes") is True)
+                                hook_recipes=body.get("hook_recipes") is True,
+                                light_windows=body.get("light_windows") is True)
     if claimed is None:
         return JSONResponse({"job_id": None})
     return {"job_id": claimed[0], "claim": claimed[1]}

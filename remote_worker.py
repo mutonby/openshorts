@@ -246,20 +246,26 @@ def _inside(job_dir, rel):
 
 # --- The claim --------------------------------------------------------------
 
-def begin(job_dir, worker, source_only=False, downloads=False, hook_recipes=False):
+def begin(job_dir, worker, source_only=False, downloads=False, hook_recipes=False,
+          light_windows=False):
     """Claim the job for ``worker``: a fresh claim id, state ``preparing``.
     ``source_only``: the worker asked for the source alone (it has a card of
     its own), so this host prepares no transcript and no scenes for it.
     ``downloads``: the worker fetches a video link itself, with the accounts
     its operator gave it, when this host has no copy to send.
     ``hook_recipes``: the worker sends the hook's recipe instead of encoding
-    the hooked-only picture (see ``adopt_recipe``)."""
+    the hooked-only picture (see ``adopt_recipe``).
+    ``light_windows``: the worker renders a light copy by asking this host for
+    the clips' full-quality windows (light_source.py). An older worker says
+    nothing and would render the light copy itself, so it gets the whole
+    source."""
     clear(job_dir)
     claim = secrets.token_hex(16)
     write_json_atomic(os.path.join(job_dir, CLAIM_FILE), {
         "claim": claim, "worker": str(worker or "")[:64], "state": PREPARING,
         "source_only": source_only is True, "downloads": downloads is True,
-        "hook_recipes": hook_recipes is True, "claimed_at": time.time()})
+        "hook_recipes": hook_recipes is True, "light_windows": light_windows is True,
+        "claimed_at": time.time()})
     touch_seen(job_dir)
     return claim
 
@@ -267,6 +273,11 @@ def begin(job_dir, worker, source_only=False, downloads=False, hook_recipes=Fals
 def downloads(job_dir):
     """Whether the worker that holds the job fetches links itself."""
     return (read(job_dir) or {}).get("downloads") is True
+
+
+def light_windows(job_dir):
+    """Whether the worker that holds the job asks for a light job's windows."""
+    return (read(job_dir) or {}).get("light_windows") is True
 
 
 def hook_recipes(job_dir):
