@@ -49,6 +49,7 @@ import learning
 import livestream
 import clean_twin
 import watermarked
+import light_source
 import media_auth
 import remote_worker
 import source_cache
@@ -2808,6 +2809,7 @@ def _register_resumed(picked) -> int:
                         and remote_worker.allowed_option(key, value)})
         partial = m.get("partial")
         _apply_source_cut(env, partial)
+        _apply_light_source(env, bool(m.get("watermark")), partial)
         if m.get("source_cap_minutes"):
             env["SOURCE_CAP_MINUTES"] = str(m["source_cap_minutes"])
         else:
@@ -3498,6 +3500,17 @@ def _apply_brake_clips(job, cap=None, log=BRAKE_CLIPS_LOG):
     logs = job.get('logs')
     if logs is not None:
         logs.append(log.format(n=cap))
+
+
+def _apply_light_source(env, free, partial):
+    """A free job downloads a light copy and only the clips' windows in full
+    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. Never a job
+    that picked a stretch of its source. A remote worker is never told (not a
+    job option): a job it renders gets the whole source as before."""
+    if free and not partial and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1":
+        env["LIGHT_SOURCE"] = "1"
+    else:
+        env.pop("LIGHT_SOURCE", None)
 
 
 def _cap_clips_at_dispatch(job, priority):
@@ -5862,6 +5875,13 @@ async def _run_job_remote(job_id, job_data):
             options["CLIP_EXACT_RANGE"] = "1"
             options.pop("MAX_SOURCE_MINUTES", None)
             options.pop("SOURCE_CAP_MINUTES", None)
+        # A light copy was prepared (light_source.py): the worker renders from
+        # it and asks this host for the clips' windows. Never told otherwise,
+        # nor when it fetches the link itself (it downloads the whole source).
+        if link is None and os.path.isfile(os.path.join(output_dir, light_source.HANDLE_FILE)):
+            options["LIGHT_SOURCE"] = "1"
+        else:
+            options.pop("LIGHT_SOURCE", None)
         # A worker that sends hook recipes skips the hooked-only picture like
         # this host does: the editor's first ask encodes it here from the
         # recipe, which remote_worker.adopt_recipe has read as numbers. One
@@ -6092,6 +6112,95 @@ async def worker_source(job_id: str, request: Request):
     remote_worker.touch_seen(job_dir)
     return StreamingResponse(_source_chunks(real, job_dir), media_type="application/octet-stream",
                              headers={"Content-Length": str(os.path.getsize(real))})
+
+
+def _window_fetch_state(job_dir):
+    try:
+        with open(os.path.join(job_dir, light_source.FETCH_FILE)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _set_window_fetch_state(job_dir, state):
+    write_json_atomic(os.path.join(job_dir, light_source.FETCH_FILE),
+                      {"state": state, "at": time.time()})
+
+
+async def _fetch_windows_for_worker(job_id, job_dir):
+    """``main.py --fetch-windows`` for a worker's light job: this host's routes
+    and the extraction it kept (light_source.HANDLE_FILE). Its PROXY_ROUTE
+    line lands in the job like the download's, windows' bytes included."""
+    ok = False
+    try:
+        job = jobs.get(job_id) or {}
+        url = remote_worker.source_url(job.get('cmd') or [])
+        if url:
+            env = dict(job.get('env') or child_env())
+            if await _paid_proxy_budget_exceeded():
+                env.pop("PROXY_URL", None)
+            cmd = [sys.executable, "-u", "main.py", "--fetch-windows", "-u", url, "-o", job_dir]
+            ok = await _run_main(job_id, cmd, env) == 0
+    except Exception as e:
+        print(f"⚠️ Windows for the worker of {job_id} not fetched: {type(e).__name__}: {e}")
+    ok = ok and light_source.read_plan(job_dir) is not None
+    _set_window_fetch_state(job_dir, "ready" if ok else "failed")
+
+
+@app.post("/internal/worker/jobs/{job_id}/windows")
+async def worker_windows_ask(job_id: str, request: Request):
+    """A worker's light job asks for the full-quality windows around its
+    clips (numbers only). Fetched once, here, through this host's routes."""
+    job_dir, data = _worker_job(request, job_id)
+    if (data.get("state") != remote_worker.READY or data.get("link")
+            or not os.path.isfile(os.path.join(job_dir, light_source.HANDLE_FILE))):
+        raise HTTPException(status_code=404, detail="Not found")
+    body = await _worker_body(request)
+    spans = light_source.valid_spans(body.get("spans"))
+    if spans is None:
+        raise HTTPException(status_code=400, detail="Bad windows")
+    remote_worker.touch_seen(job_dir)
+    state = _window_fetch_state(job_dir).get("state")
+    if state in ("running", "ready"):
+        return {"state": state}
+    light_source.write_want(job_dir, spans)
+    _set_window_fetch_state(job_dir, "running")
+    asyncio.create_task(_fetch_windows_for_worker(job_id, job_dir))
+    return {"state": "running"}
+
+
+@app.get("/internal/worker/jobs/{job_id}/windows")
+async def worker_windows_state(job_id: str, request: Request):
+    job_dir, data = _worker_job(request, job_id)
+    remote_worker.touch_seen(job_dir)
+    state = _window_fetch_state(job_dir).get("state") or "none"
+    if state != "ready":
+        return {"state": state}
+    plan = light_source.read_plan(job_dir)
+    if plan is None:
+        return {"state": "failed"}
+    out = []
+    for w in plan["windows"].windows:
+        try:
+            size = os.path.getsize(os.path.join(job_dir, w["file"]))
+        except OSError:
+            return {"state": "failed"}
+        out.append({"file": w["file"], "start": w["start"], "end": w["end"], "size": size})
+    return {"state": "ready", "source": plan["source"], "windows": out}
+
+
+@app.get("/internal/worker/jobs/{job_id}/windows/{name}")
+async def worker_window_file(job_id: str, name: str, request: Request):
+    job_dir, data = _worker_job(request, job_id)
+    plan = light_source.read_plan(job_dir) if data.get("state") == remote_worker.READY else None
+    names = {w["file"] for w in plan["windows"].windows} if plan else set()
+    path = os.path.join(job_dir, name)
+    if name not in names or os.path.islink(path) or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Not found")
+    remote_worker.touch_seen(job_dir)
+    return StreamingResponse(_source_chunks(path, job_dir), media_type="application/octet-stream",
+                             headers={"Content-Length": str(os.path.getsize(path))})
 
 
 # Each chunk is one hop through the event loop: big chunks keep the cost of
@@ -7156,6 +7265,7 @@ async def process_endpoint(
         env["WATERMARK"] = "1"
         env["CLEAN_LAZY"] = "1"
     _apply_rate_cap(env)
+    _apply_light_source(env, user_plan == "free", partial)
 
     # Absolute-URL base for the webhook payload: explicit env wins (the API may
     # sit behind a proxy whose forwarded headers we can't trust), else what the
@@ -9578,7 +9688,12 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     "The source video is no longer on the server, so segments "
                     "must stay within the original clip range."))
 
-    source_segments = _span_segments(segments, span) if not fast else segments
+    render_source, render_segments = source_path, _span_segments(segments, span) if not fast else segments
+    if not fast and not span:
+        light = _light_edit_source(req.job_id, data, segments)
+        if light is not None:
+            render_source, render_segments = light
+
     total = recut.total_duration(segments)
     rerender_minutes = _cloud_config.EDITOR_ACTION_MINUTES if BILLING_ENABLED else 0
     reservation_id = await reserve_managed_action(
@@ -9613,7 +9728,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                 reframe=False, captions_transcript=v_transcript,
                 captioner=_recut_captioner(clip), text_overlay=text_overlay, picture_layers=picture_layers)
         return recut.perform_recut(
-            input_path=source_path, segments=source_segments,
+            input_path=render_source, segments=render_segments,
             output_dir=output_dir, clean_name=clean_name,
             reframe=True, output_format=data.get('output_format', 'auto'),
             force_strategy=force_strategy,
@@ -9997,6 +10112,27 @@ class ReframeRequest(BaseModel):
     reapply_captions: bool = True
 
 
+LIGHT_EDIT_OUTSIDE = ("This free clip keeps the full-quality video only around each "
+                      "clip, so the edit has to stay close to the clip's own range.")
+
+
+def _light_edit_source(job_id, data, segments):
+    """For a light-source job (light_source.py; the file on disk is a small
+    copy): the full-quality window holding every segment and the segments
+    rebased onto it. None for any other job. A light job whose segments leave
+    the windows gets a 409: rendering from the light copy would be blurry."""
+    if not (data or {}).get('light_source'):
+        return None
+    plan = light_source.read_plan(os.path.join(OUTPUT_DIR, job_id))
+    if plan is not None and segments:
+        found = plan["windows"].locate(min(s['start'] for s in segments),
+                                       max(s['end'] for s in segments))
+        if found is not None:
+            path, offset = found
+            return path, recut.rebase_segments(segments, offset)
+    raise HTTPException(status_code=409, detail=LIGHT_EDIT_OUTSIDE)
+
+
 def _clip_scene_workfile(source_path, segments, output_dir, token):
     """Cut the clip out of the source so scenes can be detected on it.
 
@@ -10059,6 +10195,10 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
             status_code=409,
             detail="The source video is no longer on the server, so the "
                    "framing of this clip can no longer be changed.")
+    scene_source, scene_segments = source_path, source_segments
+    light = _light_edit_source(job_id, data, segments) if not span else None
+    if light is not None:
+        scene_source, scene_segments = light
 
     def build():
         import cv2
@@ -10072,7 +10212,7 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
         work_token = f"{clip_index}_{uuid.uuid4().hex[:8]}"
         preview_name = f"temp_preview_{clip_index}.mp4"
         preview_path = os.path.join(output_dir, preview_name)
-        work_path = _clip_scene_workfile(source_path, source_segments, output_dir, work_token)
+        work_path = _clip_scene_workfile(scene_source, scene_segments, output_dir, work_token)
         cap = None
         try:
             scenes, fps = m.detect_scenes(work_path)
@@ -10300,9 +10440,14 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     clean_name = f"{base_name}_clip_{req.clip_index + 1}.mp4"
     text_overlay = _recut_text_overlay(clip, data)
 
+    render_source, render_segments = source_path, source_segments
+    light = _light_edit_source(req.job_id, data, segments) if not span else None
+    if light is not None:
+        render_source, render_segments = light
+
     def run():
         return recut.perform_recut(
-            input_path=source_path, segments=source_segments,
+            input_path=render_source, segments=render_segments,
             output_dir=output_dir, clean_name=clean_name,
             reframe=True, output_format=data.get('output_format', 'auto'),
             force_strategy=force_strategy,

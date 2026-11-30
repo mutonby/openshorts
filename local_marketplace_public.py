@@ -148,6 +148,22 @@ def campaign_view(value):
         "available_budget_cents": available(value)}
 
 
+def campaign_available(value):
+    if not value.get("public") or value.get("status") != "open":
+        return False
+    if value.get("reward_policy"):
+        from local_campaign_rewards import campaign_state, policy
+        try:
+            rules = policy(value)
+            if campaign_state(value) != "open":
+                return False
+            if rules.mode == "cpm":
+                return available(value) > 0
+        except (HTTPException, ValueError):
+            return False
+    return available(value) >= value["reward_cents"]
+
+
 def build_public_router(output_dir, *, gateway_factory=None):
     from local_marketplace import Submission, canonical_post, post_key, public_url
     router = APIRouter(prefix="/api/marketplace")
@@ -161,7 +177,7 @@ def build_public_router(output_dir, *, gateway_factory=None):
         public_request(output_dir(), request)
         response.headers["Cache-Control"] = "no-store"
         campaigns = [campaign_view(value) for value in state().all("campaigns", None)
-            if value.get("public") and value["status"] == "open" and available(value) >= value["reward_cents"]
+            if campaign_available(value)
             and value.get("payment_key_fingerprint") == fingerprint(key(output_dir()) or "")]
         return {"campaigns": campaigns, "capabilities": {"enabled": True, "payouts_configured": configured(output_dir()),
             "native_enabled": settings(output_dir())["native_enabled"],

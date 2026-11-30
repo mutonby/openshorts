@@ -50,7 +50,7 @@ def make_clip(setup):
         {"clip_index": 0, "video_url": f"/videos/{job_id}/subtitled_0_clip_1.mp4", "title": "Clip"}, now=now)
 
 
-def make_post(setup, baseline=0):
+def make_post(setup, baseline=0, time_method="provider_reported"):
     rewards, store, creator, _, now = setup
     clip = make_clip(setup)
     request = rewards.request_post(creator["id"], native.PostRequest(request_id=uuid4(), clip_id=clip["id"],
@@ -58,7 +58,7 @@ def make_post(setup, baseline=0):
     request.update(status="publishing", provider_request_id="provider_request")
     store.put("campaign_post_requests", request["id"], request)
     return rewards.register_post(request["id"], {"post_id": "lmnopqrstuv", "post_url": "https://youtube.com/shorts/lmnopqrstuv",
-        "published_at": native.iso(now), "baseline_views": baseline}, now=now)
+        "published_at": native.iso(now), "baseline_views": baseline, "publication_time_method": time_method}, now=now)
 
 
 def observation(setup, views, *, method="owner_reviewed", event_id=None, **kwargs):
@@ -561,3 +561,47 @@ def test_key_rotation_cancels_queued_native_creations(setup, monkeypatch, kind):
         connect_profile=fail, enabled=lambda: True)
     asyncio.run(runner.tick())
     assert store.get(collection, request["id"])["status"] == "cancelled"
+
+
+def test_hidden_campaign_stops_creator_post_requests(setup):
+    rewards, store, creator, campaign, now = setup
+    clip = make_clip(setup)
+    campaign["public"] = False
+    store.put("campaigns", campaign["id"], campaign)
+    with pytest.raises(HTTPException):
+        rewards.request_post(creator["id"], native.PostRequest(request_id=uuid4(), clip_id=clip["id"],
+            platform="youtube", organic_rules_acknowledged=True), now=now)
+
+
+@pytest.mark.parametrize("kind", ["clip", "post"])
+def test_hidden_campaign_cancels_queued_native_creations(setup, kind):
+    rewards, store, creator, campaign, now = setup
+    if kind == "clip":
+        request = rewards.request_clip(creator["id"], campaign["id"], clip_body(), now=now)
+        collection = "campaign_clip_requests"
+    else:
+        clip = make_clip(setup)
+        request = rewards.request_post(creator["id"], native.PostRequest(request_id=uuid4(), clip_id=clip["id"],
+            platform="youtube", organic_rules_acknowledged=True), now=now)
+        collection = "campaign_post_requests"
+        profile = "creator_"+creator["id"]
+        store.put("campaign_social_profiles", native.digest("profile", profile), {"creator_id": creator["id"], "profile_id": profile})
+    campaign["public"] = False
+    store.put("campaigns", campaign["id"], campaign)
+    async def fail(*args):
+        raise AssertionError("Hidden public campaigns cannot create native work")
+    asyncio.run(native.Runner(rewards, submit=fail, job_status=fail, publish=fail, post_status=fail,
+        connect_profile=fail, enabled=lambda: True).tick())
+    assert store.get(collection, request["id"])["status"] == "cancelled"
+
+
+def test_publication_timestamp_method_is_bounded_and_transparent(setup):
+    rewards, store, _, _, now = setup
+    post = make_post(setup, time_method="first_public_confirmation")
+    assert native._public_record(post, "posts")["publication_time_method"] == "first_public_confirmation"
+    request = store.get("campaign_post_requests", post["request_id"])
+    result = {"post_id": "zzzzzzzzzzz", "post_url": "https://youtube.com/shorts/zzzzzzzzzzz", "published_at": native.iso(now)}
+    with pytest.raises(ValueError):
+        rewards.register_post(request["id"], {**result, "publication_time_method": "arbitrary"}, now=now)
+    with pytest.raises(HTTPException):
+        rewards.register_post(request["id"], result, now=now)

@@ -171,8 +171,9 @@ quality parity.
 
 Keep the owner API private. Build the ordinary dashboard, then run a separate
 `marketplace_public_service:app` process against the same output directory and
-private state. `Dockerfile.marketplace` provides a loopback-only default on port
-11438; set `OPENSHORTS_OUTPUT_DIR` and `PUBLIC_DASHBOARD_DIR` for mounted data.
+private state. `Dockerfile.marketplace` compiles and includes the dashboard and
+provides a loopback-only default on port 11438. Set `OPENSHORTS_OUTPUT_DIR` for
+mounted project data; `PUBLIC_DASHBOARD_DIR` can override the bundled website.
 Use the same OS user and output path as the owner process so both see the same
 private database. Expose only this separate service through the chosen HTTPS
 origin. The service injects a public-mode marker that selects the creator portal

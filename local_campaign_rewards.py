@@ -218,7 +218,7 @@ class Rewards:
             creator = Store.read(connection, "creators", creator_id)
             if not creator or creator.get("disabled") or not campaign or not campaign.get("public"):
                 raise HTTPException(404, "Campaign not found")
-            if campaign_state(campaign, current, output_dir=self.output_dir(), connection=connection) != "open":
+            if not campaign.get("public") or campaign_state(campaign, current, output_dir=self.output_dir(), connection=connection) != "open":
                 raise HTTPException(409, "The campaign is not accepting new clips")
             rules = policy(campaign)
             requests = [json.loads(row[0]) for row in connection.execute("SELECT data FROM records WHERE collection='campaign_clip_requests'")]
@@ -288,7 +288,7 @@ class Rewards:
             if not creator or creator.get("disabled") or not clip or clip["creator_id"] != creator_id:
                 raise HTTPException(404, "Campaign clip not found")
             campaign = Store.read(connection, "campaigns", clip["campaign_id"])
-            if campaign_state(campaign, current, output_dir=self.output_dir(), connection=connection) != "open":
+            if not campaign.get("public") or campaign_state(campaign, current, output_dir=self.output_dir(), connection=connection) != "open":
                 raise HTTPException(409, "The campaign is not accepting posts")
             rules = policy(campaign)
             if body.platform not in campaign["platforms"] or (rules.ends_at and scheduled_at >= utc(rules.ends_at)):
@@ -317,6 +317,9 @@ class Rewards:
         from local_marketplace import canonical_post, post_key
         current = utc(now)
         published = utc(result["published_at"])
+        time_method = result.get("publication_time_method", "provider_reported")
+        if time_method not in ("provider_reported", "first_public_confirmation"):
+            raise ValueError("Invalid publication timestamp method")
         if published > current + timedelta(minutes=2):
             raise ValueError("The provider returned a future publication timestamp")
         with self.store.transaction() as connection:
@@ -330,6 +333,8 @@ class Rewards:
                 raise HTTPException(409, "The posted clip does not belong to this campaign")
             url = canonical_post(result["post_url"], request["platform"])
             native_id = digest("native", request["platform"], result["post_id"])
+            if request.get("tracked_post_id") and request["tracked_post_id"] != native_id:
+                raise HTTPException(409, "This request already registered a different provider post")
             existing = Store.read(connection, "campaign_native_posts", native_id)
             if existing:
                 if existing["request_id"] != request_id:
@@ -345,6 +350,7 @@ class Rewards:
                 "clip_id": clip["id"], "job_id": clip["job_id"], "clip_index": clip["clip_index"],
                 "provider_request_id": request.get("provider_request_id"), "provider_post_id": str(result["post_id"]),
                 "platform": request["platform"], "post_url": url, "published_at": iso(published), "registered_at": iso(current),
+                "publication_time_method": time_method,
                 "currency": campaign["currency"],
                 "tracking_ends_at": iso(min(published + timedelta(days=rules.tracking_days), utc(rules.ends_at)) if rules.ends_at else published + timedelta(days=rules.tracking_days)),
                 "baseline_views": baseline, "latest_views": baseline, "eligible_views": 0, "accrued_cents": 0,
@@ -628,7 +634,7 @@ class Runner:
                         continue
                     campaign = Store.read(connection, "campaigns", entry["campaign_id"])
                     creator = Store.read(connection, "creators", entry["creator_id"])
-                    if not creator or creator.get("disabled") or campaign_state(campaign, output_dir=self.rewards.output_dir(), connection=connection) != "open":
+                    if not creator or creator.get("disabled") or not campaign.get("public") or campaign_state(campaign, output_dir=self.rewards.output_dir(), connection=connection) != "open":
                         entry.update(status="cancelled", message="The campaign or creator is no longer eligible")
                         Store.write(connection, "campaign_clip_requests", entry["id"], entry)
                         continue
@@ -721,7 +727,7 @@ class Runner:
                     creator = Store.read(connection, "creators", entry["creator_id"])
                     clip = Store.read(connection, "campaign_clips", entry["clip_id"])
                     social = Store.read(connection, "campaign_social_profiles", digest("profile", "creator_" + entry["creator_id"]))
-                    if not creator or creator.get("disabled") or campaign_state(campaign, output_dir=self.rewards.output_dir(), connection=connection) != "open":
+                    if not creator or creator.get("disabled") or not campaign.get("public") or campaign_state(campaign, output_dir=self.rewards.output_dir(), connection=connection) != "open":
                         entry.update(status="cancelled", message="The campaign or creator is no longer eligible")
                         Store.write(connection, "campaign_post_requests", entry["id"], entry)
                         continue
@@ -822,7 +828,7 @@ def _public_record(value, kind):
         "clip_requests": ("id", "campaign_id", "source_start", "source_end", "status", "created_at", "message", "clip_ids", "currency"),
         "clips": ("id", "campaign_id", "title", "currency", "created_at", "video_url"),
         "post_requests": ("id", "campaign_id", "clip_id", "platform", "title", "caption", "scheduled_at", "scheduled_requested", "status", "created_at", "message", "tracked_post_id", "currency"),
-        "posts": ("id", "campaign_id", "clip_id", "platform", "post_url", "published_at", "tracking_ends_at", "baseline_views", "latest_views", "eligible_views", "accrued_cents", "eligibility", "status", "public", "review_note", "currency", "observation_method", "paid_views_detected"),
+        "posts": ("id", "campaign_id", "clip_id", "platform", "post_url", "published_at", "publication_time_method", "tracking_ends_at", "baseline_views", "latest_views", "eligible_views", "accrued_cents", "eligibility", "status", "public", "review_note", "currency", "observation_method", "paid_views_detected"),
         "social_connection": ("id", "status", "message", "url", "created_at"),
     }[kind]
     return {name: value[name] for name in fields if name in value}

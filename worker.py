@@ -25,6 +25,7 @@ from collections import deque
 
 import requests
 
+import light_source
 import remote_worker
 import yt_account
 
@@ -218,6 +219,71 @@ def fetch_source(job_id, claim, target, size):
             f.write(chunk)
     if size is not None and got != int(size):
         raise RuntimeError(f"source: {got} bytes, expected {size}")
+
+
+WINDOWS_TIMEOUT = float(os.environ.get("WORKER_WINDOWS_TIMEOUT", "900") or 900)
+
+
+def fetch_windows(job_id, claim, out_dir, spans):
+    """A light job's main.py asked for full-quality windows (light_source.py):
+    the API host fetches them with its own routes and this worker downloads
+    them into ``out_dir``. The plan file goes last, it is what main.py waits
+    for; anything that goes wrong leaves FAILED_FILE instead, and main.py
+    hands the job back."""
+    try:
+        spans = light_source.valid_spans(spans)
+        if spans is None:
+            raise RuntimeError("windows refused")
+        r = _call("POST", f"/internal/worker/jobs/{job_id}/windows", claim,
+                  json={"spans": [[a, b] for a, b in spans]})
+        if r.status_code != 200:
+            raise RuntimeError(f"windows: HTTP {r.status_code}")
+        deadline = time.time() + WINDOWS_TIMEOUT
+        body = {}
+        while True:
+            if _stop.is_set():
+                raise Stopping("worker stopping")
+            r = _call("GET", f"/internal/worker/jobs/{job_id}/windows", claim)
+            body = r.json() if r.status_code == 200 else {}
+            if body.get("state") == "ready":
+                break
+            if body.get("state") != "running" or time.time() > deadline:
+                raise RuntimeError(f"windows: {body.get('state') or r.status_code}")
+            time.sleep(2)
+        got = []
+        for w in body.get("windows") or []:
+            name = w.get("file") if isinstance(w, dict) else None
+            if (not isinstance(name, str) or not name.startswith(light_source.WINDOW_PREFIX)
+                    or os.path.basename(name) != name or "/" in name):
+                raise RuntimeError("window name refused")
+            size = int(w.get("size") or 0)
+            if not 0 < size <= MAX_SOURCE_BYTES:
+                raise RuntimeError("window size refused")
+            target = os.path.join(out_dir, name)
+            r = _call("GET", f"/internal/worker/jobs/{job_id}/windows/{name}", claim,
+                      stream=True, timeout=120)
+            if r.status_code != 200:
+                raise RuntimeError(f"window: HTTP {r.status_code}")
+            n = 0
+            with open(target, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    n += len(chunk)
+                    if n > size:
+                        raise RuntimeError("window: larger than announced")
+                    f.write(chunk)
+            if n != size:
+                raise RuntimeError(f"window: {n} bytes, expected {size}")
+            got.append({"file": target, "start": float(w["start"]), "end": float(w["end"])})
+        if not got:
+            raise RuntimeError("no windows")
+        light_source.write_plan(out_dir, body.get("source") or "source.mp4", got)
+        log(f"{job_id}: {len(got)} full-quality window(s) in")
+    except Exception as e:
+        log(f"{job_id}: windows not fetched ({type(e).__name__}: {e})")
+        try:
+            open(os.path.join(out_dir, light_source.FAILED_FILE), "w").close()
+        except OSError:
+            pass
 
 
 def fetch_transcript(job_id, claim, out_dir):
@@ -421,6 +487,7 @@ def run_job(job_id, claim):
         uploader = Uploader(job_id, claim, out_dir, skip=[source] if source else [])
         pending, lock = [], threading.Lock()
         fetched = threading.Event()      # main.py has the source on disk
+        light_lost = threading.Event()   # its light windows could not be had
 
         def reader():
             for raw in iter(proc.stdout.readline, b""):
@@ -431,6 +498,15 @@ def run_job(job_id, claim):
                     fetched.set()        # printed once the download is over
                     if link:
                         link_settled(job_id, True)
+                if line.startswith("LIGHT_WINDOWS_WANTED "):
+                    try:
+                        spans = json.loads(line.split(" ", 1)[1])
+                    except ValueError:
+                        spans = None
+                    threading.Thread(target=fetch_windows,
+                                     args=(job_id, claim, out_dir, spans), daemon=True).start()
+                if line.startswith("LIGHT_WINDOWS_UNAVAILABLE"):
+                    light_lost.set()
                 if line.startswith("CLIP_READY "):
                     # The API serves a clip as soon as it hears this line: the
                     # file and the metadata that lists it go first.
@@ -476,14 +552,19 @@ def run_job(job_id, claim):
         # video needs another route) is no failure of the worker: the API
         # host is told so and runs the job with its own routes.
         no_source = bool(link) and proc.returncode != 0 and not fetched.is_set()
-        if no_source:
+        # A light job whose windows could not be had goes back the same way:
+        # the API host runs it with the whole source.
+        no_source = no_source or (proc.returncode != 0 and light_lost.is_set())
+        if no_source and link:
             link_settled(job_id, False)
         if not no_source:
             uploader.send_all()
         flush()
         _call("POST", f"/internal/worker/jobs/{job_id}/done", claim,
               json={"returncode": int(proc.returncode), "no_source": no_source})
-        log(f"{job_id}: " + ("the source could not be fetched here, handed back"
+        log(f"{job_id}: " + (("the light windows could not be had, handed back"
+                              if light_lost.is_set() and not link else
+                              "the source could not be fetched here, handed back")
                              if no_source else f"done (exit {proc.returncode})"))
     except Gone:
         log(f"{job_id}: no longer ours, dropped")

@@ -86,6 +86,31 @@ while other hosts keep answering. When `YOUTUBE_COOKIES` is set it also checks
 the ytcfg `LOGGED_IN` marker and alerts on the first probe that says the session
 is gone (`cloud/alerts.py`).
 
+## Static proxies' fair-usage cap (`cloud/static_proxy_budget.py`)
+
+The static ISP plan is "unlimited" with a fair-usage threshold per subscription
+period: past it the plan drops to one connection per IP and every CONNECT gets
+`429 Too Many Requests` until the subscription is renewed. That is not a
+balance problem and not one site: `alerts._looks_like_static_cap` tells it
+apart from the credit/auth signatures, the job alert says to renew, and the
+watcher pages on the first probe that sees it (no second strike).
+
+The provider has no usage API for this product, so the count is ours: every
+download attempt that went out through a static exit carries `"static": true`
+in its `proxy_usage` detail, and the watcher sums those bytes since the period
+started. `STATIC_PROXY_PERIOD_GB` (0 = off) is the figure of *that count* at
+which the urgent warning goes out, with a non-urgent heads-up at 80 %. The
+count misses what never reaches the ledger (early audio track, extraction
+requests, free tools), so it reads lower than the provider's dashboard: keep
+the setting well below the provider's threshold.
+
+The period start lives in `output/.static-proxy-period.json`
+(`STATIC_PROXY_PERIOD_START` seeds a host without one). The watcher restarts it
+when the statics answer again after a cap its probe saw (a renewal is what
+lifts it). After renewing before the cap was hit, restart it by hand:
+`python -m cloud.static_proxy_budget reset` in the API container (without
+arguments it prints the current state).
+
 ## The account's request budget (`yt_account.py`)
 
 Every probe and every download that sends `YOUTUBE_COOKIES` spends the same
@@ -268,3 +293,37 @@ empty; Cloud points it at `output/.source_cache`) a video is asked for once:
 - Public video files keyed by id, no user or job attached. What is read back
   is data: the title becomes a file name only through `source_cache.sanitize`
   and a basename. Fail-open: any error is a miss and the job downloads.
+
+## Light source for free jobs (`light_source.py`, `FREE_LIGHT_SOURCE=1`)
+
+Free jobs are nearly all of the download traffic, and each fetched its whole
+source at up to 1080p to deliver a few clips of under a minute. With
+`FREE_LIGHT_SOURCE=1` the API sets `LIGHT_SOURCE=1` on a free YouTube job
+(never one that picked a stretch of its source) and main.py:
+
+1. downloads a light copy (`LIGHT_SOURCE_HEIGHT`, 360p, plus the usual m4a
+   audio) through the usual routes. It is the job's `source_video`: the
+   transcript, Gemini's pick, the vision pass, scene probabilities, billing
+   and the editor's preview all read it as they read the whole file;
+2. once the clips are picked, fetches a window around each
+   (`LIGHT_WINDOW_PAD` seconds each side, near windows merged) in full
+   quality: byte ranges of the DASH video stream located with its own segment
+   index (`sidx`), through the same exit and from the same extraction as the
+   light copy (or the probe's kept extraction for a cached light copy), so no
+   account request is spent. The per-GB proxy stays at 720p;
+3. muxes each window with its stretch of the light copy's audio and cuts every
+   clip from its window. The layout choice and the burned-subtitle check
+   sample their frames from the windows (12 at 1024px), not from the light
+   copy.
+
+The windows' bytes are a `light-windows` attempt in `PROXY_ROUTE` (with
+`static`, so the statics' budget counts them). Whatever fails (no index, a
+dead link, a short read) falls back to the whole download: a job never fails
+because of this. A whole copy already in the download cache wins over a light
+one. Light copies live in their own subdirectory of the cache
+(`source_cache.fetch_light`/`store_light`, a quarter of the size cap) and are
+never taken for a whole source.
+
+The editor cuts a light job's edits from the window holding them
+(`app._light_edit_source`); an edit that leaves the windows gets a 409.
+Remote workers: see docs/architecture/remote-worker.md ("Light-source jobs").

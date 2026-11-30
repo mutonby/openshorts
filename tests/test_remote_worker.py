@@ -1605,3 +1605,196 @@ def test_the_worker_sends_its_recipes_under_plain_names(tmp_path, monkeypatch):
     assert sent == [f"hookrecipe_{HOOKED}.png", f"hookrecipe_{HOOKED}.json"]
     assert os.path.exists(os.path.join(d, ".hookrecipe_hooked_2_V_clip_2.mp4.png"))
     assert worker.claim_body()["hook_recipes"] is True
+
+
+# --- light-source jobs (light_source.py) ------------------------------------------
+
+def test_the_light_option_travels_and_the_url_is_read_back():
+    assert rw.allowed_option("LIGHT_SOURCE", "1")
+    assert rw.source_url(["python", "-u", "main.py", "-u", "https://youtu.be/x", "-o", "d"]) \
+        == "https://youtu.be/x"
+    assert rw.source_url(["python", "-u", "main.py", "-i", "a.mp4"]) is None
+
+
+def _light_ready(m, d):
+    import light_source
+    src = os.path.join(d, "V.mp4")
+    open(src, "wb").write(b"light-copy")
+    open(os.path.join(d, light_source.HANDLE_FILE), "w").write("{}")
+    rw.set_ready(d, src, [], {"WATERMARK": "1", "LIGHT_SOURCE": "1"})
+    return src
+
+
+def test_windows_are_asked_for_fetched_here_and_served(api, client, monkeypatch):
+    import light_source
+    job_id, d = _queued(api, enqueue=False)
+    claim = rw.begin(d, "w1")
+    h = dict(AUTH, **{"X-Worker-Claim": claim})
+    url = f"/internal/worker/jobs/{job_id}/windows"
+    assert client.post(url, headers=h, json={"spans": [[1, 2]]}).status_code == 404  # not ready
+    _light_ready(api, d)
+    for bad in ([], [[5, 1]], [["a", 2]], [[0, 1]] * 61, "x", [[True, 2]]):
+        assert client.post(url, headers=h, json={"spans": bad}).status_code == 400
+    started = []
+
+    async def fake_fetch(jid, job_dir):
+        started.append(jid)
+        win = os.path.join(job_dir, light_source.WINDOW_PREFIX + "0.mp4")
+        open(win, "wb").write(b"window-bytes")
+        light_source.write_plan(job_dir, os.path.join(job_dir, "V.mp4"),
+                                [{"file": win, "start": 10.0, "end": 40.0}])
+        api._set_window_fetch_state(job_dir, "ready")
+    monkeypatch.setattr(api, "_fetch_windows_for_worker", fake_fetch)
+    assert client.post(url, headers=h, json={"spans": [[12, 38]]}).json() == {"state": "running"}
+    assert light_source.read_want(d) == [(12.0, 38.0)]
+    assert started == [job_id]
+    body = client.get(url, headers=h).json()
+    assert body["state"] == "ready" and body["source"] == "V.mp4"
+    assert body["windows"] == [{"file": light_source.WINDOW_PREFIX + "0.mp4", "start": 10.0,
+                                "end": 40.0, "size": len(b"window-bytes")}]
+    got = client.get(f"{url}/{light_source.WINDOW_PREFIX}0.mp4", headers=h)
+    assert got.status_code == 200 and got.content == b"window-bytes"
+    # Asked again: fetched once.
+    assert client.post(url, headers=h, json={"spans": [[12, 38]]}).json() == {"state": "ready"}
+    assert started == [job_id]
+    # Nothing but the plan's windows is served from the job directory.
+    for name in ("V.mp4", light_source.HANDLE_FILE, light_source.PLAN_FILE, "..%2F..%2Fx"):
+        assert client.get(f"{url}/{name}", headers=h).status_code == 404
+
+
+def test_a_link_job_or_one_without_a_light_copy_asks_for_nothing(api, client):
+    job_id, d = _queued(api, enqueue=False)
+    claim = rw.begin(d, "w1")
+    h = dict(AUTH, **{"X-Worker-Claim": claim})
+    rw.set_ready(d, os.path.join(d, "V.mp4") if open(os.path.join(d, "V.mp4"), "wb").write(b"x")
+                 else None, [], {})
+    url = f"/internal/worker/jobs/{job_id}/windows"
+    assert client.post(url, headers=h, json={"spans": [[1, 2]]}).status_code == 404
+    assert client.get(url, headers=h).json() == {"state": "none"}
+
+
+def test_the_worker_brings_the_windows_in_or_says_it_could_not(tmp_path, monkeypatch):
+    import light_source
+    worker = pytest.importorskip("worker")
+    calls = []
+
+    class R:
+        def __init__(self, code, body=None, content=b""):
+            self.status_code, self._body, self._content = code, body, content
+
+        def json(self):
+            return self._body
+
+        def iter_content(self, n):
+            yield self._content
+
+    def fake_call(method, path, claim=None, tries=5, **kw):
+        calls.append((method, path))
+        if method == "POST":
+            return R(200, {"state": "running"})
+        if path.endswith("/windows"):
+            return R(200, {"state": "ready", "source": "V.mp4", "windows": [
+                {"file": light_source.WINDOW_PREFIX + "0.mp4", "start": 10.0, "end": 40.0,
+                 "size": 5}]})
+        return R(200, content=b"12345")
+    monkeypatch.setattr(worker, "_call", fake_call)
+    worker.fetch_windows("j", "c", str(tmp_path), [[12.0, 38.0]])
+    plan = light_source.read_plan(str(tmp_path))
+    assert plan and plan["windows"].locate(12, 38)[1] == 10.0
+    assert (tmp_path / (light_source.WINDOW_PREFIX + "0.mp4")).read_bytes() == b"12345"
+    assert not (tmp_path / light_source.FAILED_FILE).exists()
+
+    other = tmp_path / "other"
+    other.mkdir()
+
+    def bad_name(method, path, claim=None, tries=5, **kw):
+        if method == "POST":
+            return R(200, {"state": "running"})
+        return R(200, {"state": "ready", "windows": [{"file": "../escape.mp4", "start": 0,
+                                                       "end": 1, "size": 5}]})
+    monkeypatch.setattr(worker, "_call", bad_name)
+    worker.fetch_windows("j", "c", str(other), [[0.0, 1.0]])
+    assert (other / light_source.FAILED_FILE).exists() and light_source.read_plan(str(other)) is None
+    assert not (tmp_path / "escape.mp4").exists()
+
+
+STUB_LIGHT_MAIN = r'''
+import json, os, sys, time
+a = sys.argv
+src, out = a[a.index("-i") + 1], a[a.index("-o") + 1]
+assert open(src, "rb").read() == b"light-copy", "light copy not fetched whole"
+assert os.environ.get("LIGHT_SOURCE") == "1", "not told it is a light job"
+os.makedirs(out, exist_ok=True)
+print("LIGHT_WINDOWS_WANTED [[12.0, 38.0]]", flush=True)
+plan = os.path.join(out, ".light.json")
+deadline = time.time() + 20
+while not os.path.exists(plan) and time.time() < deadline:
+    time.sleep(0.1)
+w = json.load(open(plan))["windows"][0]
+print("WINDOW %s %s %s" % (w["start"], w["end"],
+                           open(os.path.join(out, w["file"]), "rb").read().decode()), flush=True)
+json.dump({"shorts": [{"title": "a"}]}, open(os.path.join(out, "V_metadata.json"), "w"))
+open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
+print("CLIP_READY 0 V_clip_1.mp4", flush=True)
+'''
+
+
+def test_end_to_end_a_light_job_on_the_real_worker(api, monkeypatch, tmp_path):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("requests")
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import light_source
+    m = api
+    m._admitting.add("someone-waiting-for-the-gpu")
+    job_id, d = _queued(m)
+    fetched = []
+
+    async def fake_main(jid, cmd, env, tick=None):
+        if "--fetch-windows" in cmd:
+            fetched.append((rw.source_url(cmd), light_source.read_want(d)))
+            win = os.path.join(d, light_source.WINDOW_PREFIX + "0.mp4")
+            open(win, "wb").write(b"window-bytes")
+            light_source.write_plan(d, os.path.join(d, "V.mp4"),
+                                    [{"file": win, "start": 10.0, "end": 40.0}])
+            return 0
+        open(os.path.join(d, "V.mp4"), "wb").write(b"light-copy")
+        open(os.path.join(d, light_source.HANDLE_FILE), "w").write("{}")
+        m._handle_job_line(jid, f"SOURCE_READY {os.path.join(d, 'V.mp4')}")
+        return 0
+    monkeypatch.setattr(m, "_run_main", fake_main)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(m.app, host="127.0.0.1", port=port,
+                                           lifespan="off", log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    host = tmp_path / "workerhost"
+    host.mkdir()
+    (host / "main.py").write_text(STUB_LIGHT_MAIN)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
+    worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
+                              cwd=str(host), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 40
+        job = m.jobs[job_id]
+        while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
+            time.sleep(0.2)
+    finally:
+        worker.terminate()
+        out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
+        server.should_exit = True
+    assert job["status"] == "completed", out + "\n" + "\n".join(map(str, job["logs"]))
+    # The worker asked for the clip's window; this host fetched it once, for
+    # the job's own link, and the worker cut from the very bytes it was sent.
+    assert fetched == [("https://youtu.be/x", [(12.0, 38.0)])]
+    assert "WINDOW 10.0 40.0 window-bytes" in job["logs"]
+    assert open(os.path.join(d, "V_clip_1.mp4"), "rb").read() == b"1" * 70000
+    assert os.listdir(str(host / "output")) == []          # the worker kept nothing

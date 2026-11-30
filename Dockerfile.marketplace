@@ -1,7 +1,20 @@
 # The creator storefront has its own API process and public static surface.
 # Never publish the owner app.py service as the marketplace origin.
 ARG BASE_IMAGE=openshorts-backend
+ARG DASHBOARD_IMAGE=node:20-alpine
+FROM ${DASHBOARD_IMAGE} AS dashboard-build
+WORKDIR /website
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --no-audit --no-fund --prefer-offline
+COPY dashboard/ ./
+RUN npm run build
+
 FROM ${BASE_IMAGE}
+WORKDIR /app
+COPY marketplace_public_service.py local_marketplace_public.py local_marketplace_payments.py \
+    local_marketplace.py local_campaign_rewards.py local_store.py local_settings.py ./
+COPY --from=dashboard-build /website/dist /public-dashboard
+ENV PUBLIC_DASHBOARD_DIR=/public-dashboard
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:11438/health/ready || exit 1
 CMD ["/opt/venv/bin/python", "-m", "uvicorn", "marketplace_public_service:app", "--host", "127.0.0.1", "--port", "11438"]

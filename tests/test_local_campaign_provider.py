@@ -29,7 +29,8 @@ def profile_response():
 
 
 def post_entry():
-    return {"id": "request1", "creator_id": CREATOR, "platform": "youtube", "provider_request_id": "upload1"}
+    return {"id": "request1", "request_id": "b6796678-9e56-4c33-b833-08e829dcbe27",
+            "creator_id": CREATOR, "platform": "youtube", "provider_request_id": "upload1"}
 
 
 def analytics(*, profile=PROFILE, source="api_uploaded", views=1500, **row):
@@ -108,7 +109,10 @@ def test_completed_inbox_draft_can_resolve_after_creator_publishes(tmp_path):
     adapter = setup(tmp_path, handler)
     assert asyncio.run(adapter.post_status(post_entry()))["status"] == "pending"
     published = True
-    assert asyncio.run(adapter.post_status(post_entry()))["status"] == "completed"
+    result = asyncio.run(adapter.post_status(post_entry()))
+    assert result["status"] == "completed"
+    assert result["publication_time_method"] == "first_public_confirmation"
+    assert datetime.fromisoformat(result["published_at"]) > datetime.now(timezone.utc) - timedelta(seconds=10)
 
 
 def test_analytics_cross_profile_and_account_replacement_are_refused(tmp_path):

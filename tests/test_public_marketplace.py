@@ -679,3 +679,18 @@ def test_native_quote_rechecks_observation_freshness_before_paying(setup):
                 await payments.confirm_quote(quote["id"])
             assert error.value.status_code == 409 and not gateway.requests
     asyncio.run(run())
+
+
+def test_public_cpm_availability_uses_remaining_budget_and_campaign_window():
+    from datetime import datetime, timedelta, timezone
+    campaign = {"id": "campaign", "public": True, "status": "open", "budget_cents": 1000,
+        "funded_cents": 1000, "committed_cents": 950, "reward_cents": 100,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "reward_policy": {"mode": "cpm", "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                          "rights_granted": True, "rights_grant": "Permission to clip this source."}}
+    assert portal.campaign_available(campaign)
+    campaign["reward_policy"]["mode"] = "fixed"
+    assert not portal.campaign_available(campaign)
+    campaign["reward_policy"]["mode"] = "cpm"
+    campaign["reward_policy"]["ends_at"] = (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+    assert not portal.campaign_available(campaign)

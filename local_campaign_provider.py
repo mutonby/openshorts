@@ -194,7 +194,10 @@ class Adapter:
 
     def _binding(self, entry):
         profile = self.bound_profile(entry["creator_id"])
-        binding = self.store.get("campaign_provider_bindings", entry.get("request_id", entry["id"]))
+        # Submission records also contain a client-supplied request UUID.
+        # Tracked posts instead carry the internal submission ID as request_id.
+        request_id = entry["request_id"] if "provider_post_id" in entry else entry["id"]
+        binding = self.store.get("campaign_provider_bindings", request_id)
         if (not binding or binding.get("profile_id") != profile or binding.get("platform") != entry["platform"]
                 or binding.get("request_id") != entry.get("provider_request_id")):
             raise ValueError("Missing provider destination binding")
@@ -251,11 +254,15 @@ class Adapter:
         try:
             ident = str(metrics.get("platform_post_id") or row.get("platform_post_id") or "")
             url = public_post(entry["platform"], ident, metrics.get("post_url") or row.get("post_url"))
-            published = _timestamp(metrics.get("published_at") or row.get("published_at") or row.get("upload_timestamp") or post.get("upload_timestamp"))
+            actual_publication = metrics.get("published_at") or row.get("published_at")
+            fallback = bool(row.get("fallback_to_inbox"))
+            timestamp = actual_publication or (None if fallback else row.get("upload_timestamp") or post.get("upload_timestamp"))
+            published = _timestamp(timestamp) if timestamp else iso()
         except (ValueError, HTTPException):
             return {"status": "pending"}
         return {"status": "completed", "post_id": ident, "post_url": url,
-                "published_at": published, "baseline_views": _views(metrics)}
+                "published_at": published, "baseline_views": _views(metrics),
+                "publication_time_method": "provider_timestamp" if timestamp else "first_public_confirmation"}
 
     async def metrics(self, entry):
         try:
