@@ -7,7 +7,7 @@ import numpy as np
 import framing
 import reframe_v2
 import sports_framing
-from sports_framing import Ball
+from sports_framing import Athlete, Ball, SportsSample
 
 
 SOURCE_WIDTH = 1920
@@ -43,6 +43,43 @@ def test_sports_crop_rejects_an_interrupted_track_with_a_long_gap():
                for index in range(0, 66, 6)]
 
     assert sports_framing.scene_crop(samples, 66, SOURCE_WIDTH, CROP_WIDTH, FPS) is None
+
+
+def _athletes(shift=0):
+    return [Athlete(0.22 + shift, 0.31 + shift, 0.48, 0.91),
+            Athlete(0.36 + shift, 0.43 + shift, 0.45, 0.86)]
+
+
+def test_sports_crop_keeps_both_athletes_through_a_short_occlusion():
+    samples = [(index, SportsSample([], [] if index == 18 else _athletes(index / 400)))
+               for index in range(0, 48, 6)]
+    positions = sports_framing.scene_crop(samples, 48, SOURCE_WIDTH, CROP_WIDTH, FPS)
+    assert positions[0] < positions[-1]
+    for index, sample in samples:
+        for player in sample.athletes:
+            assert positions[index] <= player.left * SOURCE_WIDTH
+            assert player.right * SOURCE_WIDTH <= positions[index] + CROP_WIDTH
+
+
+def test_sports_trajectory_fits_when_two_athletes_cannot_share_the_crop(monkeypatch):
+    strategies = ["TRACK"]
+    crowded = [Athlete(0.08, 0.18, 0.5, 0.9), Athlete(0.75, 0.86, 0.45, 0.85)]
+    monkeypatch.setattr(reframe_v2, "_visual_samples", lambda *_: ())
+    monkeypatch.setattr(sports_framing, "sample_detections", lambda _path, indices: [
+        (index, SportsSample([], crowded)) for index in indices
+    ])
+    fallback = Mock(return_value=[100] * 48)
+    monkeypatch.setattr(framing, "scene_crop", fallback)
+    assert reframe_v2.visual_trajectory("clip.mp4", [(0, 48)], strategies, FPS,
+                                       SOURCE_WIDTH, 1080, CROP_WIDTH, "sports") == [None] * 48
+    assert strategies == ["FIT"]
+    fallback.assert_not_called()
+
+
+def test_sports_crop_fits_during_sustained_athlete_track_loss():
+    samples = [(index, SportsSample([], _athletes() if index < 18 or index >= 42 else []))
+               for index in range(0, 66, 6)]
+    assert sports_framing.scene_crop(samples, 66, SOURCE_WIDTH, CROP_WIDTH, FPS) is sports_framing.FIT_SCENE
 
 
 def test_sports_trajectory_starts_fresh_at_each_cut_and_fits_without_evidence(monkeypatch):
@@ -123,3 +160,28 @@ def test_sports_detector_uses_the_models_ball_class_and_confidence(monkeypatch, 
     detector = sports_framing.ball_detector()
 
     assert detector(frame) == [Ball(0.6, 0.5, 0.83)]
+
+
+def test_custom_local_model_reads_ball_and_athlete_labels_in_one_pass(monkeypatch, tmp_path):
+    weights = tmp_path / "sports.onnx"
+    weights.touch()
+    monkeypatch.setenv("SPORTS_MODEL_PATH", str(weights))
+    monkeypatch.setenv("YOLO_MODEL_PATH", str(tmp_path / "other.pt"))
+
+    class FakeModel:
+        names = ["referee", "fighter", "soccer_ball"]
+
+        def __call__(self, _frame, **options):
+            assert options["classes"] == [2, 1] and options["save"] is False
+            return [SimpleNamespace(boxes=[
+                SimpleNamespace(xyxy=[[10, 30, 30, 80]], conf=[0.83], cls=[1]),
+                SimpleNamespace(xyxy=[[60, 40, 70, 50]], conf=[0.75], cls=[2]),
+            ])]
+
+    load_model = Mock(return_value=FakeModel())
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=load_model))
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    found = sports_framing._predict_scene(*sports_framing._installed_model(), frame)
+    load_model.assert_called_once_with(str(weights))
+    assert found.balls == [Ball(0.65, 0.45, 0.75)]
+    assert found.athletes == [Athlete(0.1, 0.3, 0.5, 0.83)]

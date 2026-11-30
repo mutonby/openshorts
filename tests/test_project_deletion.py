@@ -39,7 +39,7 @@ def workspace(monkeypatch, tmp_path):
 
 async def _request(method, path):
     transport = httpx.ASGITransport(app=app_module.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         return await client.request(method, path)
 
 

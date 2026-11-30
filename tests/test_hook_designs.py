@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 
 import pytest
 from PIL import Image
@@ -71,3 +72,28 @@ def test_hook_design_validation_rejects_bad_colors_and_geometry():
             "width": 1080, "text": "Opening hook", "design": {**DESIGN, field: value},
         })
         assert response.status_code == 422
+
+
+def test_generation_reuses_the_previewed_design_locally_and_on_worker(tmp_path, monkeypatch):
+    main = pytest.importorskip("main")
+    import remote_worker
+
+    style = {"design": DESIGN, "font": "montserrat", "size": "L", "style": "pill", "position": "bottom"}
+    design_json = json.dumps(style)
+    env = {"AUTO_HOOK_DESIGN_JSON": design_json}
+    assert remote_worker.job_options(env, {}) == env
+    assert not remote_worker.allowed_option("AUTO_HOOK_DESIGN_JSON", json.dumps({**style, "font": "/tmp/file"}))
+    monkeypatch.setenv("AUTO_HOOK_DESIGN_JSON", design_json)
+    calls = []
+
+    def burn(*_args, **kwargs):
+        calls.append(kwargs)
+        return {"y": 240}
+
+    monkeypatch.setattr(hooks, "add_hook_to_video", burn)
+    clip = {"viral_hook_text": "An opening title", "framing_method": "streamer", "layout_ranges": [{"layout": "stack"}]}
+    _, config = main.auto_hook_clip(str(tmp_path / "clip.mp4"), clip, captions=("vf", 1, "/tmp/a.ass"))
+    assert all(config[key] == value for key, value in style.items())
+    assert config["y"] == 240
+    assert calls[0]["position"] == "bottom" and calls[0]["font"] == "montserrat"
+    assert calls[0]["design"] == DESIGN and calls[0]["font_scale"] == hooks.HOOK_SIZE_SCALE["L"]

@@ -652,6 +652,9 @@ def visual_trajectory(path, bounds, strategies, fps, orig_w, orig_h,
             continue
         coordinates = (sports_framing.scene_crop(detections, end - start, orig_w, crop_w, fps)
                        if detections else None)
+        if coordinates is sports_framing.FIT_SCENE:
+            strategies[i] = "FIT"
+            continue
         if coordinates is None:
             coordinates = framing.scene_crop(scene, end - start, orig_w, crop_w, fps, method)
         if coordinates is None and forced:

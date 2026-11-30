@@ -7,6 +7,13 @@ export interface CaptionWord {
   endMs: number;
 }
 
+export interface CaptionOverride {
+  startMs: number;
+  endMs: number;
+  hidden: boolean;
+  y?: number | null;
+}
+
 // --- Subtitle config ---
 export type SubtitleAnimation = "none" | "word-highlight" | "pop" | "karaoke";
 export type SubtitlePosition = "top" | "middle" | "bottom";
@@ -34,6 +41,7 @@ export interface SubtitleStyle {
 
 export interface SubtitleConfig {
   captions: CaptionWord[];
+  overrides?: CaptionOverride[];
   position: SubtitlePosition;
   style: SubtitleStyle;
   // Line budget, mirrors the burn's max_chars / max_duration.
@@ -143,6 +151,15 @@ export const subtitleStyleSchema = z.object({
 
 export const subtitleConfigSchema = z.object({
   captions: z.array(captionWordSchema),
+  overrides: z.array(z.object({
+    startMs: z.number().int().nonnegative(),
+    endMs: z.number().int().positive(),
+    hidden: z.boolean(),
+    y: z.number().min(0.1).max(0.9).nullish(),
+  })).optional(),
+  maxChars: z.number().optional(),
+  maxWords: z.number().optional(),
+  maxDurationMs: z.number().optional(),
   position: z.enum(["top", "middle", "bottom"]),
   style: subtitleStyleSchema,
 });

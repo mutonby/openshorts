@@ -36,7 +36,7 @@ function groupByDate(posts) {
   return Array.from(groups);
 }
 
-export default function ContentCalendar({ isManaged, uploadPostKey, uploadUserId, onConnect, onClose }) {
+export default function ContentCalendar({ isManaged, uploadPostKey, uploadUserId, providerConfigured, onConnect, onClose }) {
   const [calendar, setCalendar] = useState({ loading: true, posts: [], error: '', needsConnection: false });
   const [revision, setRevision] = useState(0);
   const [action, setAction] = useState(null);
@@ -44,11 +44,12 @@ export default function ContentCalendar({ isManaged, uploadPostKey, uploadUserId
   const [actionError, setActionError] = useState('');
   const [notice, setNotice] = useState('');
   const key = isManaged ? '' : uploadPostKey;
+  const canLoad = isManaged || Boolean((key || providerConfigured) && uploadUserId);
   const headers = useMemo(() => key ? { 'X-Upload-Post-Key': key } : {}, [key]);
   const profileQuery = isManaged ? '' : `?${new URLSearchParams({ user: uploadUserId })}`;
 
   useEffect(() => {
-    if (!isManaged && (!key || !uploadUserId)) return undefined;
+    if (!canLoad) return undefined;
     const controller = new AbortController();
     apiJson(`${SCHEDULE_PATH}${profileQuery}`, { headers, signal: controller.signal })
       .then((data) => {
@@ -72,10 +73,9 @@ export default function ContentCalendar({ isManaged, uploadPostKey, uploadUserId
         });
       });
     return () => controller.abort();
-  }, [headers, isManaged, key, profileQuery, revision, uploadUserId]);
+  }, [canLoad, headers, isManaged, profileQuery, revision]);
 
   const days = useMemo(() => groupByDate(calendar.posts), [calendar.posts]);
-  const canLoad = isManaged || (key && uploadUserId);
 
   function refresh() {
     setAction(null);

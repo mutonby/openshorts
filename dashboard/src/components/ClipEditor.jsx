@@ -11,6 +11,8 @@ import BrollEditor from './BrollEditor';
 import MusicEditor from './MusicEditor';
 import CueEffectsEditor from './CueEffectsEditor';
 import EndCardEditor from './EndCardEditor';
+import IntroLibraryEditor from './IntroLibraryEditor';
+import MediaLibraryPicker from './MediaLibraryPicker';
 import { brollSpans } from '../lib/brollTimeline';
 
 // Full-screen clip editor: shows WHICH source segments a clip was cut from,
@@ -52,15 +54,15 @@ function totalOf(segments) {
     return segments.reduce((acc, s) => acc + (s.end - s.start), 0);
 }
 
-function editorSnapshot({ segments, broll, colorFilter, music, bottomVideoAssetId, endcard, cueEffects }) {
-    return { segments, broll, colorFilter, music, bottomVideoAssetId, endcard, cueEffects };
+function editorSnapshot({ segments, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects }) {
+    return { segments, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects };
 }
 
 function editorReducer(state, action) {
     switch (action.type) {
         case 'init':
             return { segments: action.segments, broll: action.broll || [], colorFilter: action.colorFilter || 'original', music: action.music || null,
-                bottomVideoAssetId: action.bottomVideoAssetId || null, endcard: action.endcard || null,
+                bottomVideoAssetId: action.bottomVideoAssetId || null, introId: action.introId || null, endcard: action.endcard || null,
                 cueEffects: action.cueEffects || [], selected: 0, past: [], future: [], pendingBase: null };
         case 'select':
             return { ...state, selected: action.index };
@@ -78,6 +80,7 @@ function editorReducer(state, action) {
                 colorFilter: action.colorFilter ?? state.colorFilter,
                 music: 'music' in action ? action.music : state.music,
                 bottomVideoAssetId: 'bottomVideoAssetId' in action ? action.bottomVideoAssetId : state.bottomVideoAssetId,
+                introId: 'introId' in action ? action.introId : state.introId,
                 endcard: 'endcard' in action ? action.endcard : state.endcard,
                 cueEffects: action.cueEffects ?? state.cueEffects,
                 selected: Math.min(action.select ?? state.selected, next.length - 1),
@@ -120,14 +123,16 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const [edl, setEdl] = useState(null);
     const [loadError, setLoadError] = useState(null);
     const [state, dispatch] = useReducer(editorReducer, { segments: [], broll: [], colorFilter: 'original', music: null,
-        bottomVideoAssetId: null, endcard: null, cueEffects: [], selected: 0, past: [], future: [], pendingBase: null });
-    const { segments, selected, broll, colorFilter, music, bottomVideoAssetId, endcard, cueEffects } = state;
+        bottomVideoAssetId: null, introId: null, endcard: null, cueEffects: [], selected: 0, past: [], future: [], pendingBase: null });
+    const { segments, selected, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects } = state;
     const [brollAssets, setBrollAssets] = useState([]);
     const [renderedBroll, setRenderedBroll] = useState([]);
     const [renderedFilter, setRenderedFilter] = useState('original');
     const [musicAssets, setMusicAssets] = useState([]);
     const [renderedMusic, setRenderedMusic] = useState(null);
     const [renderedBottomVideo, setRenderedBottomVideo] = useState(null);
+    const [renderedIntro, setRenderedIntro] = useState({ id: null, duration: 0 });
+    const introOffset = renderedIntro.duration;
     const [endcardAssets, setEndcardAssets] = useState([]);
     const [renderedEndcard, setRenderedEndcard] = useState(null);
     const [renderedCueEffects, setRenderedCueEffects] = useState([]);
@@ -221,11 +226,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setEdl(data);
                 dispatch({ type: 'init', segments: data.segments.map((s) => ({ ...s })), broll: data.broll,
                     colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
-                    endcard: data.endcard, cueEffects: data.cue_effects });
+                    introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
                 setBrollAssets(data.broll_assets || []);
                 setMusicAssets(data.music_assets || []);
                 setRenderedMusic(data.music || null);
                 setRenderedBottomVideo(data.bottom_video_asset_id || null);
+                setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
                 setRenderedEndcard(data.endcard || null);
                 setRenderedCueEffects(data.cue_effects || []);
                 setEndcardAssets(data.endcard_assets || []);
@@ -250,7 +256,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const canReframe = sourceAvailable || !!retainedRange;
     const sourceDuration = edl?.source?.duration || 0;
     const canonical = useMemo(() => edl?.canonical_range || { start: 0, end: 0 }, [edl]);
-    const limits = edl?.limits || { max_segments: 12, min_segment_seconds: MIN_SEGMENT_SECONDS, max_total_seconds: 180 };
+    const limits = edl?.limits || { max_segments: 12, min_segment_seconds: MIN_SEGMENT_SECONDS, max_total_seconds: 600 };
     const minSeg = limits.min_segment_seconds || MIN_SEGMENT_SECONDS;
 
     // The source panel is on screen only when there IS a source and the user
@@ -266,13 +272,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             || framing !== renderedFraming || colorFilter !== renderedFilter
             || reapplyCaptions !== renderedCaptions
             || bottomVideoAssetId !== renderedBottomVideo
+            || introId !== renderedIntro.id
             || JSON.stringify(endcard) !== JSON.stringify(renderedEndcard)
             || JSON.stringify(cueEffects) !== JSON.stringify(renderedCueEffects)
             || JSON.stringify(music) !== JSON.stringify(renderedMusic)
             || JSON.stringify(broll) !== JSON.stringify(renderedBroll);
     }, [segments, renderedSegments, framing, renderedFraming, reapplyCaptions, renderedCaptions,
         broll, renderedBroll, colorFilter, renderedFilter,
-        music, renderedMusic, bottomVideoAssetId, renderedBottomVideo, endcard, renderedEndcard, cueEffects, renderedCueEffects]);
+        music, renderedMusic, bottomVideoAssetId, renderedBottomVideo, introId, renderedIntro.id,
+        endcard, renderedEndcard, cueEffects, renderedCueEffects]);
 
     // Trim bounds: with the source gone, cuts must stay inside the range the
     // canonical file was rendered from.
@@ -526,7 +534,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             // Where this segment overlaps the rendered ones, and at what offset
             // into the file each overlap lands.
             const pieces = [];
-            let renAcc = 0;
+            let renAcc = introOffset;
             for (const r of renderedSegments) {
                 const lo = Math.max(seg.start, r.start);
                 const hi = Math.min(seg.end, r.end);
@@ -567,7 +575,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             clipAcc += segLen;
         }
         return spans;
-    }, [segments, renderedSegments, framing, renderedFraming]);
+    }, [segments, renderedSegments, framing, renderedFraming, introOffset]);
 
     const missingSeconds = useMemo(() => coverage.reduce(
         (acc, sp) => (sp.rendered === null ? acc + (sp.end - sp.start) : acc), 0), [coverage]);
@@ -691,14 +699,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // the frame left on screen is the endpoint itself, not the overshoot.
     const stepPlayback = useCallback((v) => {
         if (dragRef.current?.kind === 'scrub') return;   // seeks report a frame late
+        if (v.currentTime < introOffset) { setPlayhead(0); return; }
         if (endcardPreviewRef.current) {
-            if (v.currentTime >= totalOf(renderedSegments || segments) - COVERAGE_EPSILON) {
+            if (v.currentTime >= introOffset + totalOf(renderedSegments || segments) - COVERAGE_EPSILON) {
                 setPlayhead(totalOf(segments));
                 return;
             }
             endcardPreviewRef.current = false;
         }
-        if (!dirty) { setPlayhead(Math.min(v.currentTime, totalOf(segments))); return; }
+        if (!dirty) { setPlayhead(Math.min(v.currentTime - introOffset, totalOf(segments))); return; }
 
         let i = playSpanRef.current;
         let sp = coverage[i];
@@ -725,7 +734,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         playSpanRef.current = i;
         setPlayhead(next.start);
         try { v.currentTime = next.rendered; } catch { /* not seekable yet */ }
-    }, [coverage, dirty, renderedSegments, segments]);
+    }, [coverage, dirty, introOffset, renderedSegments, segments]);
 
     const onClipTimeUpdate = useCallback((e) => stepPlayback(e.target), [stepPlayback]);
 
@@ -931,6 +940,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     bottom_video_asset_id: bottomVideoAssetId,
                     color_filter: colorFilter,
                     music,
+                    intro_id: introId,
                     endcard,
                     cue_effects: cueEffects,
                 }),
@@ -948,9 +958,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             setRenderedCaptions(data.has_captions ?? reapplyCaptions);
             dispatch({ type: 'init', segments: data.recipe.segments.map((s) => ({ ...s })), broll: data.broll,
                 colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
-                endcard: data.endcard, cueEffects: data.cue_effects });
+                introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
             setRenderedMusic(data.music || null);
             setRenderedBottomVideo(data.bottom_video_asset_id || null);
+            setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
             setRenderedEndcard(data.endcard || null);
             setRenderedCueEffects(data.cue_effects || []);
             setRenderedBroll(data.broll || []);
@@ -1438,7 +1449,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                         spans={brollTimeline} segments={segments} total={total} maxLayers={edl.broll_max_layers || 12}
                         playhead={playhead} selectedWord={selectedWord} seek={(time) => {
                             setPlayhead(time);
-                            if (videoRef.current) videoRef.current.currentTime = time;
+                            playSpanRef.current = spanIndexAt(time);
+                            const rendered = clipToRendered(time);
+                            if (videoRef.current && rendered !== null) videoRef.current.currentTime = rendered;
                         }} disabled={rendering} />
                     <label className="block space-y-2 border-t border-rule pt-3 text-xs text-ink2">
                         <span className="eyebrow block">Looping bottom video</span>
@@ -1454,10 +1467,16 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             ? 'The selected video loops silently below the clip. Re-render to preview the layout.'
                             : 'Upload a video in B-roll to use it in the bottom panel.'}</span>
                     </label>
+                    <MediaLibraryPicker kind="loop" label="Browse original loops" action="Use as bottom video"
+                        jobId={jobId} clipIndex={clipIndex} disabled={rendering} onSelect={(asset) => {
+                            setBrollAssets((previous) => previous.some((item) => item.id === asset.id) ? previous : [...previous, asset]);
+                            dispatch({ type: 'commit', bottomVideoAssetId: asset.id });
+                        }} />
                     <MusicEditor jobId={jobId} clipIndex={clipIndex} assets={musicAssets} setAssets={setMusicAssets}
                         value={music} onChange={(config) => dispatch({ type: 'commit', music: config })} disabled={rendering} />
-                    <CueEffectsEditor cues={cueEffects} setCues={(cues) => dispatch({ type: 'commit', cueEffects: cues })}
+                    <CueEffectsEditor jobId={jobId} clipIndex={clipIndex} cues={cueEffects} setCues={(cues) => dispatch({ type: 'commit', cueEffects: cues })}
                         catalog={edl.cue_effects_catalog} maxCues={edl.cue_max_effects}
+                        audioAssets={musicAssets} setAudioAssets={setMusicAssets}
                         segments={segments} playhead={playhead} selectedWord={selectedWord} videoUrl={previewUrl}
                         getPreviewTime={clipToRendered} seek={(time) => {
                             setPlayhead(time);
@@ -1466,13 +1485,14 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             if (videoRef.current && rendered !== null) videoRef.current.currentTime = rendered;
                             if (sourceOpen) seekSource(clipToSource(time));
                         }} disabled={rendering} />
+                    <IntroLibraryEditor value={introId} onChange={(id) => dispatch({ type: 'commit', introId: id })} disabled={rendering} />
                     <EndCardEditor jobId={jobId} clipIndex={clipIndex} assets={endcardAssets} setAssets={setEndcardAssets}
                         value={endcard} onChange={(config) => dispatch({ type: 'commit', endcard: config })} disabled={rendering}
                         hasSavedCard={!!renderedEndcard}
                         preview={() => {
                             if (videoRef.current && renderedEndcard) {
                                 endcardPreviewRef.current = true;
-                                videoRef.current.currentTime = totalOf(renderedSegments || segments);
+                                videoRef.current.currentTime = introOffset + totalOf(renderedSegments || segments);
                                 videoRef.current.play().catch(() => {});
                             }
                         }} />

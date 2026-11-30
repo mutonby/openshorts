@@ -88,12 +88,25 @@ def allowed_option(name, value="", link=False):
         return value in FRAMING_METHODS
     if name == "FRAMING_FOCUS":
         return value in FRAMING_FOCUSES
+    if name == "CLIP_COLOR_LOOK":
+        from video_looks import LOOKS
+        return isinstance(value, str) and value in LOOKS
+    if name == "CLIP_INTRO_ID":
+        from media_library import ASSETS
+        return isinstance(value, str) and (value == "" or value in ASSETS["intro"])
     if name == "CLIP_ENDCARD_JSON":
         from endcard import generation_config, EndCardError
         try:
             generation_config(value)
             return isinstance(value, str)
         except EndCardError:
+            return False
+    if name == "AUTO_HOOK_DESIGN_JSON":
+        from hook_design import generation_config
+        try:
+            generation_config(value)
+            return isinstance(value, str)
+        except ValueError:
             return False
     if (name not in _OPTION_NAMES and not name.startswith(_OPTION_PREFIXES)
             and not (link and name in _LINK_OPTION_NAMES)):

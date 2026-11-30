@@ -68,6 +68,22 @@ class TestResolvePostProfileSelfHosted:
             app_module.resolve_post_profile(None, None)
         assert exc.value.status_code == 400
 
+    def test_async_status_accepts_a_recorded_self_host_owner(self, monkeypatch):
+        monkeypatch.setattr(app_module, "_post_request_owners", {"recorded-self-host": None})
+        async def resolve(request, key):
+            return "test-key", None
+        monkeypatch.setattr(app_module, "resolve_upload_post", resolve)
+        def provider(request):
+            assert request.url.params["request_id"] == "recorded-self-host"
+            return httpx.Response(200, json={"status": "completed", "results": [{"platform": "youtube", "success": True}]})
+        monkeypatch.setattr(app_module.social_platforms, "upload_post_client",
+                            lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(provider)))
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://localhost") as client:
+                response = await client.get("/api/social/post-status/recorded-self-host")
+                assert response.status_code == 200 and response.json()["status"] == "completed"
+        asyncio.run(run())
+
 
 class TestScheduledPostsAreFilteredByProfile:
     def test_other_tenants_rows_are_dropped(self, monkeypatch):

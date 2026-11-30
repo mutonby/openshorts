@@ -37,6 +37,7 @@ import project_files
 import broll
 import cue_effects
 import endcard
+import media_library
 import video_looks
 import music
 import stock_media
@@ -124,6 +125,7 @@ CHILD_ENV_DENYLIST = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
     "OPENPANEL_CLIENT_SECRET", "ELEVENLABS_API_KEY",
     "REMOTE_WORKER_TOKEN", "PEXELS_API_KEY",
+    "MARKETPLACE_STRIPE_KEY", "MARKETPLACE_STRIPE_WEBHOOK_SECRET", "LOCAL_GENERATION_LLM_KEY",
 })
 
 
@@ -159,6 +161,10 @@ for _stream in (sys.stdout, sys.stderr):
 # when BILLING_ENABLED is set. With the flag off, the app behaves exactly as the
 # self-hosted BYOK app does today (no extra dependencies required).
 BILLING_ENABLED = os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
+
+if not BILLING_ENABLED:
+    import local_settings
+    local_settings.load_environment(OUTPUT_DIR)
 
 # Job/file retention (issue #46). Self-host defaults to 24h: the 1h sweep kept
 # deleting finished projects under users who never touched their env, and the
@@ -1594,6 +1600,7 @@ def _canonical_clip_file(output_dir, base_name, index):
                    + glob.glob(os.path.join(output_dir, f"hooked_*_{clean}"))
                    + glob.glob(os.path.join(output_dir, f"hook_{clean}"))
                    + glob.glob(os.path.join(output_dir, f"endcard_*_{clean}"))
+                   + glob.glob(os.path.join(output_dir, f"intro_*_{clean}"))
                    + glob.glob(os.path.join(output_dir, f"wm_*{clean}")))
     except Exception:
         derived = []
@@ -1684,9 +1691,16 @@ def _strip_watermark_copy(output_dir, filename):
     return filename
 
 
+def _clip_body_filename(filename):
+    name = watermarked.clean_name(filename)
+    while (body := media_library.intro_body_name(endcard.body_name(name))) != name:
+        name = body
+    return name
+
+
 def _clip_edit_body(output_dir, filename):
     clean = watermarked.clean_name(filename)
-    body = endcard.body_name(clean)
+    body = _clip_body_filename(clean)
     if body != clean:
         if not os.path.isfile(os.path.join(output_dir, body)):
             clean_twin.materialize(output_dir, body)
@@ -1704,6 +1718,28 @@ async def _append_endcard(directory, filename, config):
         return path.name
     except endcard.EndCardError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _intro_duration(ident):
+    try:
+        return media_library.intro_duration(ident)
+    except media_library.MediaLibraryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _apply_clip_bumpers(directory, filename, clip):
+    intro = None
+    try:
+        if clip.get("intro_id"):
+            intro = await asyncio.to_thread(media_library.prepend_intro, os.path.join(directory, filename), clip["intro_id"])
+            filename = intro.name
+        return await _append_endcard(directory, filename, clip.get("endcard"))
+    except media_library.MediaLibraryError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception:
+        if intro is not None:
+            intro.unlink(missing_ok=True)
+        raise
 
 
 def _strip_burned_captions(output_dir, filename, materialize=True):
@@ -1904,8 +1940,9 @@ def _reapply_captions(job_id, clip_index, video_path, *, metadata=None):
             start, end = clip['start'], clip['end']
         if clip.get('caption_words'):
             transcript = _words_transcript(clip['caption_words'],
-                                           transcript.get('language', 'en'))
+                                           clip.get('caption_language') or transcript.get('language', 'en'))
             start, end = 0.0, transcript['segments'][0]['end']
+        transcript = caption_controls.with_overrides(transcript, clip.get('caption_overrides'))
         if clip.get('caption_style'):
             return _restyle_captions(video_path, transcript, start, end,
                                      clip['caption_style'],
@@ -1956,7 +1993,8 @@ def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
                  if s["max_chars"] is not None else None)
     max_duration = (max(0.5, min(5.0, float(s["max_duration"])))
                     if s["max_duration"] is not None else None)
-    if s["style"] == "karaoke":
+    karaoke = s["style"] == "karaoke"
+    if karaoke or transcript.get("caption_overrides"):
         opts = dict(
             split_ranges=split_ranges,
             alignment=s["position"], fontsize=s["font_size"],
@@ -1972,6 +2010,8 @@ def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
             opts["max_duration"] = max_duration
         if s["max_words"] is not None:
             opts["max_words"] = s["max_words"]
+        if not karaoke:
+            opts["karaoke"] = False
         ok = generate_ass(transcript, start, end, sub_path, **opts)
     else:
         opts = {"max_words": s["max_words"]} if s["max_words"] is not None else {}
@@ -1994,12 +2034,12 @@ def _restyle_captions(video_path, transcript, start, end, style,
     the clean file). Returns the captioned path, or None (no words, failure)."""
     output_dir = os.path.dirname(video_path)
     generation_id = time.time_ns()
-    karaoke = (style or {}).get("style") == "karaoke"
+    use_ass = (style or {}).get("style") == "karaoke" or bool(transcript.get("caption_overrides"))
     # Neutral name: the path goes inside an ffmpeg filter string, where an
     # apostrophe from a clip title would close the quote.
     sub_path = os.path.join(
         output_dir,
-        f"subs_restyle_{generation_id}_{uuid.uuid4().hex[:8]}.{'ass' if karaoke else 'srt'}")
+        f"subs_restyle_{generation_id}_{uuid.uuid4().hex[:8]}.{'ass' if use_ass else 'srt'}")
     out_path = os.path.join(
         output_dir, f"subtitled_{generation_id}_{os.path.basename(video_path)}")
     seams = layout_ranges.split_ranges(layout or layout_ranges.read(video_path))
@@ -3222,6 +3262,8 @@ def _not_a_job_dir(name) -> bool:
 
 def _sweep_expired_job_dirs(now):
     """Drop job dirs older than JOB_RETENTION_SECONDS, except live jobs."""
+    if JOB_RETENTION_SECONDS <= 0:
+        return
     for job_id in os.listdir(OUTPUT_DIR):
         # Not a job: the thumbnails dir backs a StaticFiles mount, so
         # deleting it would 500 every /thumbnails request until reboot.
@@ -3244,6 +3286,8 @@ def _sweep_expired_job_dirs(now):
 def _sweep_expired_uploads(now):
     """Drop source uploads older than JOB_RETENTION_SECONDS, except the source
     of a job that is still queued or running."""
+    if JOB_RETENTION_SECONDS <= 0:
+        return
     for filename in os.listdir(UPLOAD_DIR):
         file_path = os.path.join(UPLOAD_DIR, filename)
         try:
@@ -3274,6 +3318,8 @@ def _enforce_uploads_size_cap():
     queued jobs alone over the cap, every upload went minutes after its job
     ended, and with it the source preview and every edit that cuts from it.
     """
+    if not BILLING_ENABLED and JOB_RETENTION_SECONDS <= 0:
+        return
     cap = UPLOADS_MAX_GB * 1024 ** 3
     if cap <= 0:
         return
@@ -3306,6 +3352,8 @@ def _enforce_output_size_cap():
     """Delete the oldest job dirs while OUTPUT_DIR is over OUTPUT_MAX_GB.
     Live jobs and dirs touched within OUTPUT_CAP_GRACE_SECONDS are kept, so
     the directory can sit over the cap by what those hold."""
+    if not BILLING_ENABLED and JOB_RETENTION_SECONDS <= 0:
+        return
     cap = OUTPUT_MAX_GB * 1024 ** 3
     if cap <= 0:
         return
@@ -3345,7 +3393,7 @@ def _sweep_retained_sources(now=None):
     the user's own file and ages out with the job like everything else. Yields
     the job ids it emptied. A no-op unless the knob is set below the job clock.
     """
-    if SOURCE_RETENTION_SECONDS >= JOB_RETENTION_SECONDS:
+    if SOURCE_RETENTION_SECONDS <= 0 or (JOB_RETENTION_SECONDS > 0 and SOURCE_RETENTION_SECONDS >= JOB_RETENTION_SECONDS):
         return
     now = time.time() if now is None else now
     for job_id in os.listdir(OUTPUT_DIR):
@@ -3401,6 +3449,7 @@ async def cleanup_jobs():
                     if jdata.get("status") in ("completed", "failed")
                     and jdata.get("output_dir")
                     and os.path.isdir(jdata["output_dir"])
+                    and JOB_RETENTION_SECONDS > 0
                     and now - os.path.getmtime(jdata["output_dir"]) > JOB_RETENTION_SECONDS
                 ]
                 for jid in saas_expired:
@@ -4652,6 +4701,16 @@ async def lifespan(app: FastAPI):
             _alerts.configure_digest(OUTPUT_DIR)
         yield
         return
+    if not BILLING_ENABLED:
+        from local_store import Store
+        saved = Store(OUTPUT_DIR).get("settings", "desktop")
+        if saved is None:
+            keep = "JOB_RETENTION_SECONDS" not in os.environ or JOB_RETENTION_SECONDS <= 0
+            saved = {"keep_projects": keep, "retention_days": None if keep else max(1, math.ceil(JOB_RETENTION_SECONDS / 86400)),
+                     "retention_seconds": 0 if keep else JOB_RETENTION_SECONDS,
+                     "source_retention_seconds": 0 if keep else SOURCE_RETENTION_SECONDS}
+            Store(OUTPUT_DIR).put("settings", "desktop", saved)
+        _apply_local_settings(saved)
     # Rehydrate finished jobs from disk before serving (survives restarts).
     _recover_jobs_from_disk()
     # Re-enqueue jobs that were mid-processing when we stopped (redeploy). Their
@@ -4736,7 +4795,17 @@ async def lifespan(app: FastAPI):
         from cloud import geoip as _geoip
         _geoip.start(OUTPUT_DIR, wanted=lambda: bool(_queue_mode.slow_countries())
                      and not _queue_mode.killed())
+    local_tasks = []
+    if not BILLING_ENABLED:
+        local_tasks = [asyncio.create_task(_local_runner.run()),
+                       asyncio.create_task(_campaign_runner.run()),
+                       asyncio.create_task(_local_marketplace_payment_loop())]
     yield
+    for task in local_tasks:
+        task.cancel()
+    for task in local_tasks:
+        with suppress(asyncio.CancelledError):
+            await task
     # Cleanup (optional: cancel worker)
     if BILLING_ENABLED:
         # Last chunk of this instance's log to storage (cloud/log_archive.py).
@@ -5646,6 +5715,14 @@ def _remote_eligible(job_id, priority) -> bool:
     job = jobs.get(job_id)
     if not job or job.get('status') != 'queued' or job.get('env') is None:
         return False
+    try:
+        card = endcard.generation_config(job['env'].get("CLIP_ENDCARD_JSON"), allow_asset=True)
+        if card and card.get("asset_id"):
+            # The worker's input protocol transfers source/transcript/scenes,
+            # not project-owned artwork. Keep this render on the local host.
+            return False
+    except endcard.EndCardError:
+        return False
     if priority < _queue_mode.FREE_PRIORITY or job.get('auto_retries'):
         return False
     if job_id in _running_jobs or job_id in _admitting:
@@ -6318,7 +6395,7 @@ LAYOUT_IMPLIES = {
 
 _GENERATION_ENV = {
     *LAYOUT_ENV.values(), "AUTO_LAYOUT", "SPEAKER_SIGNAL", "FRAMING_METHOD", "FRAMING_FOCUS",
-    "AUTO_HOOK", "AUTO_HOOK_STYLE", "AUTO_CAPTIONS", "CLIP_ENDCARD_JSON",
+    "AUTO_HOOK", "AUTO_HOOK_STYLE", "AUTO_HOOK_DESIGN_JSON", "AUTO_CAPTIONS", "CLIP_ENDCARD_JSON", "CLIP_INTRO_ID", "CLIP_COLOR_LOOK",
     "CLIP_TARGET_MIN", "CLIP_TARGET_MAX", "CLIP_MIN_SECONDS", "CLIP_MAX_SECONDS", "CLIP_EXACT_RANGE",
     # The viral edit for game framings (viral_edit.py).
     "CLIP_VIRAL_EDIT", "CLIP_SFX",
@@ -6615,6 +6692,7 @@ async def process_endpoint(
     clip_max_seconds: Optional[str] = Form(None),
     auto_hook: Optional[str] = Form(None),
     auto_hook_style: Optional[str] = Form(None),
+    auto_hook_design: Optional[str] = Form(None),
     thumbnail_session_id: Optional[str] = Form(None),
     captions: Optional[str] = Form(None),
     upload_id: Optional[str] = Form(None),
@@ -6623,6 +6701,8 @@ async def process_endpoint(
     source_end: Optional[str] = Form(None),
     exact_range: Optional[str] = Form(None),
     endcard_settings: Optional[str] = Form(None),
+    intro_id: Optional[str] = Form(None),
+    color_filter: Optional[str] = Form(None),
 ):
     api_key = await resolve_gemini(request)
 
@@ -6660,6 +6740,7 @@ async def process_endpoint(
         clip_max_seconds = body.get("clip_max_seconds")
         auto_hook = body.get("auto_hook")
         auto_hook_style = body.get("auto_hook_style")
+        auto_hook_design = body.get("auto_hook_design")
         thumbnail_session_id = body.get("thumbnail_session_id")
         captions = body.get("captions")
         upload_id = body.get("upload_id")
@@ -6668,12 +6749,28 @@ async def process_endpoint(
         source_end = body.get("source_end")
         exact_range = body.get("exact_range")
         endcard_settings = body.get("endcard_settings")
+        intro_id = body.get("intro_id")
+        color_filter = body.get("color_filter")
 
     exact = str(exact_range).lower() in ("1", "true", "yes")
     try:
-        generation_endcard = endcard.generation_config(endcard_settings)
+        generation_endcard = endcard.generation_config(endcard_settings, allow_asset=not BILLING_ENABLED)
+        if generation_endcard and generation_endcard.get("asset_id"):
+            from local_store import require_local_admin
+            import local_endcard_assets
+            require_local_admin(request)
+            await asyncio.to_thread(local_endcard_assets.require_asset, OUTPUT_DIR, generation_endcard["asset_id"])
     except endcard.EndCardError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from hook_design import GenerationHookStyle, generation_config as parse_hook_design
+    try:
+        generation_hook_design = (GenerationHookStyle.model_validate(auto_hook_design).model_dump()
+                                  if isinstance(auto_hook_design, dict) else parse_hook_design(auto_hook_design))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid opening title design.") from exc
+    _intro_duration(intro_id)
+    if color_filter is not None and (not isinstance(color_filter, str) or color_filter not in video_looks.LOOKS):
+        raise HTTPException(status_code=400, detail="Choose an available visual look.")
     if not api_key and (BILLING_ENABLED or not (exact or llm_backend.active())):
         raise gemini_missing_error()
 
@@ -6750,9 +6847,9 @@ async def process_endpoint(
             raise HTTPException(status_code=400, detail=f"{name} must be an integer")
         return int(val) if integer else val
 
-    n_clips = _gen_control(target_clips, "target_clips", 1, 15, integer=True)
-    min_secs = _gen_control(clip_min_seconds, "clip_min_seconds", 5, 175)
-    max_secs = _gen_control(clip_max_seconds, "clip_max_seconds", 10, 180)
+    n_clips = _gen_control(target_clips, "target_clips", 1, 15 if BILLING_ENABLED else 60, integer=True)
+    min_secs = _gen_control(clip_min_seconds, "clip_min_seconds", 5, int(recut.MAX_TOTAL_SECONDS) - 5)
+    max_secs = _gen_control(clip_max_seconds, "clip_max_seconds", 10, int(recut.MAX_TOTAL_SECONDS))
     if min_secs is not None and max_secs is not None and max_secs < min_secs + 5:
         raise HTTPException(status_code=400,
                             detail="clip_max_seconds must be at least 5s above clip_min_seconds")
@@ -6819,6 +6916,15 @@ async def process_endpoint(
     job_output_dir = os.path.join(OUTPUT_DIR, job_id)
     _begin_job_dir(job_id)  # the sweeps keep its dir and source until it is in `jobs`
     os.makedirs(job_output_dir, exist_ok=True)
+    if generation_endcard and generation_endcard.get("asset_id"):
+        try:
+            await asyncio.to_thread(local_endcard_assets.copy_into_job, OUTPUT_DIR, job_output_dir, generation_endcard["asset_id"])
+        except endcard.EndCardError as exc:
+            await asyncio.to_thread(_discard_rejected_source, None, job_output_dir)
+            raise HTTPException(400, str(exc)) from exc
+        except BaseException:
+            await asyncio.to_thread(_discard_rejected_source, None, job_output_dir)
+            raise
     if replay_ext:
         replay_path = livestream.workspace(job_output_dir) / f"imported-chat{replay_ext}"
         total = 0
@@ -6855,6 +6961,8 @@ async def process_endpoint(
     # already takes.
     generation_options = layout_env(layouts)
     generation_options["CLIP_ENDCARD_JSON"] = json.dumps(generation_endcard, ensure_ascii=False)
+    generation_options["CLIP_INTRO_ID"] = intro_id or ""
+    generation_options["CLIP_COLOR_LOOK"] = color_filter or "original"
     if generation_options:
         print(f"[layouts] job={job_id} enabled={sorted(generation_options)}")
     if framing_method is not None:
@@ -6872,8 +6980,9 @@ async def process_endpoint(
             generation_options[env_name] = "0"
 
     hook_flag = str(auto_hook).lower()
-    if hook_flag in ("1", "true", "yes"):
+    if hook_flag in ("1", "true", "yes") or (generation_hook_design and auto_hook is None):
         generation_options["AUTO_HOOK"] = "1"
+        generation_options["AUTO_HOOK_DESIGN_JSON"] = json.dumps(generation_hook_design, separators=(",", ":"))
         from hooks import HOOK_STYLES
         if isinstance(auto_hook_style, str) and auto_hook_style in HOOK_STYLES:
             generation_options["AUTO_HOOK_STYLE"] = auto_hook_style
@@ -7962,6 +8071,9 @@ _JOB_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 @app.delete("/api/projects/{job_id}")
 async def delete_project(job_id: str, request: Request):
     """Delete one terminal project and its generated files."""
+    if not BILLING_ENABLED:
+        from local_store import require_local_admin
+        require_local_admin(request)
     if not _JOB_ID_RE.fullmatch(job_id):
         raise HTTPException(status_code=404, detail="Project not found")
     directory = Path(OUTPUT_DIR, job_id)
@@ -8005,7 +8117,23 @@ async def delete_project(job_id: str, request: Request):
 @app.post("/api/projects/{job_id}/restore")
 async def restore_project(job_id: str, request: Request):
     if not BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Not found")
+        import local_projects
+        from local_store import require_local_admin
+        require_local_admin(request)
+        _lease_project_request(request, job_id)
+        async with _rerender_locks.setdefault(job_id, asyncio.Lock()):
+            path = local_projects.directory(OUTPUT_DIR, job_id)
+            project = await asyncio.to_thread(local_projects.read_project, path, _canonical_clip_file)
+            if project is None or not project["clip_count"]:
+                raise HTTPException(404, "Project files are unavailable")
+            existing = jobs.get(job_id, {})
+            if existing.get("status") in ("queued", "processing", "review"):
+                raise HTTPException(409, "Project is still processing")
+            jobs[job_id] = {**existing, "job_id": job_id, "status": "completed", "progress": 100,
+                            "result": project["result"], "output_dir": str(path),
+                            "logs": existing.get("logs", []), "created_at": time.time()}
+            os.utime(path, None)
+            return {key: project[key] for key in ("job_id", "status", "result", "project_state", "title")}
     from sqlalchemy import select
     from cloud.auth import get_current_user_required
     from cloud.models import Project
@@ -8248,6 +8376,7 @@ async def _ensure_job_files(job_id: str, request: Request) -> bool:
 
 
 from editor import VideoEditor
+import caption_controls
 from subtitles import generate_srt, generate_ass, burn_subtitles, generate_srt_from_video, CAPTION_PRESETS
 from hooks import add_hook_and_cta_to_video, add_hook_to_video, create_hook_image, HOOK_SIZE_SCALE
 from translate import translate_video, get_supported_languages
@@ -8422,7 +8551,7 @@ async def _edit_clip_locked(req, request, job, body_key, final_api_key):
             if recap:
                 edited_filename = os.path.basename(recap)
 
-        edited_filename = await _append_endcard(os.path.join(OUTPUT_DIR, req.job_id), edited_filename, current_clip.get("endcard"))
+        edited_filename = await _apply_clip_bumpers(os.path.join(OUTPUT_DIR, req.job_id), edited_filename, current_clip)
         edited_filename = await _deliver(request, req.job_id, edited_filename)
         new_video_url = f"/videos/{req.job_id}/{edited_filename}"
 
@@ -8462,9 +8591,19 @@ async def _edit_clip_locked(req, request, job, body_key, final_api_key):
 class CaptionWordIn(BaseModel):
     """One user-edited caption word, clip-relative ms — the same shape the
     /transcript endpoint hands the subtitle modal."""
-    text: str
+    text: str = Field(max_length=500)
     startMs: int
     endMs: int
+
+
+def _caption_word_records(words, duration):
+    if len(words) > 2000:
+        raise HTTPException(status_code=400, detail="Too many caption words (max 2000).")
+    # Whisper's leading space keeps adjacent words separate in the renderer.
+    limit = round(duration * 1000)
+    return [{"word": " " + word.text.strip(), "start": word.startMs / 1000,
+             "end": min(word.endMs, limit) / 1000}
+            for word in words if word.text.strip() and 0 <= word.startMs < min(word.endMs, limit)]
 
 
 class SubtitleRequest(BaseModel):
@@ -8498,6 +8637,8 @@ class SubtitleRequest(BaseModel):
     # instead of regenerating from the stored transcript — without this, text
     # edits in the modal were silently discarded on the server render path.
     words: Optional[List[CaptionWordIn]] = None
+    caption_overrides: Optional[List[dict]] = Field(default=None, max_length=caption_controls.MAX_OVERRIDES)
+    caption_language: Optional[str] = Field(default=None, pattern=r"^[a-z]{2,3}$")
 
 
 async def _clip_caption_timeline(job_id, clip_index, request, *, include_saved_words=False):
@@ -8531,7 +8672,7 @@ async def _clip_caption_timeline(job_id, clip_index, request, *, include_saved_w
     if saved_words:
         duration = (recut.total_duration(recipe_segments) if recipe_segments
                     else clip.get('end', 0) - clip.get('start', 0))
-        transcript = _words_transcript(saved_words, transcript.get('language', 'en'))
+        transcript = _words_transcript(saved_words, clip.get('caption_language') or transcript.get('language', 'en'))
         clip_start, clip_end = 0.0, duration
     elif recipe_segments:
         transcript = recut.virtual_transcript(transcript, recipe_segments)
@@ -8547,11 +8688,12 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
     """Return word-level captions for a specific clip, formatted for Remotion."""
     from subtitles import merge_continuation_words
 
-    transcript, clip_start, clip_end, _ = await _clip_caption_timeline(job_id, clip_index, request)
-
     # ?format=srt|vtt downloads standard captions (grouped like the burned-in
     # text, same CAPTION_OFFSET_SECONDS nudge); default stays the Remotion JSON.
     fmt = (request.query_params.get("format") or "json").lower()
+    saved = fmt == 'json' and request.query_params.get('original') != '1'
+    transcript, clip_start, clip_end, clip = await _clip_caption_timeline(
+        job_id, clip_index, request, include_saved_words=saved)
     if fmt in ("srt", "vtt"):
         from subtitles import clip_subtitle_text
         text = clip_subtitle_text(transcript, clip_start, clip_end, fmt=fmt)
@@ -8571,27 +8713,47 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
         if text:
             captions.append({
                 "text": text,
-                "startMs": int(max(0, word['start'] - clip_start) * 1000),
-                "endMs": int(max(0, word['end'] - clip_start) * 1000),
+                "startMs": round(max(0, word['start'] - clip_start) * 1000),
+                "endMs": round(max(0, min(word['end'], clip_end) - clip_start) * 1000),
             })
 
     duration_sec = clip_end - clip_start
+    preview_url = None
+    if request.query_params.get('preview') == '1' and clip.get('video_url'):
+        directory = os.path.join(OUTPUT_DIR, job_id)
+        name = os.path.basename(clip['video_url'])
+        try:
+            body = await asyncio.to_thread(_clip_edit_body, directory, name)
+            plain = await asyncio.to_thread(_strip_burned_captions, directory, body)
+            if (os.path.isfile(os.path.join(directory, plain))
+                    and not re.match(r'^subtitled_\d+_', watermarked.clean_name(plain))):
+                preview = await _deliver(request, job_id, plain)
+                preview_url = f"/videos/{job_id}/{preview}"
+        except (HTTPException, OSError, RuntimeError):
+            pass
 
-    return {
+    response = {
         "captions": captions,
         "durationSec": duration_sec,
         "language": transcript.get('language', 'en'),
     }
+    if saved and (clip.get('caption_language') or clip.get('caption_overrides')):
+        response.update(captionLanguage=clip.get('caption_language'),
+                        captionOverrides=clip.get('caption_overrides') or [])
+    if request.query_params.get('preview') == '1':
+        response['previewUrl'] = preview_url
+    return response
 
 
 @app.get("/api/clip/{job_id}/{clip_index}/captions")
 async def export_clip_captions(job_id: str, clip_index: int, request: Request,
                                format: Literal["srt", "txt"] = "srt"):
-    """Export the saved cut's caption words in their original language."""
+    """Export visible caption text from the saved cut."""
     import subtitles as _subs
 
     transcript, clip_start, clip_end, clip = await _clip_caption_timeline(
         job_id, clip_index, request, include_saved_words=True)
+    transcript = caption_controls.with_overrides(transcript, clip.get('caption_overrides'))
     style = clip.get('caption_style') or {}
     defaults = _subs.AUTO_CAPTION_STYLE if not style else {"max_chars": 20, "max_duration": 2.0}
     max_chars = max(1, min(40, int(style.get("max_chars") or defaults["max_chars"])))
@@ -8606,9 +8768,10 @@ async def export_clip_captions(job_id: str, clip_index: int, request: Request,
         content, media_type = "\n".join(lines) + "\n", "text/plain"
     else:
         duration = clip_end - clip_start
+        intro_offset = _intro_duration(clip.get("intro_id"))
         content = "".join(
-            _subs.format_srt_block(index, block[0]['start'],
-                                   min(duration, max(word['end'] for word in block)), text)
+            _subs.format_srt_block(index, intro_offset + block[0]['start'],
+                                   intro_offset + min(duration, max(word['end'] for word in block)), text)
             for index, (block, text) in enumerate(zip(blocks, lines), 1))
         media_type = "application/x-subrip; charset=utf-8"
     filename = f"{job_id}_clip_{clip_index + 1:02d}.{format}"
@@ -8620,31 +8783,45 @@ async def export_clip_captions(job_id: str, clip_index: int, request: Request,
 
 @app.post("/api/clip/{job_id}/{clip_index}/translate-captions")
 async def translate_clip_captions(job_id: str, clip_index: int, request: Request):
-    """Translate one clip's captions into another language and return them as an
-    SRT file. This is TEXT, not dubbing: the audio is untouched and each caption
-    line keeps its timing. Body: ``{"target_lang": "es"}`` (an ISO code from
-    translate.SUPPORTED_LANGUAGES). A far cheaper, far more common ask than a
-    full re-dub, and it reuses the clip pipeline's existing Gemini key.
-    """
+    """Translate caption text for an SRT download or a burn-ready word draft."""
     import translate as _translate
     import subtitles as _subs
 
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:
         body = {}
-    target = str((body or {}).get("target_lang") or (body or {}).get("lang") or "").strip().lower()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Translation options must be a JSON object.")
+    target = str(body.get("target_lang") or body.get("lang") or "").strip().lower()
     if target not in _translate.SUPPORTED_LANGUAGES:
         raise HTTPException(status_code=400,
                             detail="Unsupported target_lang; see translate.SUPPORTED_LANGUAGES")
 
-    api_key = await resolve_gemini(request)
-    if not api_key:
+    fmt = body.get("format", "srt")
+    if fmt not in ("srt", "json"):
+        raise HTTPException(status_code=400, detail="Caption translation format must be srt or json.")
+    user = await require_managed_entitlement(request)
+    _check_editor_rate(user.id if user else None, bucket="caption-translation")
+    local_model = not BILLING_ENABLED and llm_backend.active()
+    api_key = None if local_model else await resolve_gemini(request)
+    if not api_key and not local_model:
         raise gemini_missing_error()
 
-    transcript, clip_start, clip_end, _ = await _clip_caption_timeline(job_id, clip_index, request)
+    transcript, clip_start, clip_end, clip = await _clip_caption_timeline(job_id, clip_index, request)
 
-    blocks = _subs._collect_word_blocks(transcript, clip_start, clip_end)
+    if body.get("words") is not None:
+        words = body['words']
+        if not isinstance(words, list) or len(words) > 2000:
+            raise HTTPException(status_code=400, detail="Enter up to 2000 valid caption words.")
+        try:
+            records = _caption_word_records([CaptionWordIn.model_validate(w) for w in words], clip_end - clip_start)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Enter valid caption words and timings.") from exc
+        if records:
+            transcript = _words_transcript(records, transcript.get('language', 'en'))
+            clip_start, clip_end = 0.0, clip_end - clip_start
+    blocks = _subs._collect_word_blocks(transcript, clip_start, clip_end, apply_offset=fmt == "srt")
     lines = [" ".join(w['word'] for w in block).strip() for block in blocks]
     if not lines:
         raise HTTPException(status_code=400, detail="This clip has no caption text")
@@ -8656,12 +8833,27 @@ async def translate_clip_captions(job_id: str, clip_index: int, request: Request
         resp = client.models.generate_content(model=model, contents=prompt)
         return getattr(resp, "text", "") or ""
 
-    translated = await asyncio.to_thread(
-        _translate.translate_caption_lines, lines,
-        _translate.SUPPORTED_LANGUAGES[target], _call_model)
+    def translate_batches():
+        language = _translate.SUPPORTED_LANGUAGES[target]
+        result = []
+        for start in range(0, len(lines), 64):
+            batch = lines[start:start + 64]
+            result.extend(_translate.translate_caption_lines_local(batch, language) if local_model else
+                          _translate.translate_caption_lines(batch, language, _call_model))
+        return result
 
+    try:
+        translated = await asyncio.to_thread(translate_batches)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="The caption translation provider did not complete the request.") from exc
+    if fmt == "json":
+        return {"captions": caption_controls.translated_words(blocks, translated), "language": target}
+
+    intro_offset = _intro_duration(clip.get("intro_id"))
+    duration = clip_end - clip_start
     srt = "".join(
-        _subs.format_srt_block(i, block[0]['start'], block[-1]['end'], text)
+        _subs.format_srt_block(i, intro_offset + block[0]['start'],
+                              intro_offset + min(duration, block[-1]['end']), text)
         for i, (block, text) in enumerate(zip(blocks, translated), 1))
     filename = f"{job_id}_clip_{clip_index + 1:02d}.{target}.srt"
     return Response(content=srt, media_type="application/x-subrip; charset=utf-8",
@@ -8787,6 +8979,12 @@ async def _broll_job(request, job_id, clip_index):
     if not 0 <= clip_index < len(clips):
         raise HTTPException(status_code=404, detail="Clip not found")
     return job, directory
+
+
+from media_library_routes import build_router as build_media_library_router
+
+app.include_router(build_media_library_router(
+    _broll_job, lambda job_id: _rerender_locks.setdefault(job_id, asyncio.Lock()), lambda: BILLING_ENABLED))
 
 
 @app.post("/api/clip/{job_id}/{clip_index}/broll/assets", status_code=201)
@@ -8984,7 +9182,9 @@ def _music_layer(config, directory):
     return (functools.partial(music.render, config=config),)
 
 
-def _cue_picture_layers(cues, segments):
+def _cue_picture_layers(cues, segments, directory):
+    if cue_effects.missing_audio_assets(cues, directory):
+        raise HTTPException(status_code=400, detail="Choose available audio for the uploaded sound cues.")
     placed = cue_effects.placements(cues, segments)
     return (functools.partial(cue_effects.render, placed=placed),) if placed else ()
 
@@ -9016,6 +9216,9 @@ async def delete_editor_asset(job_id: str, clip_index: int, kind: Literal["broll
         clips = data.get("shorts", [])
         for clip in clips:
             references = (clip.get(kind) or []) if kind == "broll" else [clip.get(kind) or {}]
+            if kind == "music":
+                references.extend(cue for cue in cue_effects.normalize(clip.get("cue_effects"))
+                                  if cue["kind"] == cue_effects.CUSTOM_SOUND)
             used_as_bottom_video = kind == "broll" and clip.get("bottom_video_asset_id") == asset_id
             if used_as_bottom_video or any(item.get("asset_id") == asset_id for item in references):
                 raise HTTPException(status_code=409, detail="Remove this asset from saved clips before deleting it.")
@@ -9120,10 +9323,11 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
         "cue_effects": cue_effects.normalize(clip.get("cue_effects")),
         "cue_effects_catalog": cue_effects.catalog(),
         "cue_max_effects": cue_effects.MAX_CUES,
+        "intro_id": clip.get("intro_id"),
+        "intro_duration": _intro_duration(clip.get("intro_id")),
         "endcard": clip.get("endcard"),
         "endcard_assets": [_endcard_asset_view(job_id, asset) for asset in endcard.assets(output_dir).values()],
-        "has_captions": bool(re.match(r'^subtitled_\d+_',
-                                      endcard.body_name(watermarked.clean_name(current_file)))),
+        "has_captions": bool(re.match(r'^subtitled_\d+_', _clip_body_filename(current_file))),
         "words": words_out,
         "source": {
             "available": bool(source_path or archived),
@@ -9166,6 +9370,7 @@ class MusicSettings(BaseModel):
 
 class ClipCue(BaseModel):
     kind: cue_effects.CueKind
+    asset_id: Optional[BrollAssetId] = None
     source_time: float = Field(ge=0, allow_inf_nan=False)
     duration: float = Field(ge=cue_effects.MIN_SECONDS, le=cue_effects.MAX_SECONDS, allow_inf_nan=False)
     volume: float = Field(default=cue_effects.DEFAULT_VOLUME, ge=0, le=1, allow_inf_nan=False)
@@ -9193,6 +9398,7 @@ class RerenderRequest(BaseModel):
     color_filter: Optional[Literal["original", "vivid", "warm", "cool", "cinematic", "monochrome"]] = None
     music: Optional[MusicSettings] = None
     cue_effects: Optional[List[ClipCue]] = Field(default=None, max_length=cue_effects.MAX_CUES)
+    intro_id: Optional[str] = Field(default=None, max_length=40)
     endcard: Optional[EndCardSettings] = None
 
 
@@ -9314,9 +9520,14 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     picture_layers = (*picture_layers, *_bottom_video_layer(bottom_video_asset_id, output_dir))
     music_config = (req.music.model_dump() if req.music else None) if "music" in req.model_fields_set else clip.get("music")
     picture_layers = (*picture_layers, *_music_layer(music_config, output_dir))
+    if any(cue.kind == cue_effects.CUSTOM_SOUND and cue.asset_id is None for cue in req.cue_effects or ()):
+        raise HTTPException(status_code=400, detail="Each uploaded sound cue needs an audio asset.")
     requested_cues = [cue.model_dump() for cue in req.cue_effects] if req.cue_effects is not None else clip.get("cue_effects")
     saved_cues = cue_effects.normalize(requested_cues)
-    picture_layers = (*picture_layers, *_cue_picture_layers(saved_cues, segments))
+    picture_layers = (*picture_layers, *_cue_picture_layers(saved_cues, segments, output_dir))
+    intro_changed = "intro_id" in req.model_fields_set
+    intro_id = req.intro_id if intro_changed else clip.get("intro_id")
+    intro_duration = _intro_duration(intro_id)
     endcard_changed = "endcard" in req.model_fields_set
     endcard_config = (req.endcard.model_dump() if req.endcard else None) if endcard_changed else clip.get("endcard")
     if endcard_config and endcard_config.get("asset_id") and endcard_config["asset_id"] not in endcard.assets(output_dir):
@@ -9324,7 +9535,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     overrides = None
     editing_layers = (req.broll is not None or req.color_filter is not None or bottom_video_changed
                       or req.cue_effects is not None
-                      or "music" in req.model_fields_set or endcard_changed)
+                      or "music" in req.model_fields_set or intro_changed or endcard_changed)
     if editing_layers and same_cut and framing == _clip_framing(clip, data):
         overrides = {int(key): value for key, value in (clip.get("crop_overrides") or {}).items()
                      if str(key).isdigit()} or None
@@ -9337,7 +9548,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         canonical_segments = recut.legacy_canonical_segments(canonical_range, viral)
         # Older initial renders kept the map only in the recipe. Once a recut
         # replaced that recipe it is ambiguous; use the source in that case.
-        served_body = endcard.body_name(watermarked.clean_name(os.path.basename(clip.get("video_url") or "")))
+        served_body = _clip_body_filename(os.path.basename(clip.get("video_url") or ""))
         try:
             legacy_duration = float(viral.get("duration") or 0)
         except (TypeError, ValueError):
@@ -9375,10 +9586,22 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
 
     keep_source_captions = force_strategy == "GAMEPLAY" and (
         data.get("source_subtitle_band") or (clip.get("assessment") or {}).get("source_captions"))
+    caption_words, caption_overrides = clip.get("caption_words"), clip.get("caption_overrides")
+    caption_language = clip.get("caption_language")
+    if not same_cut and (caption_words or caption_overrides):
+        # A trim or reorder within the existing cut can keep its clip-relative
+        # text and positions. New source material needs a fresh caption draft.
+        caption_cut = recut.remap_canonical_segments(segments, previous_segments) or []
+        caption_words, caption_overrides = caption_controls.recut_caption_state(
+            caption_words, caption_overrides, caption_cut)
+        if not caption_words:
+            caption_language = None
     v_transcript = (recut.virtual_transcript(transcript, segments)
                     if req.reapply_captions and not keep_source_captions else None)
-    if v_transcript is not None and same_cut and clip.get("caption_words"):
-        v_transcript = _words_transcript(clip["caption_words"], transcript.get("language", "en"))
+    if v_transcript is not None and caption_words:
+        v_transcript = _words_transcript(caption_words, caption_language or transcript.get("language", "en"))
+    if v_transcript is not None:
+        v_transcript = caption_controls.with_overrides(v_transcript, caption_overrides)
     text_overlay = _recut_text_overlay(clip, data)
 
     def run_recut():
@@ -9406,8 +9629,8 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     try:
         loop = asyncio.get_event_loop()
         served_name, _clean_recut_name = await loop.run_in_executor(None, run_recut)
-        served_name = await _append_endcard(output_dir, served_name, endcard_config)
-        export_duration = total + (endcard_config["duration"] if endcard_config else 0)
+        served_name = await _apply_clip_bumpers(output_dir, served_name, {"intro_id": intro_id, "endcard": endcard_config})
+        export_duration = total + intro_duration + (endcard_config["duration"] if endcard_config else 0)
         qa = await _check_edited_export(
             output_dir, served_name, export_duration, data.get("output_format", "auto"),
             canonical_path if fast else source_path, required=bool(span) or repairing)
@@ -9429,6 +9652,8 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                    'color_filter': color_filter,
                    'music': music_config,
                    'cue_effects': saved_cues,
+                   'intro_id': intro_id,
+                   'intro_duration': intro_duration,
                    'endcard': endcard_config,
                    'bottom_video_asset_id': bottom_video_asset_id,
                    # The stacked stretches of THIS render (empty on the fast
@@ -9443,10 +9668,9 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         # wrong shots (re-frame after trimming to re-apply by hand).
         if clip.get('crop_overrides') and not overrides:
             updates['crop_overrides'] = None
-        # Edited caption words are timed against the previous cut; the new one
-        # captions from the transcript (in the recorded style, if any).
-        if clip.get('caption_words') and not same_cut:
-            updates['caption_words'] = None
+        if not same_cut and any(clip.get(key) for key in ('caption_words', 'caption_overrides', 'caption_language')):
+            updates.update(caption_words=caption_words or None, caption_overrides=caption_overrides or None,
+                           caption_language=caption_language if caption_words else None)
         if req.broll is not None or clip.get('broll'):
             updates['broll'] = broll_layers
         if qa:
@@ -9479,12 +9703,14 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             "end": new_end,
             "duration": total,
             "export_duration": export_duration,
-            "has_captions": bool(re.match(r"^subtitled_\d+_", endcard.body_name(watermarked.clean_name(served_name)))),
+            "has_captions": bool(re.match(r"^subtitled_\d+_", _clip_body_filename(served_name))),
             "broll": broll_layers,
             "bottom_video_asset_id": bottom_video_asset_id,
             "color_filter": color_filter,
             "music": music_config,
             "cue_effects": saved_cues,
+            "intro_id": intro_id,
+            "intro_duration": intro_duration,
             "endcard": endcard_config,
             "render_path": "fast" if fast else "source",
             "mode": "normal",
@@ -9555,7 +9781,9 @@ def _clip_layers(clip, had_hook, had_captions):
     served file can be reused only for the layers it was burned with."""
     return json.dumps([had_hook and clip.get('auto_hook'), had_captions,
                        had_captions and clip.get('caption_style'),
-                       had_captions and clip.get('caption_words')],
+                       had_captions and clip.get('caption_words'),
+                       had_captions and clip.get('caption_overrides'),
+                       had_captions and clip.get('caption_language')],
                       sort_keys=True, default=str)
 
 
@@ -9723,7 +9951,7 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
             return name
 
         final = reuse or await loop.run_in_executor(None, layer)
-        final = await _append_endcard(output_dir, final, clip.get("endcard"))
+        final = await _apply_clip_bumpers(output_dir, final, clip)
         final = await _deliver(request, req.job_id, final)
         clip['video_url'] = f"/videos/{req.job_id}/{final}"
         write_json_atomic(json_files[0], data, indent=2)
@@ -10043,7 +10271,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     picture_layers = (*picture_layers, *_bottom_video_layer(clip.get("bottom_video_asset_id"), output_dir))
     picture_layers = (*picture_layers, *_music_layer(clip.get("music"), output_dir))
     saved_cues = cue_effects.normalize(clip.get("cue_effects"))
-    picture_layers = (*picture_layers, *_cue_picture_layers(saved_cues, segments))
+    picture_layers = (*picture_layers, *_cue_picture_layers(saved_cues, segments, output_dir))
 
     # A reframe re-renders the full cut from source — same work as a source-path
     # rerender, so it meters the same.
@@ -10057,7 +10285,10 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     v_transcript = (recut.virtual_transcript(data.get('transcript') or {}, segments)
                     if req.reapply_captions else None)
     if v_transcript is not None and clip.get("caption_words"):
-        v_transcript = _words_transcript(clip["caption_words"], (data.get("transcript") or {}).get("language", "en"))
+        v_transcript = _words_transcript(clip["caption_words"],
+                                         clip.get("caption_language") or v_transcript.get("language", "en"))
+    if v_transcript is not None:
+        v_transcript = caption_controls.with_overrides(v_transcript, clip.get("caption_overrides"))
 
     base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
     # The CLEAN base name, exactly as /api/clip/rerender does — never the
@@ -10088,8 +10319,10 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         loop = asyncio.get_event_loop()
         served_name, _clean = await loop.run_in_executor(None, run)
         endcard_config = clip.get("endcard")
-        served_name = await _append_endcard(output_dir, served_name, endcard_config)
-        export_duration = total + (endcard_config["duration"] if endcard_config else 0)
+        intro_id = clip.get("intro_id")
+        intro_duration = _intro_duration(intro_id)
+        served_name = await _apply_clip_bumpers(output_dir, served_name, clip)
+        export_duration = total + intro_duration + (endcard_config["duration"] if endcard_config else 0)
         qa = await _check_edited_export(
             output_dir, served_name, export_duration, data.get("output_format", "auto"),
             source_path, required=bool(span))
@@ -10133,6 +10366,8 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             "duration": total,
             "export_duration": export_duration,
             "cue_effects": saved_cues,
+            "intro_id": intro_id,
+            "intro_duration": intro_duration,
             "endcard": endcard_config,
             "framed_scenes": sorted(overrides),
             "mode": "normal",
@@ -10449,27 +10684,33 @@ async def _apply_subtitles(req, request, job):
         sub_start = clip_data.get('start', 0)
         sub_end = clip_data.get('end', 0)
 
-    # User-edited captions win over both: build a synthetic clip-relative
-    # transcript from them so the SRT/ASS generators burn the edited words
-    # verbatim (issue #69 — edits used to be dropped on this path).
+    # Edited words and clip-relative cue controls override the source transcript.
+    body_duration = sub_end - sub_start
     caption_words = clip_data.get('caption_words')
-    if req.words:
-        if len(req.words) > 2000:
-            raise HTTPException(status_code=400, detail="Too many caption words (max 2000).")
-        # Leading space = Whisper's word-boundary convention; without it the
-        # block collector treats each word as a continuation fragment and
-        # glues the whole line together.
-        edited = [
-            {"word": " " + w.text.strip(), "start": max(0.0, w.startMs / 1000.0),
-             "end": max(0.0, w.endMs / 1000.0)}
-            for w in req.words if w.text.strip() and w.endMs > w.startMs >= 0
-        ]
-        if edited:
-            caption_words = edited
+    caption_language = clip_data.get('caption_language')
+    if 'caption_language' in req.model_fields_set:
+        caption_language = req.caption_language
+        if caption_language:
+            from translate import SUPPORTED_LANGUAGES
+            if caption_language not in SUPPORTED_LANGUAGES:
+                raise HTTPException(status_code=400, detail="Unsupported caption language.")
+        elif clip_data.get('caption_language') and req.words is None:
+            caption_words = None
+    if req.words is not None:
+        caption_words = _caption_word_records(req.words, body_duration)
+    if caption_language and not caption_words:
+        raise HTTPException(status_code=400, detail="Translated caption words are required.")
+    try:
+        caption_overrides = caption_controls.normalize_overrides(
+            req.caption_overrides if 'caption_overrides' in req.model_fields_set else clip_data.get('caption_overrides'),
+            body_duration)
+    except caption_controls.CaptionControlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if caption_words:
-        sub_transcript = _words_transcript(caption_words, transcript.get("language", "en"))
-        sub_start, sub_end = 0.0, sub_transcript["segments"][0]["end"]
+        sub_transcript = _words_transcript(caption_words, caption_language or transcript.get("language", "en"))
+        sub_start, sub_end = 0.0, body_duration
         caption_words = sub_transcript["segments"][0]["words"]
+    sub_transcript = caption_controls.with_overrides(sub_transcript, caption_overrides)
 
     # Video Path
     if req.input_filename:
@@ -10495,7 +10736,8 @@ async def _apply_subtitles(req, request, job):
     # Define outputs
     generation_id = time.time_ns()
     is_karaoke = req.style == "karaoke"
-    srt_filename = f"subs_{req.clip_index}_{generation_id}.{'ass' if is_karaoke else 'srt'}"
+    use_ass = is_karaoke or bool(caption_overrides)
+    srt_filename = f"subs_{req.clip_index}_{generation_id}.{'ass' if use_ass else 'srt'}"
     srt_path = os.path.join(output_dir, srt_filename)
 
     # Style options shared by the karaoke ASS generator paths.
@@ -10538,9 +10780,9 @@ async def _apply_subtitles(req, request, job):
     #
     # The dubbed path is the exception and keeps the charge: it runs a fresh
     # Whisper transcription over the translated audio, which is real work.
-    is_dubbed = filename.startswith("translated_")
-    subtitle_minutes = (_cloud_config.subtitle_minutes_for(filename)
-                        if BILLING_ENABLED else 0)
+    is_dubbed = (filename.startswith("translated_") and req.words is None
+                 and not caption_language and not caption_overrides)
+    subtitle_minutes = (_cloud_config.subtitle_minutes_for(filename) if BILLING_ENABLED and is_dubbed else 0)
     reservation_id = await reserve_managed_action(
         request, subtitle_minutes, req.job_id, "subtitle")
 
@@ -10581,7 +10823,7 @@ async def _apply_subtitles(req, request, job):
                 sub_transcript, sub_start, sub_end, caption_style, seam_ranges)
             if not success:
                 raise HTTPException(status_code=400, detail="No words found for this clip range.")
-        output_filename = await _append_endcard(output_dir, output_filename, clip_data.get("endcard"))
+        output_filename = await _apply_clip_bumpers(output_dir, output_filename, clip_data)
     except Exception as e:
         print(f"❌ Subtitle Error: {e}")
         if reservation_id:
@@ -10598,11 +10840,11 @@ async def _apply_subtitles(req, request, job):
     # 3. Update Result and Metadata
     # Update InMemory Jobs
     new_url = f"/videos/{req.job_id}/{output_filename}"
+    edits = {"caption_words": caption_words or None, "caption_overrides": caption_overrides,
+             "caption_language": caption_language}
     for index, view_clip in enumerate((job.get('result') or {}).get('clips', [])):
         if view_clip.get('clip_index', index) == req.clip_index:
-            view_clip.update(video_url=new_url, caption_style=caption_style)
-            if caption_words:
-                view_clip['caption_words'] = caption_words
+            view_clip.update(video_url=new_url, caption_style=caption_style, **edits)
             break
     
     # Update Metadata on Disk (Persistence)
@@ -10612,10 +10854,7 @@ async def _apply_subtitles(req, request, job):
             # The look (and edited words) the hook / edit / recut paths burn
             # again when they put captions back (_reapply_captions, #82).
             clips[req.clip_index]['caption_style'] = caption_style
-            if caption_words:
-                clips[req.clip_index]['caption_words'] = caption_words
-            else:
-                clips[req.clip_index].pop('caption_words', None)
+            clips[req.clip_index].update(edits)
             # Update the main data structure
             data['shorts'] = clips
             
@@ -10682,7 +10921,7 @@ async def _remove_subtitles_locked(req, request, job):
 
     # Free plan: the un-captioned file is served through its wm_ copy, which
     # is reused when the clip shipped that way (no encode).
-    filename = await _append_endcard(output_dir, filename, clips[req.clip_index].get("endcard"))
+    filename = await _apply_clip_bumpers(output_dir, filename, clips[req.clip_index])
     filename = await _deliver(request, req.job_id, filename)
     new_url = f"/videos/{req.job_id}/{filename}"
     if (view_clip := _result_clip(job, req.clip_index)) is not None:
@@ -10698,14 +10937,7 @@ async def _remove_subtitles_locked(req, request, job):
     return {"success": True, "new_video_url": new_url}
 
 
-class HookDesign(BaseModel):
-    shape: Literal["pill", "box", "none"] = "pill"
-    text_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
-    background_color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
-    outline_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
-    outline_width: int = Field(default=0, ge=0, le=20)
-    corner_radius: int = Field(default=24, ge=0, le=120)
-    text_case: Literal["as_written", "uppercase"] = "as_written"
+from hook_design import HookDesign
 
 
 HOOK_DESIGN_TEXT_LIMIT = 240
@@ -10893,7 +11125,7 @@ async def _save_clip_text(req: HookRequest, request: Request, job):
                 raise HTTPException(status_code=409, detail="The clip's captions could not be reapplied.")
             output_path = captioned
 
-        output_filename = await _append_endcard(output_dir, os.path.basename(output_path), clip_data.get("endcard"))
+        output_filename = await _apply_clip_bumpers(output_dir, os.path.basename(output_path), clip_data)
         output_filename = await _deliver(request, req.job_id, output_filename)
         new_url = f"/videos/{req.job_id}/{output_filename}"
         clip_data['video_url'] = new_url
@@ -11037,7 +11269,7 @@ async def _translate_clip_locked(req, request, job, x_elevenlabs_key):
     await loop.run_in_executor(
         None, lambda: mark_ai_generated(output_path, "AI voice dubbing"))
 
-    output_filename = await _append_endcard(output_dir, output_filename, clip_data.get("endcard"))
+    output_filename = await _apply_clip_bumpers(output_dir, output_filename, clip_data)
     await loop.run_in_executor(
         None, lambda: mark_ai_generated(os.path.join(output_dir, output_filename), "AI voice dubbing"))
     output_filename = await _deliver(request, req.job_id, output_filename)
@@ -11375,9 +11607,9 @@ async def social_post_status(request_id: str, request: Request):
     itself can still fail per platform, and the dashboard used to say "Posted
     successfully!" either way.
     """
-    owner = _post_request_owners.get(request_id)
-    if owner is None:
+    if request_id not in _post_request_owners:
         return {"status": "unknown"}
+    owner = _post_request_owners[request_id]
     if owner != await _owner_id(request):
         raise HTTPException(status_code=404, detail="Not found")
     upload_key, _ = await resolve_upload_post(request, None)
@@ -13457,3 +13689,164 @@ async def saasshorts_voices(
         ],
         "source": "defaults",
     }
+
+
+def _apply_local_settings(settings):
+    global JOB_RETENTION_SECONDS, SOURCE_RETENTION_SECONDS
+    if BILLING_ENABLED:
+        return
+    days = settings.get("retention_days")
+    JOB_RETENTION_SECONDS = 0 if settings.get("keep_projects", True) else int(settings.get("retention_seconds", int(days or 1) * 86400))
+    SOURCE_RETENTION_SECONDS = 0 if settings.get("keep_projects", True) else int(settings.get("source_retention_seconds", JOB_RETENTION_SECONDS))
+
+
+async def _local_api_post(path, body):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 0)),
+                                base_url="http://localhost", timeout=600) as client:
+        response = await client.post(path, json=body)
+        if response.status_code >= 400:
+            raise HTTPException(response.status_code, "The local workflow request could not be completed")
+        return response.json()
+
+
+async def _local_job_status(job_id):
+    job = jobs.get(job_id)
+    if job:
+        return {"status": job["status"], "result": job.get("result")}
+    return None
+
+
+async def _local_probe_duration(url):
+    facts = await _probe_youtube_quality(url)
+    return facts.get("duration")
+
+
+async def _local_publish(job_id, index, workflow, offset, dedupe_key):
+    from zoneinfo import ZoneInfo
+    local = datetime.now(ZoneInfo(workflow["timezone"]))
+    when = local.replace(hour=workflow["publish_hour"], minute=0, second=0, microsecond=0)
+    if when <= local:
+        when += timedelta(days=1)
+    when += timedelta(days=offset)
+    # The durable runner claims publishing before calling here. An uncertain
+    # response is held for manual reconciliation instead of replaying a post.
+    return await _local_api_post("/api/social/post", {"job_id": job_id, "clip_index": index,
+        "platforms": workflow["platforms"], "user_id": os.environ.get("UPLOAD_POST_USER"),
+        "scheduled_date": when.isoformat(), "timezone": workflow["timezone"],
+        "pinterest_board_id": workflow.get("pinterest_board_id")})
+
+
+async def _local_render_generated(job_id, idea, settings):
+    import local_generation
+    import local_projects
+    lease = _project_lease(job_id, exclusive=True)
+    try:
+        if project_files.deleted(OUTPUT_DIR, job_id):
+            raise HTTPException(409, "The generated project was deleted")
+        _begin_job_dir(job_id)
+        jobs[job_id] = {"status": "processing", "logs": _TimedLog(["Rendering the local narrated template."]),
+                        "output_dir": os.path.join(OUTPUT_DIR, job_id)}
+        def progress(message):
+            from local_store import Store
+            if job_id in jobs:
+                jobs[job_id]["logs"].append(message)
+            store = Store(OUTPUT_DIR)
+            mapping = store.get("queue_jobs", job_id)
+            if mapping:
+                with store.transaction() as connection:
+                    entry = Store.read(connection, "queue", mapping["queue_id"])
+                    if entry and entry["status"] == "cancelled":
+                        raise local_generation.GenerationCancelled()
+                    if entry and entry["status"] == "rendering":
+                        entry["message"] = message
+                        Store.write(connection, "queue", entry["id"], entry)
+        task = asyncio.create_task(asyncio.to_thread(local_generation.render, OUTPUT_DIR, job_id, idea, settings,
+                                                     on_progress=progress))
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The encoder owns its files until it exits, including shutdown.
+            await task
+            raise
+        project = local_projects.read_project(Path(OUTPUT_DIR, job_id), _canonical_clip_file)
+        jobs[job_id].update(status="completed", result=project["result"])
+        return result
+    except local_generation.GenerationCancelled:
+        if job_id in jobs:
+            jobs[job_id]["status"] = "cancelled"
+        raise
+    except Exception:
+        if job_id in jobs:
+            jobs[job_id]["status"] = "failed"
+        raise
+    finally:
+        _end_job_dir(job_id)
+        if lease:
+            lease.close()
+
+
+async def _local_campaign_publish(clip, entry):
+    from local_campaign_provider import campaign_file
+    path = campaign_file(OUTPUT_DIR, clip)
+    lease = _project_lease(clip["job_id"])
+    try:
+        # Revalidate after acquiring the lease; deletion takes an exclusive one.
+        path = campaign_file(OUTPUT_DIR, clip)
+        return await _campaign_provider.publish(clip, entry, path)
+    finally:
+        if lease:
+            lease.close()
+
+
+async def _local_marketplace_payment_loop():
+    while True:
+        if not _draining and _read_instance_marker() in (None, INSTANCE_ID):
+            try:
+                await _marketplace_payments.auto_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Provider claims and uncertainty are retained in the ledger.
+                # No response body or credential belongs in a background log.
+                pass
+        await asyncio.sleep(60)
+
+
+if not BILLING_ENABLED:
+    import local_automation
+    import local_generation
+    import local_projects
+    import local_marketplace
+    import local_marketplace_public
+    import local_marketplace_payments
+    import local_campaign_rewards
+    import local_campaign_provider
+    from local_public_boundary import OwnerSurfaceGuard
+    import local_endcard_assets
+    _local_runner = local_automation.Runner(lambda: OUTPUT_DIR,
+        submit=lambda body: _local_api_post("/api/process", body), job_status=_local_job_status,
+        publish=_local_publish, render_generated=_local_render_generated,
+        preview=local_generation.preview, templates=local_generation.templates, probe=_local_probe_duration,
+        is_active=lambda: not _draining)
+    _campaign_provider = local_campaign_provider.Adapter(lambda: OUTPUT_DIR)
+    _marketplace_payments = local_marketplace_payments.Payments(lambda: OUTPUT_DIR)
+    _campaign_rewards = local_campaign_rewards.Rewards(lambda: OUTPUT_DIR)
+    _campaign_runner = local_campaign_rewards.Runner(_campaign_rewards,
+        submit=lambda body: _local_api_post("/api/process", body), job_status=_local_job_status,
+        publish=_local_campaign_publish, post_status=_campaign_provider.post_status,
+        connect_profile=_campaign_provider.connect_profile, metrics=_campaign_provider.metrics,
+        enabled=lambda: all(local_marketplace_payments.settings(OUTPUT_DIR)[name]
+                            for name in ("public_enabled", "native_enabled")),
+        is_active=lambda: not _draining and _read_instance_marker() in (None, INSTANCE_ID),
+        capabilities=lambda: {"clipping_configured": bool(os.environ.get("GEMINI_API_KEY") or llm_backend.active()),
+            "publishing_configured": _campaign_provider.configured(),
+            "metrics_configured": _campaign_provider.configured()})
+    app.include_router(local_settings.build_router(lambda: OUTPUT_DIR, _apply_local_settings))
+    app.include_router(local_projects.build_router(lambda: OUTPUT_DIR, _canonical_clip_file,
+        lambda job_id: _rerender_locks.setdefault(job_id, asyncio.Lock())))
+    app.include_router(local_automation.build_router(_local_runner))
+    app.include_router(local_marketplace.build_router(lambda: OUTPUT_DIR))
+    app.include_router(local_marketplace_public.build_owner_router(lambda: OUTPUT_DIR))
+    app.include_router(local_campaign_rewards.build_owner_router(lambda: OUTPUT_DIR))
+    app.include_router(local_endcard_assets.build_router(lambda: OUTPUT_DIR))
+    app.add_middleware(OwnerSurfaceGuard, output_dir=lambda: OUTPUT_DIR)

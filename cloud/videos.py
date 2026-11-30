@@ -31,7 +31,7 @@ def _clip_title(clip) -> str:
     return clip.get("title") or clip.get("video_title_for_youtube_short") or "Short"
 
 
-_LAYER_PREFIX = re.compile(r'^(?:endcard_[a-f0-9]{8}_|subtitled_\d+_|hooked_\d+_|hook_)(.+)$')
+_LAYER_PREFIX = re.compile(r'^(?:(?:intro|endcard)_[a-f0-9]{8}_|subtitled_\d+_|hooked_\d+_|hook_)(.+)$')
 
 
 def _canonical_name(base_name, clip_index):
@@ -292,6 +292,8 @@ def _snapshot_dependencies(job_id, metadata_name, snapshot):
             ident = (clip.get(kind) or {}).get("asset_id")
             if ident is not None:
                 references.append((kind, ident, extension))
+        references.extend(("music", cue.get("asset_id"), "m4a")
+                          for cue in clip.get("cue_effects") or [] if cue.get("kind") == "custom_sound")
         for kind, ident, extension in references:
             if not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
                 raise ValueError("The project snapshot contains an invalid editor asset ID.")

@@ -80,6 +80,11 @@ class TestNormalizeSegments:
         with pytest.raises(recut.RecutError):
             recut.normalize_segments([_seg(0, recut.MAX_TOTAL_SECONDS + 10)])
 
+    def test_ten_minute_recuts_are_accepted(self):
+        segments = [_seg(0, 300), _seg(400, 700)]
+        assert recut.normalize_segments(segments) == segments
+        assert recut.total_duration(segments) == 600.0
+
 
 class TestRangeMath:
     def test_total_duration(self):

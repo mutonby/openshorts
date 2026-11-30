@@ -4,7 +4,11 @@ import { track } from '../lib/analytics';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
 import SourceCost from './SourceCost';
+import GenerationHookEditor from './GenerationHookEditor';
+import IntroLibraryEditor from './IntroLibraryEditor';
+import GenerationEndCardEditor from './GenerationEndCardEditor';
 import { useAuth } from '../contexts/AuthContext';
+import { readGenerationHookDesign, storeGenerationHookDesign } from '../lib/hookDesigns';
 import { FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from '../lib/clipProgress';
 
 const SUPPORTED_PLATFORMS = [
@@ -17,7 +21,7 @@ const FRAMING_OPTIONS = [
     { value: 'gameplay', label: 'Gameplay priority', hint: 'The game large, with its original facecam kept whole inside it. When the moment is the streamer\'s reaction, the facecam gets its own band. Auto captions use a smaller style.' },
     { value: 'streamer', label: 'Streamer stack', hint: 'Facecam on top, gameplay below, the classic stream-clip format. The facecam is sized from its own resolution and the streamer appears once. Falls back to Gameplay priority when no webcam overlay is found.' },
     { value: 'motion', label: 'Follow motion', hint: 'Frames the action in moving footage, such as gameplay and sports.' },
-    { value: 'sports', label: 'Sports action', hint: 'Follows the ball when it can be tracked through a shot. Otherwise it follows clear motion or keeps the whole picture.' },
+    { value: 'sports', label: 'Sports action', hint: 'Follows the ball and keeps both athletes in frame when a reliable track fits the crop. Wide play stays in view.' },
     { value: 'detail', label: 'Follow detail', hint: 'Frames the strongest visual detail in steadier shots.' },
     { value: 'center', label: 'Center crop', hint: 'Fills the output frame with a fixed crop from the center.' },
     { value: 'fit', label: 'Keep full picture', hint: 'Keeps the entire source visible, with a blurred background around it.' },
@@ -73,7 +77,8 @@ const readVideoDuration = (file) => new Promise((resolve) => {
 });
 
 export default function MediaInput({ onProcess, isProcessing }) {
-    const { plan } = useAuth();
+    const { plan, user, billingEnabled } = useAuth();
+    const accountId = user?.id;
     const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
     const [reviewAvailable, setReviewAvailable] = useState(false);
     const [reviewCandidates, setReviewCandidates] = useState(true);
@@ -104,6 +109,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
         } catch { return defaultFraming; }
     });
     const [captions, setCaptions] = useState(true);
+    const [introId, setIntroId] = useState(null);
     const [endcard, setEndcard] = useState(null);
     // The viral edit for game framings (viral_edit.py), remembered per browser.
     const [viralEdit, setViralEdit] = useState(() => {
@@ -134,6 +140,8 @@ export default function MediaInput({ onProcess, isProcessing }) {
         // v2 key: the default became 'pill'; an old saved 'classic' was just the old default.
         try { return localStorage.getItem('os_auto_hook_style_v2') || 'pill'; } catch { return 'pill'; }
     });
+    const [hookDesign, setHookDesign] = useState(() => readGenerationHookDesign(accountId));
+    useEffect(() => setHookDesign(readGenerationHookDesign(accountId)), [accountId]);
     // Layout: 'auto' lets the AI pick per video (server default); the others
     // force one on so a podcast host who knows what they uploaded doesn't
     // depend on the detector, and 'none' keeps the plain single crop.
@@ -235,11 +243,13 @@ export default function MediaInput({ onProcess, isProcessing }) {
             clipMinSeconds: exactRange ? null : clipMinSeconds || null,
             clipMaxSeconds: exactRange ? null : clipMaxSeconds || null,
             autoHook: !exactRange && autoHook,
-            autoHookStyle,
+            autoHookStyle: autoHookStyle === 'custom' ? hookDesign.style : autoHookStyle,
+            autoHookDesign: autoHookStyle === 'custom' && autoHook && !exactRange ? hookDesign : null,
             framingMethod: showFraming ? framingMethod : null,
             sourceAudioLanguage: canChooseAudio ? audioLanguage || null : null,
             layout: showLegacyLayout ? layout : null,
             captions,
+            introId,
             endcard,
             viralEdit: gameplayLike ? viralEdit : null,
             framingFocus: gameplayLike && framingFocus !== 'auto' ? framingFocus : null,
@@ -261,6 +271,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
             localStorage.setItem('os_framing_method', framingMethod);
             localStorage.setItem('os_framing_focus', framingFocus);
         } catch { /* ignore */ }
+        if (autoHookStyle === 'custom') storeGenerationHookDesign(accountId, hookDesign);
         if (mode === 'url' && url.trim()) {
             onProcess({ type: 'url', payload: url.trim(), acknowledged: true, outputFormat, ...advanced });
         } else if (mode === 'file' && file && !fileTooShort) {
@@ -551,7 +562,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             <label>
                                 <span className="eyebrow mb-1.5 block">Clip target</span>
                                 <input
-                                    type="number" min="1" max="15" step="1"
+                                    type="number" min="1" max={billingEnabled ? MAX_CLIPS_PER_VIDEO : 60} step="1"
                                     value={targetClips}
                                     onChange={(e) => setTargetClips(e.target.value)}
                                     placeholder="auto"
@@ -561,7 +572,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             <label>
                                 <span className="eyebrow mb-1.5 block">Min length (s)</span>
                                 <input
-                                    type="number" min="5" max="175" step="1"
+                                    type="number" min="5" max="595" step="1"
                                     value={clipMinSeconds}
                                     onChange={(e) => setClipMinSeconds(e.target.value)}
                                     placeholder="15"
@@ -571,7 +582,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             <label>
                                 <span className="eyebrow mb-1.5 block">Max length (s)</span>
                                 <input
-                                    type="number" min="10" max="180" step="1"
+                                    type="number" min="10" max="600" step="1"
                                     value={clipMaxSeconds}
                                     onChange={(e) => setClipMaxSeconds(e.target.value)}
                                     placeholder="60"
@@ -590,25 +601,8 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                 <input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="w-4 h-4 accent-brass" />
                                 Add captions
                             </label>
-                            <div className="sm:col-span-3 space-y-2 border-t border-rule pt-3">
-                                <label className="flex items-center gap-2 text-sm text-ink2">
-                                    <input type="checkbox" checked={!!endcard} className="w-4 h-4 accent-brass"
-                                        onChange={(event) => setEndcard(event.target.checked ? { text: 'Follow for more', handle: '', duration: 2, sound: 'chime' } : null)} />
-                                    Add end card
-                                </label>
-                                {endcard && <div className="grid sm:grid-cols-2 gap-2">
-                                    <label className="text-sm">Message<input className="input-field mt-1" maxLength={96} value={endcard.text}
-                                        onChange={(event) => setEndcard({ ...endcard, text: event.target.value })} /></label>
-                                    <label className="text-sm">Channel handle<input className="input-field mt-1" maxLength={40} value={endcard.handle}
-                                        onChange={(event) => setEndcard({ ...endcard, handle: event.target.value })} /></label>
-                                    <label className="text-sm">End card length<select className="input-field mt-1" value={endcard.duration}
-                                        onChange={(event) => setEndcard({ ...endcard, duration: Number(event.target.value) })}>
-                                        {[1, 2, 3].map((seconds) => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
-                                    </select></label>
-                                    <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={endcard.sound === 'chime'}
-                                        className="w-4 h-4 accent-brass" onChange={(event) => setEndcard({ ...endcard, sound: event.target.checked ? 'chime' : 'silent' })} />Chime</label>
-                                </div>}
-                            </div>
+                            <div className="sm:col-span-3"><IntroLibraryEditor value={introId} onChange={setIntroId} /></div>
+                            <div className="sm:col-span-3"><GenerationEndCardEditor value={endcard} onChange={setEndcard} allowArtwork={!billingEnabled} /></div>
                             {!exactRange && <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
                                 <label className="flex items-center gap-2 text-xs text-ink2 cursor-pointer select-none">
                                     <input
@@ -633,7 +627,11 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                         <option value="red">Red</option>
                                         <option value="outline">Outline</option>
                                         <option value="outline_yellow">Outline+</option>
+                                        <option value="custom">Custom design</option>
                                     </select>
+                                )}
+                                {autoHook && autoHookStyle === 'custom' && (
+                                    <GenerationHookEditor accountId={accountId} profile={hookDesign} onChange={setHookDesign} />
                                 )}
                             </div>}
                         </div>

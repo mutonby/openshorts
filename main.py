@@ -1902,7 +1902,11 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     except ValueError:
         seconds = 5.0
     try:
-        from hooks import add_hook_to_video, HOOK_STYLES
+        from hook_design import generation_config
+        from hooks import add_hook_to_video, HOOK_SIZE_SCALE, HOOK_STYLES
+        profile = generation_config(os.environ.get("AUTO_HOOK_DESIGN_JSON"))
+        if profile:
+            style = profile["style"]
         if style not in HOOK_STYLES:
             style = "pill"
         output_dir = os.path.dirname(clip_path)
@@ -1912,13 +1916,19 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
         # the layout ranges say where the captions sit (the seam on SPLIT).
         config = {"text": text, "style": style, "position": "auto",
                   "duration_seconds": seconds}
+        if profile:
+            config.update(profile)
         place = {"position": "auto", "layout_ranges": clip.get('layout_ranges'),
                  "has_captions": bool(captions)}
+        if profile:
+            place.update(position=profile["position"], font=profile["font"],
+                         font_scale=HOOK_SIZE_SCALE[profile["size"]], design=profile["design"])
         if framing.resolve(clip.get('framing_method')) != "legacy" or any(
             span.get("layout") in ("gameplay", "stack") for span in clip.get("layout_ranges") or []
         ):
             place["face_aware"] = False
-        if any(span.get("layout") == "stack" for span in clip.get("layout_ranges") or []):
+        if place["position"] == "auto" and any(
+                span.get("layout") == "stack" for span in clip.get("layout_ranges") or []):
             # Streamer stack: the title bar sits on the seam between the
             # facecam and the gameplay, over neither the face nor the action.
             place["position"] = "seam"
@@ -3355,7 +3365,17 @@ if __name__ == '__main__':
     framing_method = framing.resolve(args.framing_method)
     exact_range = os.environ.get("CLIP_EXACT_RANGE") == "1"
     import endcard
-    generation_endcard = endcard.generation_config(os.environ.get("CLIP_ENDCARD_JSON"))
+    import media_library
+    generation_endcard = endcard.generation_config(os.environ.get("CLIP_ENDCARD_JSON"), allow_asset=True)
+    generation_intro = os.environ.get("CLIP_INTRO_ID") or None
+    import video_looks
+    generation_look = os.environ.get("CLIP_COLOR_LOOK", "original")
+    if generation_look not in video_looks.LOOKS:
+        parser.error("Choose an available visual look.")
+    try:
+        intro_seconds = media_library.intro_duration(generation_intro)
+    except media_library.MediaLibraryError as exc:
+        parser.error(str(exc))
     editorial = not exact_range and (args.review_candidates or framing.gameplay_like(framing_method))
 
     script_start_time = time.time()
@@ -3942,6 +3962,8 @@ if __name__ == '__main__':
                     # on, and the timeline they are laid on (its cuts); the
                     # canonical reframe stays, it is the clip's normal mode.
                     base_path, words, w_start, w_end = clip_final_path, transcript, start, end
+                    if success:
+                        deliver_path = base_path = video_looks.generation_copy(clip_final_path, clip, generation_look)
                     if edited:
                         # Captions, hook and the export check follow the edit.
                         import recut as _recut
@@ -3958,7 +3980,7 @@ if __name__ == '__main__':
                         if source_has_captions or (clip.get("assessment") or {}).get("source_captions"):
                             words = None
                             print(f"   Clip {i+1} keeps its source captions.")
-                    pro = pro_clip(clip_final_path, clip, transcript) if success and not (gameplay or exact_range) else None
+                    pro = pro_clip(base_path, clip, transcript) if success and not (gameplay or exact_range) else None
                     if pro:
                         deliver_path = base_path = pro[0]
                         words, w_start, w_end = pro[1:]
@@ -3986,12 +4008,19 @@ if __name__ == '__main__':
                                 style=cap_style)
                         served = captioned or deliver_path
                         export_seconds = w_end - w_start
-                        if generation_endcard:
+                        if generation_intro or generation_endcard:
                             import watermarked
                             body = os.path.join(os.path.dirname(served), watermarked.clean_name(os.path.basename(served)))
                             if not os.path.isfile(body):
                                 clean_twin.materialize(os.path.dirname(body), os.path.basename(body))
-                            served = str(endcard.append(body, generation_endcard))
+                            served = body
+                        if generation_intro:
+                            served = str(media_library.prepend_intro(served, generation_intro))
+                            clip["intro_id"] = generation_intro
+                            clip["intro_duration"] = intro_seconds
+                            export_seconds += intro_seconds
+                        if generation_endcard:
+                            served = str(endcard.append(served, generation_endcard))
                             clip["endcard"] = dict(generation_endcard)
                             export_seconds += generation_endcard["duration"]
                         if os.environ.get("WATERMARK") == "1":

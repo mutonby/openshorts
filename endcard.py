@@ -31,8 +31,8 @@ class EndCardError(ValueError):
     pass
 
 
-def generation_config(raw):
-    """Read a bounded text-only card setting shared by server and workers."""
+def generation_config(raw, *, allow_asset=False):
+    """Read a bounded card setting. Artwork needs an explicit local asset path."""
     if raw is None or raw == "":
         return None
     try:
@@ -42,14 +42,21 @@ def generation_config(raw):
             raw = json.loads(raw)
         if raw is None:
             return None
-        if not isinstance(raw, dict) or set(raw) - {"text", "handle", "duration", "sound"}:
+        fields = {"text", "handle", "duration", "sound"} | ({"asset_id"} if allow_asset else set())
+        if not isinstance(raw, dict) or set(raw) - fields:
             raise ValueError
         text, handle = raw.get("text", "Follow for more"), raw.get("handle", "")
         duration, sound = raw.get("duration", 2), raw.get("sound", "chime")
         if (not isinstance(text, str) or len(text) > 96 or not isinstance(handle, str) or len(handle) > 40
                 or type(duration) is not int or duration not in (1, 2, 3) or sound not in ("silent", "chime")):
             raise ValueError
-        return {"text": text.strip(), "handle": handle.strip(), "duration": duration, "sound": sound}
+        value = {"text": text.strip(), "handle": handle.strip(), "duration": duration, "sound": sound}
+        asset_id = raw.get("asset_id")
+        if asset_id is not None:
+            if not isinstance(asset_id, str) or not re.fullmatch(ASSET_ID, asset_id):
+                raise ValueError
+            value["asset_id"] = asset_id
+        return value
     except (ValueError, TypeError) as exc:
         raise EndCardError("Choose an end-card message up to 96 characters, a handle up to 40 characters, and 1–3 seconds.") from exc
 

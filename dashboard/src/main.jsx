@@ -15,6 +15,8 @@ import CookieBanner from './components/CookieBanner'
 const App = lazy(() => import('./App.jsx'))
 const Legal = lazy(() => import('./Legal.jsx'))
 const OAuthConsent = lazy(() => import('./components/OAuthConsent'))
+const CreatorMarketplacePortal = lazy(() => import('./components/CreatorMarketplacePortal'))
+const publicMarketplaceOnly = document.querySelector('meta[name="openshorts-public-marketplace"]')?.content === 'true';
 
 function PageShell({ title, children }) {
   return (
@@ -104,7 +106,9 @@ function DeletedView() {
 
 function Root() {
   const resolveView = () => {
+    if (publicMarketplaceOnly) return 'marketplace';
     const hash = window.location.hash || '';
+    if (hash.startsWith('#marketplace') || hash.startsWith('#/marketplace')) return 'marketplace';
     if (hash.startsWith('#/auth/')) return 'auth';       // AuthContext consumes then redirects
     if (hash.startsWith('#/oauth/authorize')) return 'oauth';
     if (hash.startsWith('#/account')) return 'account';
@@ -135,6 +139,7 @@ function Root() {
     setView('app');
   };
 
+  if (view === 'marketplace') return <CreatorMarketplacePortal />;
   if (view === 'legal') return <Legal />;
   if (view === 'pricing') return <PricingView />;
   if (view === 'login') return <LoginView />;
@@ -150,19 +155,21 @@ function Root() {
 
 // Before React mounts: AuthContext rewrites the URL on auth redirects, which
 // would destroy the referrer and any UTM params we still need to read.
-captureAttribution();
+if (!publicMarketplaceOnly) captureAttribution();
 
 // Start whatever the visitor previously agreed to. Nothing at all on a first
 // visit: index.html only publishes the analytics initialiser, it never runs it.
-applyConsent();
+if (!publicMarketplaceOnly) applyConsent();
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <AuthProvider>
+    {publicMarketplaceOnly ? <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm">Loading creator campaigns…</div>}>
+      <CreatorMarketplacePortal />
+    </Suspense> : <AuthProvider>
       <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm lowercase">loading…</div>}>
         <Root />
       </Suspense>
       <CookieBanner />
-    </AuthProvider>
+    </AuthProvider>}
   </StrictMode>,
 )

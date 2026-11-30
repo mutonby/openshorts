@@ -1,12 +1,17 @@
 import { useRef, useState } from 'react';
 import { apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
+import MediaLibraryPicker from './MediaLibraryPicker';
 
 export default function MusicEditor({ jobId, clipIndex, assets, setAssets, value, onChange, disabled }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const input = useRef(null);
     const selected = assets.find((asset) => asset.id === value?.asset_id);
+    const selectTrack = (asset) => {
+        setAssets((previous) => previous.some((item) => item.id === asset.id) ? previous : [...previous, asset]);
+        onChange({ asset_id: asset.id, volume: 0.15, offset: 0, ducking: true });
+    };
 
     const upload = async (event) => {
         const file = event.target.files?.[0];
@@ -19,8 +24,7 @@ export default function MusicEditor({ jobId, clipIndex, assets, setAssets, value
             const form = new FormData();
             form.set('file', file);
             const asset = await apiJson(`/api/clip/${jobId}/${clipIndex}/music/assets`, { method: 'POST', body: form });
-            setAssets((previous) => [...previous, asset]);
-            onChange({ asset_id: asset.id, volume: 0.15, offset: 0, ducking: true });
+            selectTrack(asset);
         } catch (failure) {
             setError(failure.detail || 'Could not upload music.');
         } finally { setBusy(false); }
@@ -36,6 +40,8 @@ export default function MusicEditor({ jobId, clipIndex, assets, setAssets, value
                     aria-label="Upload music" onChange={upload} />
             </div>
             {error && <p role="alert" className="text-danger">{error}</p>}
+            <MediaLibraryPicker kind="music" label="Browse original music" action="Use this track"
+                jobId={jobId} clipIndex={clipIndex} onSelect={selectTrack} disabled={disabled || busy} />
             <select aria-label="Music track" className="input-field" disabled={disabled || busy}
                 value={value?.asset_id || ''} onChange={(event) => onChange(event.target.value
                     ? { asset_id: event.target.value, volume: 0.15, offset: 0, ducking: true } : null)}>
@@ -58,6 +64,8 @@ export default function MusicEditor({ jobId, clipIndex, assets, setAssets, value
                     Lower music during speech
                 </label>
                 {selected && <audio controls preload="metadata" src={getApiUrl(selected.url)} className="w-full" aria-label="Music preview" />}
+                {selected?.attribution && <a className="text-muted underline" href={selected.attribution.license_url}
+                    target="_blank" rel="noreferrer">{selected.attribution.creator} · {selected.attribution.license}</a>}
             </>}
             {assets.filter((asset) => asset.id !== value?.asset_id).map((asset) => (
                 <button type="button" key={asset.id} className="block text-xs text-muted hover:text-danger" disabled={disabled || busy}
@@ -65,7 +73,7 @@ export default function MusicEditor({ jobId, clipIndex, assets, setAssets, value
                         setError('');
                         try {
                             await apiJson(`/api/clip/${jobId}/${clipIndex}/assets/music/${asset.id}`, { method: 'DELETE' });
-                            setAssets(assets.filter((item) => item.id !== asset.id));
+                            setAssets((previous) => previous.filter((item) => item.id !== asset.id));
                         } catch (failure) { setError(failure.detail || 'Could not delete this track.'); }
                     }}>Delete unused {asset.name}</button>
             ))}

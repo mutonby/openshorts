@@ -79,6 +79,7 @@ WORKDIR /app
 # (issue #89). libass shapes and orders RTL text itself once a font has the glyphs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    espeak-ng \
     curl \
     libgl1 \
     libglib2.0-0 \
@@ -111,6 +112,11 @@ ENV BGUTIL_SCRIPT_PATH=/opt/bgutil-provider/server/build/generate_once.js
 
 # Copy virtual env from builder
 COPY --from=builder /opt/venv /opt/venv
+COPY requirements-local-voice.txt requirements-cpu.lock /tmp/local-voice/
+ARG LOCAL_VOICE=0
+RUN if [ "$LOCAL_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/local-voice/requirements-local-voice.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
 # Empty on CPU builds.
 COPY --from=osrender /out/ /usr/local/bin/
 ENV PATH="/opt/venv/bin:$PATH"

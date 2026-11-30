@@ -74,3 +74,12 @@ def test_process_end_card(monkeypatch):
     cli.main(["process", "https://youtu.be/x", "--end-card", "Follow", "--end-card-handle", "@creator",
               "--end-card-seconds", "3", "--silent-end-card"])
     assert sent["endcard_settings"] == {"text": "Follow", "handle": "@creator", "duration": 3, "sound": "silent"}
+
+
+def test_process_reusable_end_card_artwork(monkeypatch):
+    cli = _load_cli()
+    sent = {}
+    monkeypatch.setattr(cli, "_request", lambda _m, _p, body: (sent.update(body), (200, {"job_id": "j"}))[1])
+    cli.main(["process", "https://youtu.be/x", "--end-card-asset", "a" * 32])
+    assert sent["endcard_settings"]["asset_id"] == "a" * 32
+    assert sent["endcard_settings"]["text"] == "Follow for more"

@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import { apiJson } from '../lib/api';
 
 export default function PinterestBoardSelect({
-    value, onChange, isManaged, uploadPostKey, uploadUserId, disabled,
+    value, onChange, isManaged, uploadPostKey, uploadUserId, providerConfigured, disabled,
 }) {
     const [response, setResult] = useState(null);
     const [revision, setRevision] = useState(0);
-    const canLoad = isManaged || Boolean(uploadPostKey && uploadUserId);
+    const canLoad = isManaged || Boolean((uploadPostKey || providerConfigured) && uploadUserId);
     const query = isManaged ? '' : `?${new URLSearchParams({ user: uploadUserId })}`;
     const requestKey = JSON.stringify([isManaged, query, uploadPostKey, revision]);
     const result = response?.requestKey === requestKey ? response : null;
@@ -14,7 +14,7 @@ export default function PinterestBoardSelect({
     useEffect(() => {
         if (!canLoad) return undefined;
         const controller = new AbortController();
-        const headers = isManaged ? {} : { 'X-Upload-Post-Key': uploadPostKey };
+        const headers = !isManaged && uploadPostKey ? { 'X-Upload-Post-Key': uploadPostKey } : {};
         apiJson(`/api/social/pinterest-boards${query}`, { headers, signal: controller.signal }).then((data) => {
             if (!controller.signal.aborted) setResult({ requestKey, boards: data.boards || [] });
         }).catch((error) => {

@@ -9,6 +9,15 @@ export const DEFAULT_HOOK_DESIGN = {
 };
 
 const storageKey = (userId) => `os_hook_designs:${userId || 'local'}`;
+const generationKey = (userId) => `os_generation_hook_design:${userId || 'local'}`;
+
+export const hookProfile = (item) => ({
+    design: { ...DEFAULT_HOOK_DESIGN, ...item?.design },
+    style: item?.style || 'pill',
+    font: item?.font || null,
+    size: item?.size || 'M',
+    position: item?.position || 'auto',
+});
 
 export function readHookDesigns(userId) {
     try {
@@ -24,4 +33,14 @@ export function writeHookDesigns(userId, items) {
         localStorage.setItem(storageKey(userId), JSON.stringify(items));
         return true;
     } catch { return false; }
+}
+
+export function readGenerationHookDesign(userId) {
+    try {
+        return hookProfile(JSON.parse(localStorage.getItem(generationKey(userId)) || 'null'));
+    } catch { return hookProfile(); }
+}
+
+export function storeGenerationHookDesign(userId, profile) {
+    try { localStorage.setItem(generationKey(userId), JSON.stringify(profile)); } catch { /* private mode */ }
 }

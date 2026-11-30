@@ -49,10 +49,10 @@ async function followPost(requestId, tries = 12, everyMs = 5000) {
 const PLATFORM_OPTIONS = buildPlatformOptions({ lower: true });
 
 const EMPTY_LAYERS = { subtitles: null, hook: null, effects: null };
-const END_CARD_PREFIX = /^endcard_[a-f0-9]{8}_/;
+const BUMPER_PREFIX = /^(?:intro|endcard)_[a-f0-9]{8}_/;
 
-function hasEndCardFile(filename) {
-    return END_CARD_PREFIX.test((filename || '').replace(/^wm_/, ''));
+function hasBumperFile(filename) {
+    return BUMPER_PREFIX.test((filename || '').replace(/^wm_/, ''));
 }
 
 function clipBodyDurationSeconds(clip) {
@@ -86,7 +86,7 @@ const REVIEW_REASONS = {
 };
 const reviewReasons = (reasons) => (reasons || []).map((r) => REVIEW_REASONS[r] || r).join(' ');
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
     const [showModal, setShowModal] = useState(false);
     const [sourceCredit, setSourceCredit] = useState(undefined);
     const [pinterestBoardId, setPinterestBoardId] = useState('');
@@ -110,6 +110,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [showWatermarkModal, setShowWatermarkModal] = useState(false);
     const { plan } = useAuth();
     const videoRef = React.useRef(null);
+    const syncAfterIntro = React.useRef(false);
     // Pristine clip body, stable regardless of how
     // clip.video_url mutates after server edits. Used as the compositing base
     // for the Remotion preview so it never stacks subtitles over an already-
@@ -118,7 +119,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         let f = filename || '', prev;
         do {
             prev = f;
-            f = f.replace(END_CARD_PREFIX, '').replace(/^subtitled_\d+_/, '')
+            f = f.replace(BUMPER_PREFIX, '').replace(/^subtitled_\d+_/, '')
                 .replace(/^hooked_\d+_/, '').replace(/^hook_/, '');
         } while (f !== prev);
         return f;
@@ -359,13 +360,14 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [transcriptDuration, setTranscriptDuration] = useState(null);
     const bodyDuration = transcriptDuration ?? clipBodyDurationSeconds(clip);
     const editDuration = Number.isFinite(bodyDuration) && bodyDuration > 0 ? bodyDuration : 30;
-    const hasEndCard = hasEndCardFile(serverVideoFile);
+    const hasBumper = hasBumperFile(serverVideoFile);
+    const introOffset = hasBumper ? (clip.intro_duration || 0) : 0;
 
     // Accumulate Remotion layers across operations. A reopened project restores
     // the layers persisted in its project state, so the next edit composes over
     // them instead of silently dropping previous browser-side work.
     const [activeLayers, setActiveLayers] = useState(() =>
-        hasEndCard ? EMPTY_LAYERS : (initialState?.active_layers || EMPTY_LAYERS));
+        hasBumper ? EMPTY_LAYERS : (initialState?.active_layers || EMPTY_LAYERS));
 
     // Report edit state upward (debounced sync to the project record). Skip the
     // mount run: only user-driven changes are worth persisting.
@@ -377,8 +379,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     }, [activeLayers, serverVideoFile]);
 
     // Chain text and effects edits via FFmpeg to preserve the committed layers
-    // and re-append any end card after the edit to the clip body.
-    const hasServerLayers = hasEndCard || /(^|_)(subtitled|hook|hooked)_/.test(serverVideoFile || '');
+    // and rebuild any opening or closing card around the edited body.
+    const hasServerLayers = hasBumper || /(^|_)(subtitled|hook|hooked)_/.test(serverVideoFile || '');
 
     // The hook currently burned into the server file (auto-hook or a manual
     // one). /api/hook REPLACES it; tracked locally so the modal stays honest
@@ -409,7 +411,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     }, [jobId, index]);
 
     const updatePreview = async (videoUrl, layers, filename = serverVideoFile) => {
-        const previewLayers = hasEndCardFile(filename) ? EMPTY_LAYERS : layers;
+        const previewLayers = hasBumperFile(filename) ? EMPTY_LAYERS : layers;
         const url = previewLayers.subtitles || previewLayers.hook || previewLayers.effects
             ? await renderInBrowser({ videoUrl, durationInSeconds: editDuration, ...previewLayers })
             : videoUrl;
@@ -563,7 +565,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             // Karaoke styles are burned server-side (ASS word-highlight render);
             // the in-browser Remotion path only handles classic styles, and only
             // when the server file has no burned-in content to preserve.
-            if (options.remotion && options.style !== 'karaoke' && !hasServerLayers) {
+            if (options.remotion && options.style !== 'karaoke' && !serverTextRender && !options.forceServer) {
                 await updatePreview(originalVideoUrl, { ...activeLayers, subtitles: options.remotion });
                 setShowSubtitleModal(false);
                 return;
@@ -580,7 +582,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     input_filename: serverVideoFile,
                     // Edited caption text (clip-relative ms); null = server
                     // regenerates from the transcript as before.
-                    words: options.captions || null
+                    words: options.captions || null,
+                    caption_overrides: options.captionOverrides,
+                    caption_language: options.captionLanguage,
                 })
             });
 
@@ -715,7 +719,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     };
 
     // Managed (cloud plan/trial) users post with the server-side key — no BYOK needed
-    const canPost = isManaged || (uploadPostKey && uploadUserId);
+    const canPost = isManaged || ((uploadPostKey || providerConfigured) && uploadUserId);
 
     const handlePost = async () => {
         if (!canPost) {
@@ -828,7 +832,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         : currentVideoUrl;
     const exportMedia = mediaInfo?.url === playbackUrl ? mediaInfo : null;
 
-    const estimatedDeliveryDuration = hasEndCard ? bodyDuration + clip.endcard?.duration : bodyDuration;
+    const estimatedDeliveryDuration = bodyDuration + (hasBumper ? introOffset + (clip.endcard?.duration || 0) : 0);
     const deliveryDuration = Number.isFinite(exportMedia?.duration) ? exportMedia.duration : estimatedDeliveryDuration;
     const durationReadout = formatDuration(deliveryDuration);
 
@@ -873,9 +877,15 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         if (!hasPlayed) track('ClipPlayed', { props: { clip_index: index, clips: clipCount } });
                         setHasPlayed(true);
                         const currentTime = videoRef.current ? videoRef.current.currentTime : 0;
-                        onPlay && onPlay(clip.start + currentTime);
+                        syncAfterIntro.current = currentTime < introOffset;
+                        if (!syncAfterIntro.current) onPlay?.(clip.start + Math.min(editDuration, currentTime - introOffset));
                     }}
-                    onPause={() => onPause && onPause()}
+                    onTimeUpdate={(event) => {
+                        if (!syncAfterIntro.current || event.currentTarget.currentTime < introOffset) return;
+                        syncAfterIntro.current = false;
+                        onPlay?.(clip.start + event.currentTarget.currentTime - introOffset);
+                    }}
+                    onPause={() => { syncAfterIntro.current = false; onPause?.(); }}
                     onEnded={() => {
                         if (videoRef.current) {
                             videoRef.current.currentTime = 0;
@@ -1298,7 +1308,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </div>
                     {platforms.pinterest && (
                         <PinterestBoardSelect value={pinterestBoardId} onChange={setPinterestBoardId}
-                            isManaged={isManaged} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} disabled={posting} />
+                            isManaged={isManaged} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId}
+                            providerConfigured={providerConfigured} disabled={posting} />
                     )}
 
                     {postResult && (
@@ -1325,6 +1336,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 videoUrl={originalVideoUrl}
                 jobId={jobId}
                 clipIndex={index}
+                mediaInfo={mediaInfo}
                 existingHook={activeLayers.hook}
                 existingStyle={captionStyle}
             />}

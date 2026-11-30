@@ -1,0 +1,7 @@
+# The creator storefront has its own API process and public static surface.
+# Never publish the owner app.py service as the marketplace origin.
+ARG BASE_IMAGE=openshorts-backend
+FROM ${BASE_IMAGE}
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:11438/health/ready || exit 1
+CMD ["/opt/venv/bin/python", "-m", "uvicorn", "marketplace_public_service:app", "--host", "127.0.0.1", "--port", "11438"]

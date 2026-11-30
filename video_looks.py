@@ -2,7 +2,9 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import time
 import uuid
 
 from ffmpeg_utils import METADATA_SCRUB, QUALITY_FAST, video_encode_args
@@ -16,6 +18,29 @@ LOOKS = {
     "cinematic": ("Cinematic", "eq=contrast=1.08:saturation=0.85:brightness=-0.015"),
     "monochrome": ("Monochrome", "hue=s=0,eq=contrast=1.08"),
 }
+
+
+def generation_copy(path, clip, look):
+    """Grade an editable derivative while retaining the ungraded canonical."""
+    if look not in LOOKS:
+        raise ValueError("Choose an available visual look.")
+    clip["color_filter"] = look
+    if look == "original":
+        return path
+    source = Path(path)
+    target = source.with_name(f"recut_{time.time_ns()}_{source.name}")
+    source_sidecar = Path(str(source) + ".layout.json")
+    target_sidecar = Path(str(target) + ".layout.json")
+    try:
+        shutil.copyfile(source, target)
+        if source_sidecar.is_file():
+            shutil.copyfile(source_sidecar, target_sidecar)
+        render(target, look)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        target_sidecar.unlink(missing_ok=True)
+        raise
+    return str(target)
 
 
 def render(path, look):

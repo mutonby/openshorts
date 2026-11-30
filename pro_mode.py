@@ -985,7 +985,8 @@ def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seco
 
 # What a conversion replaces on the clip, kept under ``pro_before`` so going
 # back to normal is putting these back.
-_REPLACED = ("start", "end", "recipe", "layout_ranges", "crop_overrides", "caption_words")
+_REPLACED = ("start", "end", "recipe", "layout_ranges", "crop_overrides", "caption_words",
+             "caption_overrides", "caption_language")
 
 
 def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
@@ -1004,6 +1005,7 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
     import uuid
 
     import layout_ranges
+    from caption_controls import recut_caption_state
     recipe = clip.get("recipe") or {}
     whole = {"start": float(clip.get("start", 0) or 0), "end": float(clip.get("end", 0) or 0)}
     segments = recipe.get("segments") or [dict(whole)]
@@ -1026,14 +1028,16 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
         new_recipe["framing"] = recipe["framing"]
     before = {key: clip.get(key) for key in _REPLACED}
     before["base"] = os.path.basename(base_path)
+    caption_words, caption_overrides = recut_caption_state(clip.get("caption_words"), clip.get("caption_overrides"), kept)
     updates = {
         "mode": "pro", "pro_before": before, "recipe": new_recipe,
         "pro_titles": result.get("titles") or [],
         "start": min(s["start"] for s in new_segments),
         "end": max(s["end"] for s in new_segments),
         "layout_ranges": new_ranges,
-        # Both are keyed to the cut they were made on (same as a rerender).
-        "crop_overrides": None, "caption_words": None,
+        "crop_overrides": None, "caption_words": caption_words or None,
+        "caption_overrides": caption_overrides or None,
+        "caption_language": clip.get("caption_language") if caption_words else None,
     }
     if caption_style and not clip.get("caption_style"):
         updates["caption_style"] = dict(caption_style)

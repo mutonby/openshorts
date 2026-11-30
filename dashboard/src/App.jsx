@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, Trash2 } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
@@ -13,6 +13,12 @@ import SaaShortsTab from './components/SaaShortsTab';
 import UGCGallery from './components/UGCGallery';
 import ScheduleWeekModal from './components/ScheduleWeekModal';
 import ContentCalendar from './components/ContentCalendar';
+import DesktopPublishingTab from './components/DesktopPublishingTab';
+import LocalProviderSetup from './components/LocalProviderSetup';
+import LocalRetentionSettings from './components/LocalRetentionSettings';
+import SelfHostedAutomationTab from './components/SelfHostedAutomationTab';
+import LocalMarketplaceTab from './components/LocalMarketplaceTab';
+import LocalGenerationTab from './components/LocalGenerationTab';
 import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
@@ -355,6 +361,18 @@ function App() {
   });
 
   const [uploadUserId, setUploadUserId] = useState(() => localStorage.getItem('uploadUserId') || '');
+  const [localProviders, setLocalProviders] = useState({ items: [], loading: true, error: '' });
+  const [localRetention, setLocalRetention] = useState(null);
+  const [localGenerationEditor, setLocalGenerationEditor] = useState('local');
+  const localMode = !authLoading && !billingEnabled;
+  const retentionSeconds = localMode && localRetention
+    ? (localRetention.keep_projects ? 0 : localRetention.retention_days * 86400)
+    : jobRetentionSeconds;
+  const uploadPostProvider = localProviders.items.find((provider) => provider.id === 'upload_post');
+  const localUploadPostConfigured = localMode && Boolean(
+    uploadPostProvider?.fields?.find((field) => field.name === 'api_key')?.configured,
+  );
+  const localUploadProfile = uploadPostProvider?.fields?.find((field) => field.name === 'profile')?.value;
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
   // Post-generation social nudge: shown at the results peak until the user
   // either connects a network or dismisses it. Only 2.7% of cloud users who
@@ -605,7 +623,7 @@ function App() {
       if (!Object.hasOwn(mounted, index)) mounted[index] = value;
       else if (mounted[index] !== value) restoredCompletion.current = null;
     }
-    if (!isManaged || !jobId) return;
+    if ((!isManaged && !localMode) || !jobId) return;
     const s = clipStateSync.current;
     if (s.jobId !== jobId) { s.pending = {}; s.files = {}; s.jobId = jobId; }
     s.pending[index] = state;
@@ -616,7 +634,7 @@ function App() {
     if (file && files[index] !== file) {
       const isMount = files[index] === undefined;
       files[index] = file;
-      if (!isMount) chaseDurableFile(index, file);
+      if (!isMount && isManaged) chaseDurableFile(index, file);
     }
     if (s.timer) clearTimeout(s.timer);
     s.timer = setTimeout(flushClipState, 2000);
@@ -640,6 +658,7 @@ function App() {
         mode: data.mode ?? clips[position].mode,
         ...(Object.hasOwn(data, 'burned_hook') ? { auto_hook: data.burned_hook } : {}),
         ...(Object.hasOwn(data, 'endcard') ? { endcard: data.endcard } : {}),
+        ...(Object.hasOwn(data, 'intro_id') ? { intro_id: data.intro_id, intro_duration: data.intro_duration } : {}),
         ...(Object.hasOwn(data, 'export_duration') ? { export_duration: data.export_duration } : {}),
       };
       return { ...prev, clips };
@@ -889,12 +908,26 @@ function App() {
     }
   }, [falKey]);
 
+  const refreshLocalProviders = useCallback(async (updatedProvider) => {
+    try {
+      const data = await apiJson('/api/local/providers');
+      setLocalProviders({ items: Array.isArray(data.providers) ? data.providers : [], loading: false, error: '' });
+      if (updatedProvider === 'upload_post') setUserProfiles([]);
+    } catch (error) {
+      setLocalProviders((previous) => ({ ...previous, loading: false, error: error.detail || 'Could not load server providers.' }));
+    }
+  }, []);
+
   useEffect(() => {
-    if ((uploadPostKey || isManaged) && userProfiles.length === 0) {
+    if (localMode) refreshLocalProviders();
+  }, [localMode, refreshLocalProviders]);
+
+  useEffect(() => {
+    if ((uploadPostKey || localUploadPostConfigured || isManaged) && userProfiles.length === 0) {
       fetchUserProfiles({ silent: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uploadPostKey, isManaged]);
+  }, [uploadPostKey, localUploadPostConfigured, isManaged, userProfiles.length]);
 
   // For managed users, fetch the durable R2 URLs of the current job's clips. The
   // preview player prefers them (free egress, edge-served, and not competing with
@@ -940,7 +973,7 @@ function App() {
 
   // Read at failure time: the poll effect must not restart when auth settles.
   const historyAvailableRef = useRef(false);
-  historyAvailableRef.current = billingEnabled && isSignedIn;
+  historyAvailableRef.current = localMode || (billingEnabled && isSignedIn);
   const handleResetRef = useRef(null);
 
   useEffect(() => {
@@ -1036,7 +1069,7 @@ function App() {
   // silent: background auto-fetch — never alert(), just log. Managed users need
   // no local key (the server resolves its own); BYOK sends the header.
   const fetchUserProfiles = async ({ silent = false } = {}) => {
-    if (!uploadPostKey && !isManaged) return;
+    if (!uploadPostKey && !localUploadPostConfigured && !isManaged) return;
     try {
       const res = await apiFetch('/api/social/user', {
         headers: uploadPostKey ? { 'X-Upload-Post-Key': uploadPostKey } : {}
@@ -1045,9 +1078,10 @@ function App() {
       const data = await res.json();
       if (data.profiles && data.profiles.length > 0) {
         setUserProfiles(data.profiles);
-        setUploadUserId((selected) => data.profiles.some((profile) => profile.username === selected)
-          ? selected
-          : data.profiles[0].username);
+        setUploadUserId((selected) => (
+          [selected, localUploadProfile].find((id) => data.profiles.some((profile) => profile.username === id))
+            || data.profiles[0].username
+        ));
       } else if (!silent) {
         alert("No profiles found for this API Key.");
       }
@@ -1057,12 +1091,11 @@ function App() {
     }
   };
 
-  // Hosted is paid-only (no BYOK core). Self-host uses BYOK keys.
-  // `keysMissing` now means "self-host BYOK keys missing" — it never fires on hosted.
-  // A self-hosted server running the moment picker on a local LLM
-  // (LLM_BASE_URL) does not need a Gemini key for the core pipeline.
-  const geminiOk = !!apiKey || !!localLlm;
-  const keysMissing = !billingEnabled && (!geminiOk || !uploadPostKey);
+  // A self-hosted moment picker can run through Gemini or a local model.
+  const localTextConfigured = localMode && localProviders.items.some((provider) =>
+    provider.configured && ['gemini', 'local_llm'].includes(provider.id));
+  const geminiOk = Boolean(apiKey || localLlm || localTextConfigured);
+  const keysMissing = localMode && activeTab === 'dashboard' && !geminiOk;
   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
 
   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
@@ -1319,8 +1352,10 @@ function App() {
         // but the dashboard always states the user's choice.
         auto_hook: data.autoHook ? '1' : '0',
         auto_hook_style: data.autoHook ? (data.autoHookStyle || 'pill') : null,
+        auto_hook_design: data.autoHook ? data.autoHookDesign ?? null : null,
         captions: typeof data.captions === 'boolean' ? String(data.captions) : null,
         endcard_settings: JSON.stringify(data.endcard || null),
+        intro_id: data.introId || null,
         framing_method: data.framingMethod || null,
         source_audio_language: data.sourceAudioLanguage || null,
         viral_edit: typeof data.viralEdit === 'boolean' ? (data.viralEdit ? '1' : '0') : null,
@@ -1368,7 +1403,7 @@ function App() {
         formData.append('acknowledged', data.acknowledged ? 'true' : 'false');
         formData.append('output_format', data.outputFormat || 'auto');
         for (const [k, v] of Object.entries(advanced)) {
-          if (v != null) formData.append(k, v);
+          if (v != null) formData.append(k, typeof v === 'object' ? JSON.stringify(v) : v);
         }
         body = formData;
       }
@@ -1560,11 +1595,14 @@ function App() {
     { id: 'dashboard', ord: '01', icon: LayoutDashboard, label: 'Clip Generator', short: 'clips', primary: true },
     // Cloud only: it runs on the managed pipeline and the Upload-Post connection.
     ...(billingEnabled ? [{ id: 'autopilot', ord: '02', icon: Rocket, label: 'Autopilot', short: 'autopilot', isNew: true }] : []),
-    { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: true, primary: true },
+    ...(localMode ? [{ id: 'automation', icon: Rocket, label: 'Automation', short: 'automation' }] : []),
+    { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: !localMode, primary: true },
     { id: 'ai-agent', ord: '04', icon: Bot, label: 'AI Agent', short: 'agent', byok: true },
     { id: 'ugc-gallery', ord: '05', icon: LayoutGrid, label: 'UGC Gallery', short: 'gallery', primary: true },
     { id: 'thumbnails', ord: '06', icon: Image, label: 'YouTube Studio', short: 'studio', primary: true },
-    ...(billingEnabled && isSignedIn ? [{ id: 'history', ord: '07', icon: History, label: 'History', short: 'history' }] : []),
+    ...(localMode || (billingEnabled && isSignedIn) ? [{ id: 'history', ord: '07', icon: History, label: 'History', short: 'history' }] : []),
+    ...(localMode ? [{ id: 'publishing', icon: Calendar, label: 'Publishing', short: 'publishing' }] : []),
+    ...(localMode ? [{ id: 'marketplace', icon: Users, label: 'Campaigns', short: 'campaigns' }] : []),
     { id: 'settings', ord: '08', icon: Settings, label: 'Settings', short: 'settings' },
   ];
   const activeNav = navItems.find((n) => n.id === activeTab);
@@ -1635,7 +1673,7 @@ function App() {
         <span className="font-display lowercase text-lg text-ink hidden lg:block">openshorts</span>
       </a>
 
-      <nav className="flex-1 px-4 py-4 space-y-1">
+      <nav className="flex-1 overflow-y-auto custom-scrollbar px-4 py-4 space-y-1">
         {navItems.map((item) => {
           const NavIcon = item.icon;
           const isActive = activeTab === item.id;
@@ -1852,32 +1890,19 @@ function App() {
                 title="Configure connected services"
               >
                 <AlertTriangle size={12} />
-                <span className="hidden md:inline">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Connect AI and publishing'
-                    : !geminiOk
-                      ? 'Connect AI selection'
-                      : 'Connect publishing'}
-                </span>
-                <span className="md:hidden">connect services</span>
+                <span>Set up highlight selection</span>
               </button>
             )}
           </div>
         </header>
 
-        {/* Persistent Missing Keys Banner — visible on every screen */}
-        {keysMissing && activeTab !== 'settings' && (
+        {keysMissing && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">
             <div className="flex items-start sm:items-center gap-2.5 sm:gap-3 text-sm text-ink2 min-w-0 flex-1">
               <KeyRound size={16} className="shrink-0 text-warn mt-0.5 sm:mt-0" />
               <div className="min-w-0">
-                <span className="font-medium text-ink">Connect services.</span>{' '}
                 <span className="text-muted">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Add Gemini for automatic highlight selection and Upload-Post for publishing. Single-clip export is available without them.'
-                    : !geminiOk
-                      ? 'Add Gemini for automatic highlight selection. Single-clip export is available without it.'
-                      : 'Add Upload-Post to publish videos.'}
+                  Set up a local language model or Gemini for automatic highlight selection. You can export a chosen range with Export one clip.
                 </span>
               </div>
             </div>
@@ -1948,12 +1973,16 @@ function App() {
                   <h1 className="font-display lowercase text-2xl text-ink">Settings</h1>
                 </div>
                 <div className="flex items-center gap-2 text-xs text-muted mt-1">
-                  <Shield size={12} className="text-ok shrink-0" /> Privacy: keys only live in your browser (sent to backend just to process)
+                  <Shield size={12} className="text-ok shrink-0" />
+                  {localMode ? 'Server providers and browser keys' : 'Privacy: browser keys are sent only with your requests'}
                 </div>
               </div>
               {/* Self-hosted installs have no account page, so the agent
                   how-to lives here; cloud users get it (with OAuth) in Account. */}
               {!billingEnabled && <div className="mb-6"><McpConnectCard cloud={false} /></div>}
+              {localMode && <LocalProviderSetup providers={localProviders.items} loading={localProviders.loading}
+                error={localProviders.error} onRefresh={refreshLocalProviders} />}
+              {localMode && <LocalRetentionSettings onChange={setLocalRetention} />}
               {isManaged ? (
                 <div className="card p-6 mb-2">
                   <div className="flex items-center justify-between mb-3">
@@ -2009,11 +2038,10 @@ function App() {
                     </div>
                     <h2 className="text-base font-medium text-ink lowercase">Social Integration</h2>
                   </div>
-                  <span className="badge-warn">Required</span>
+                  <span className="text-xs text-muted">Optional</span>
                 </div>
                 <p className="text-xs text-muted mb-6 leading-relaxed">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts via <strong>Upload-Post</strong>.
-                  Includes a <strong>free tier</strong> (no credit card required).
+                  Connect <strong>Upload-Post</strong> to publish clips to your social accounts.
                 </p>
                 <div className="space-y-4">
                   <label className="block text-sm text-muted">Upload-Post API Key</label>
@@ -2028,7 +2056,7 @@ function App() {
                     <button onClick={fetchUserProfiles} className="btn-quiet py-2 px-4 text-sm">
                       Connect
                     </button>
-                    {uploadPostKey && uploadUserId && (
+                    {(uploadPostKey || localUploadPostConfigured) && uploadUserId && (
                       <button onClick={() => setShowContentCalendar(true)} className="btn-quiet py-2 px-4 text-sm shrink-0">
                         <Calendar size={16} /> Content calendar
                       </button>
@@ -2180,7 +2208,20 @@ function App() {
 
           {/* View: SaaS Shorts */}
           {activeTab === 'saasshorts' && (
-            <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
+            localMode && localGenerationEditor === 'local' ? (
+              <LocalGenerationTab onOpenProject={restoreProject} onSettings={() => goToTab('settings')}
+                onExternalEditor={() => setLocalGenerationEditor('providers')} />
+            ) : (
+              <div className="h-full flex flex-col min-h-0">
+                {localMode && <div className="px-4 sm:px-8 py-3 border-b border-rule flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-muted">External provider editor · uses your provider credentials</p>
+                  <button type="button" className="btn-quiet text-xs" onClick={() => setLocalGenerationEditor('local')}>Back to local generation</button>
+                </div>}
+                <div className="flex-1 min-h-0">
+                  <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
+                </div>
+              </div>
+            )
           )}
 
           {/* View: AI Agent */}
@@ -2347,11 +2388,25 @@ function App() {
                     <button onClick={() => setShowLogin(true)} className="btn-primary">sign in</button>
                   </div>
                 ) : (
-                  <HistoryTab onReopenProject={restoreProject} onProjectDeleted={handleProjectDeleted} />
+                  <HistoryTab local={localMode} onReopenProject={restoreProject} onProjectDeleted={handleProjectDeleted} />
                 )}
               </div>
             </div>
           )}
+
+          {localMode && activeTab === 'publishing' && (
+            <DesktopPublishingTab profiles={userProfiles} profile={uploadUserId}
+              uploadPostKey={uploadPostKey} providerConfigured={localUploadPostConfigured}
+              onSelectProfile={setUploadUserId} onOpenCalendar={() => setShowContentCalendar(true)}
+              onSettings={() => goToTab('settings')} />
+          )}
+
+          {localMode && activeTab === 'automation' && (
+            <SelfHostedAutomationTab canPublish={Boolean(uploadPostProvider?.configured)} publishProfile={localUploadProfile}
+              onOpenProject={restoreProject} onSettings={() => goToTab('settings')} />
+          )}
+
+          {localMode && activeTab === 'marketplace' && <LocalMarketplaceTab onSettings={() => setActiveTab('settings')} />}
 
           {activeTab === 'thumbnails' && (
             <ThumbnailStudio
@@ -2772,10 +2827,10 @@ function App() {
                     )}
                     {/* Self-host only: cloud archives clips to the video library,
                         here they really are gone once the retention sweep runs. */}
-                    {!billingEnabled && jobRetentionSeconds > 0 && (
+                    {!billingEnabled && retentionSeconds > 0 && (
                       <div className="px-3 py-2.5 rounded-input bg-paper3 border border-paper3 text-sm">
-                        <span className="text-ink">Clips are kept for {formatRetention(jobRetentionSeconds)}, then deleted.</span>{' '}
-                        <span className="text-muted">Download what you want to keep, or raise JOB_RETENTION_SECONDS in your env.</span>
+                        <span className="text-ink">Clips are kept for {formatRetention(retentionSeconds)}, then deleted.</span>{' '}
+                        <span className="text-muted">You can change project retention in Settings.</span>
                       </div>
                     )}
                   </div>
@@ -2799,6 +2854,7 @@ function App() {
                           onStateChange={handleClipStateChange}
                           durable={durableClips[i]}
                           uploadPostKey={uploadPostKey}
+                          providerConfigured={localUploadPostConfigured}
                           uploadUserId={uploadUserId}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
@@ -2848,11 +2904,7 @@ function App() {
         isOpen={showKeyModal}
         onClose={() => setShowKeyModal(false)}
         eyebrow="SETUP"
-        title={!geminiOk && !uploadPostKey
-          ? 'Required API Keys Missing'
-          : !geminiOk
-            ? 'Gemini API Key Required'
-            : 'Upload-Post API Key Required'}
+        title="Set up highlight selection"
         footer={
           <div className="flex gap-3">
             <button
@@ -2872,7 +2924,7 @@ function App() {
       >
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            OpenShorts needs both a <strong className="text-ink2">Gemini</strong> API key and an <strong className="text-ink2">Upload-Post</strong> API key. Both have free tiers.
+            Choose a local language model in Settings or enter a Gemini key below.
           </p>
 
           {/* Gemini block */}
@@ -2890,7 +2942,7 @@ function App() {
                   <li>Copy the key and paste it below</li>
                 </ol>
                 <input
-                  type="text"
+                  type="password"
                   placeholder="Paste your Gemini API key here..."
                   className="input-field"
                   onKeyDown={(e) => {
@@ -2903,36 +2955,6 @@ function App() {
             )}
           </div>
 
-          {/* Upload-Post block */}
-          <div className={`rounded-input p-4 space-y-2 border ${!uploadPostKey ? 'border-rule2' : 'border-rule opacity-70'}`}>
-            <p className="text-xs font-medium text-ink flex items-center gap-2">
-              {uploadPostKey ? <Check size={12} className="text-ok" /> : <AlertTriangle size={12} className="text-warn" />}
-              Upload-Post API Key {uploadPostKey && <span className="text-ok">— set</span>}
-            </p>
-            {!uploadPostKey && (
-              <>
-                <p className="text-xs text-muted">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts. Free tier available, no credit card needed.
-                </p>
-                <ol className="text-xs text-muted space-y-1 list-decimal list-inside">
-                  <li>Register at <a href="https://app.upload-post.com/login" target="_blank" rel="noopener noreferrer" className="text-brass underline">app.upload-post.com</a></li>
-                  <li>Connect your TikTok, Instagram, or YouTube accounts</li>
-                  <li>Go to <a href="https://app.upload-post.com/api-keys" target="_blank" rel="noopener noreferrer" className="text-brass underline">API Keys</a> and generate one</li>
-                  <li>Paste it below</li>
-                </ol>
-                <input
-                  type="text"
-                  placeholder="Paste your Upload-Post API key here..."
-                  className="input-field"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && e.target.value.trim()) {
-                      setUploadPostKey(e.target.value.trim());
-                    }
-                  }}
-                />
-              </>
-            )}
-          </div>
         </div>
       </Modal>
 
@@ -2946,6 +2968,7 @@ function App() {
         clips={results?.clips || []}
         jobId={jobId}
         uploadPostKey={uploadPostKey}
+        providerConfigured={localUploadPostConfigured}
         uploadUserId={uploadUserId}
         isManaged={isManaged}
       />
@@ -2954,6 +2977,7 @@ function App() {
           key={isManaged ? 'managed' : uploadUserId}
           isManaged={isManaged}
           uploadPostKey={uploadPostKey}
+          providerConfigured={localUploadPostConfigured}
           uploadUserId={uploadUserId}
           onConnect={() => {
             setShowContentCalendar(false);

@@ -33,6 +33,8 @@ def assets(directory):
             item = json.loads(manifest.read_text())
             if audio.is_file() and not audio.is_symlink() and 0 < float(item["duration"]) <= MAX_SECONDS:
                 result[ident] = {"id": ident, "name": str(item["name"])[:120], "duration": float(item["duration"])}
+                if isinstance(item.get("attribution"), dict):
+                    result[ident]["attribution"] = item["attribution"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return result

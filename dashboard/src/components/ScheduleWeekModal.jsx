@@ -71,7 +71,7 @@ function detectTimezone() {
     }
 }
 
-export default function ScheduleWeekModal({ isOpen, onClose, onViewCalendar, clips, jobId, uploadPostKey, uploadUserId, isManaged }) {
+export default function ScheduleWeekModal({ isOpen, onClose, onViewCalendar, clips, jobId, uploadPostKey, uploadUserId, isManaged, providerConfigured }) {
     const [time, setTime] = useState('12:00');
     const [timezone, setTimezone] = useState(detectTimezone);
     const [platforms, setPlatforms] = useState(defaultPlatformFlags);
@@ -109,7 +109,7 @@ export default function ScheduleWeekModal({ isOpen, onClose, onViewCalendar, cli
     const selectedPlatforms = Object.keys(platforms).filter(k => platforms[k]);
 
     // Managed (cloud plan/trial) users post with the server-side key — no BYOK needed
-    const canPost = isManaged || (uploadPostKey && uploadUserId);
+    const canPost = isManaged || ((uploadPostKey || providerConfigured) && uploadUserId);
 
     const handleScheduleAll = async () => {
         if (!canPost) return;
@@ -339,7 +339,8 @@ export default function ScheduleWeekModal({ isOpen, onClose, onViewCalendar, cli
             {platforms.pinterest && !done && (
                 <div className="mb-4">
                     <PinterestBoardSelect value={pinterestBoardId} onChange={setPinterestBoardId}
-                        isManaged={isManaged} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} disabled={scheduling} />
+                        isManaged={isManaged} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId}
+                        providerConfigured={providerConfigured} disabled={scheduling} />
                 </div>
             )}
             {platforms.x && !done && (

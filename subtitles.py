@@ -167,7 +167,7 @@ def caption_offset_seconds():
 
 
 def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
-                         fits=None, max_words=None):
+                         fits=None, max_words=None, *, apply_offset=True):
     """
     Flatten transcript words for a clip range and group them into short blocks
     suitable for vertical video. Returns a list of blocks; each block is a list
@@ -186,24 +186,38 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
         flat_words.extend(segment.get('words', []))
     flat_words = merge_continuation_words(flat_words)
 
-    offset = caption_offset_seconds()
+    from bisect import bisect_right
+
+    overrides = transcript.get('caption_overrides') or []
+    cue_starts = [cue['startMs'] for cue in overrides]
+    offset = caption_offset_seconds() if apply_offset else 0.0
     words = []
     for word_info in flat_words:
         if word_info.get('end', 0) > clip_start and word_info.get('start', 0) < clip_end:
             cleaned_word = _normalize_subtitle_word(word_info.get('word', ''))
             if not cleaned_word:
                 continue
-            words.append({
+            word = {
                 'word': cleaned_word,
                 'start': max(0, word_info['start'] - clip_start + offset),
                 'end': max(0, word_info['end'] - clip_start + offset),
-            })
+            }
+            start_ms = round(max(0, word_info['start'] - clip_start) * 1000)
+            index = bisect_right(cue_starts, start_ms) - 1
+            if index >= 0 and start_ms < overrides[index]['endMs']:
+                word['cue'] = overrides[index]
+            words.append(word)
 
     blocks = []
     current_block = []
     block_start = None
 
     for word in words:
+        if current_block and word.get('cue') != current_block[0].get('cue'):
+            blocks.append(current_block)
+            current_block = []
+        if (word.get('cue') or {}).get('hidden'):
+            continue
         if not current_block:
             current_block = [word]
             block_start = word['start']
@@ -541,7 +555,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                  highlight_color="#FFD700", bg_color="#000000", bg_opacity=0.0,
                  effect="none", base_opacity=1.0, uppercase=False,
                  margin_v=SAFE_MARGIN_V, split_ranges=None,
-                 reveal=False, shadow=0, emphasis_color=None, max_words=None):
+                 reveal=False, shadow=0, emphasis_color=None, max_words=None, karaoke=True):
     """
     Generates a karaoke-style ASS file: each block is shown like the SRT path,
     but the currently spoken word is rendered in highlight_color (modern
@@ -596,14 +610,12 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     def seam_at(t):
         return next((y for a, b, y in seam_ranges if a <= t < b), None)
 
-    def seam_prefix(t):
-        y = seam_at(t)
+    def cue_prefix(y):
         if y is None:
             return ""
         return "{\\an5}" if abs(y - 0.5) < 1e-3 else "{\\an2}"
 
-    def seam_margin(t):
-        y = seam_at(t)
+    def cue_margin(y):
         if y is None or abs(y - 0.5) < 1e-3:
             return 0
         return max(4, int(round(288 * (1.0 - y) - 0.5 * final_fontsize)))
@@ -643,7 +655,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         grow=0.08 if effect == "pop" else 0.0, padding=edge + shadow)
     blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration,
                                   fits=fits, max_words=max_words)
-    if not blocks:
+    if not blocks and not transcript.get('caption_overrides'):
         return False
 
     # Inline override tags for the active word; {\r} after it resets to the
@@ -708,6 +720,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
     events = []
     for block in blocks:
+        cue_y = (block[0].get('cue') or {}).get('y')
         # A single word wider than the frame (a URL, a German compound) cannot
         # be split and no longer wraps: it is narrowed to fit instead.
         squeeze = ""
@@ -717,6 +730,16 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             if wide > fits.budget:
                 pct = max(40, int(100 * fits.budget / wide))
                 squeeze = f"{{\\c{highlight_inline}\\fscx{pct}\\fscy{pct}}}"
+        if not karaoke:
+            ev_start, ev_end = block[0]['start'], block[-1]['end']
+            y = seam_at(ev_start) if cue_y is None else cue_y
+            text = ' '.join(_escape_ass_text(word['word']) for word in block)
+            if ev_end > ev_start:
+                events.append(
+                    f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
+                    f"{cue_margin(y)},,{cue_prefix(y)}{text}"
+                )
+            continue
         for i, word in enumerate(block):
             # Event runs until the next word starts (no flicker in gaps);
             # the last word holds until the block ends.
@@ -739,12 +762,13 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                 else:
                     parts.append(text)
 
+            y = seam_at(ev_start) if cue_y is None else cue_y
             events.append(
                 f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
-                f"{seam_margin(ev_start)},,{seam_prefix(ev_start)}{' '.join(parts)}"
+                f"{cue_margin(y)},,{cue_prefix(y)}{' '.join(parts)}"
             )
 
-    if not events:
+    if not events and not transcript.get('caption_overrides'):
         return False
 
     with open(output_path, 'w', encoding='utf-8-sig') as f:

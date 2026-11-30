@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Loader2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiJson } from '../lib/api';
+import { getApiUrl } from '../config';
+import CaptionCueControls from './CaptionCueControls';
 import RemotionPreview from './RemotionPreview';
 import Modal from './ui/Modal';
 import SegmentedControl from './ui/SegmentedControl';
@@ -117,7 +119,7 @@ const swatchClass = (selected) =>
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
         : 'ring-1 ring-[color:var(--color-rule-2)] hover:ring-[color:var(--color-accent)]'}`;
 
-export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, existingStyle, bulkCount = 0, bulkProgress }) {
+export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, mediaInfo, jobId, clipIndex, existingHook, existingStyle, bulkCount = 0, bulkProgress }) {
     const { user } = useAuth();
     const storageKey = `os_caption_styles:${user?.id || 'local'}`;
     const [savedStyles, setSavedStyles] = useState(() => {
@@ -221,28 +223,84 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const [durationSec, setDurationSec] = useState(30);
     const [captionsLoading, setCaptionsLoading] = useState(false);
     const [useRemotionPreview, setUseRemotionPreview] = useState(false);
+    const [captionOverrides, setCaptionOverrides] = useState([]);
+    const [controlsEdited, setControlsEdited] = useState(false);
+    const [captionLanguage, setCaptionLanguage] = useState(null);
+    const [originalLanguage, setOriginalLanguage] = useState(null);
+    const [languageChoices, setLanguageChoices] = useState({});
+    const [targetLanguage, setTargetLanguage] = useState('es');
+    const [translationBusy, setTranslationBusy] = useState(false);
+    const [translationError, setTranslationError] = useState('');
+    const [captionPreviewUrl, setCaptionPreviewUrl] = useState(null);
+    const playerRef = useRef(null);
+    const translationRequest = useRef(null);
 
     // Fetch word-level captions when modal opens
     useEffect(() => {
         if (!isOpen || !jobId || clipIndex === undefined) return;
-
+        const controller = new AbortController();
+        translationRequest.current?.abort();
+        setTranslationBusy(false);
+        setTranslationError('');
         setCaptionsLoading(true);
-        apiFetch(`/api/clip/${jobId}/${clipIndex}/transcript`)
-            .then((res) => res.ok ? res.json() : null)
+        apiJson(`/api/clip/${jobId}/${clipIndex}/transcript?preview=1`, { signal: controller.signal })
             .then((data) => {
-                if (data && data.captions && data.captions.length > 0) {
+                if (controller.signal.aborted) return;
+                if (data.captions?.length > 0) {
                     setCaptions(data.captions);
                     setOriginalCaptions(data.captions);
                     setEditableText(data.captions.map(c => c.text).join(' '));
                     setDurationSec(data.durationSec || 30);
+                    setCaptionOverrides(data.captionOverrides || []);
+                    setControlsEdited(false);
+                    setCaptionLanguage(data.captionLanguage || null);
+                    setOriginalLanguage(data.captionLanguage || null);
+                    setCaptionPreviewUrl(data.previewUrl ? getApiUrl(data.previewUrl) : null);
                     setUseRemotionPreview(true);
                 } else {
                     setUseRemotionPreview(false);
                 }
             })
-            .catch(() => setUseRemotionPreview(false))
-            .finally(() => setCaptionsLoading(false));
+            .catch(() => { if (!controller.signal.aborted) setUseRemotionPreview(false); })
+            .finally(() => { if (!controller.signal.aborted) setCaptionsLoading(false); });
+        apiJson('/api/translate/languages', { signal: controller.signal })
+            .then((data) => { if (!controller.signal.aborted) setLanguageChoices(data.languages || {}); })
+            .catch(() => {});
+        return () => {
+            controller.abort();
+            translationRequest.current?.abort();
+        };
     }, [isOpen, jobId, clipIndex]);
+
+    const captionTranslation = async (original = false) => {
+        translationRequest.current?.abort();
+        const controller = new AbortController();
+        translationRequest.current = controller;
+        setTranslationBusy(true);
+        setTranslationError('');
+        try {
+            const path = `/api/clip/${jobId}/${clipIndex}`;
+            const data = original
+                ? await apiJson(`${path}/transcript?original=1`, { signal: controller.signal })
+                : await apiJson(`${path}/translate-captions`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({ target_lang: targetLanguage, format: 'json',
+                        words: captionLanguage ? undefined : captions }),
+                });
+            if (controller.signal.aborted) return;
+            if (!data.captions?.length) throw new Error('No caption words were returned.');
+            setCaptions(data.captions);
+            setEditableText(data.captions.map((word) => word.text).join(' '));
+            setCaptionLanguage(original ? null : data.language);
+        } catch (error) {
+            if (!controller.signal.aborted) {
+                setTranslationError(error.detail || error.message || 'Could not translate these captions.');
+            }
+        } finally {
+            if (!controller.signal.aborted) setTranslationBusy(false);
+        }
+    };
 
     // When user edits text, redistribute words across original timestamps
     const handleTextEdit = (newText) => {
@@ -280,6 +338,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     // Build subtitle config for Remotion
     const subtitleConfig = {
         captions,
+        overrides: captionOverrides,
         position,
         maxChars,
         maxWords: maxWords ?? undefined,
@@ -345,10 +404,13 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                         </div>
                     ) : useRemotionPreview ? (
                         <RemotionPreview
-                            videoUrl={videoUrl}
+                            videoUrl={captionPreviewUrl || videoUrl}
                             durationInSeconds={durationSec}
+                            width={mediaInfo?.width || 1080}
+                            height={mediaInfo?.height || 1920}
                             subtitles={subtitleConfig}
                             hook={existingHook || null}
+                            playerRef={playerRef}
                         />
                     ) : (
                         <>
@@ -548,6 +610,37 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                             </div>
                         )}
 
+                        {useRemotionPreview && (
+                            <CaptionCueControls captions={captions} overrides={captionOverrides}
+                                maxChars={maxChars} maxWords={maxWords ?? undefined} maxDuration={maxDuration} duration={durationSec}
+                                onChange={(next) => { setCaptionOverrides(next); setControlsEdited(true); }}
+                                onPreview={(time) => {
+                                    playerRef.current?.seekTo(Math.ceil(time * 30 / 1000));
+                                    playerRef.current?.pause();
+                                }} />
+                        )}
+                        {useRemotionPreview && Object.keys(languageChoices).length > 0 && (
+                            <details className="rounded-input border border-rule px-3 py-2">
+                                <summary className="cursor-pointer text-sm font-medium">Translate captions</summary>
+                                <div className="mt-3 space-y-2">
+                                    <label className="block text-xs">Caption language
+                                        <select className="input-field mt-1" value={targetLanguage} disabled={translationBusy}
+                                            onChange={(event) => setTargetLanguage(event.target.value)}>
+                                            {Object.entries(languageChoices).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+                                        </select>
+                                    </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button type="button" className="btn-ghost text-xs" disabled={translationBusy || invalidWords}
+                                            onClick={() => captionTranslation()}>{translationBusy ? 'Translating…' : 'Preview translation'}</button>
+                                        {captionLanguage && <button type="button" className="btn-ghost text-xs" disabled={translationBusy}
+                                            onClick={() => captionTranslation(true)}>Restore source text</button>}
+                                    </div>
+                                    {captionLanguage && <p className="text-xs text-muted">{languageChoices[captionLanguage] || captionLanguage} captions. Original audio.</p>}
+                                    {translationError && <p className="text-xs text-danger" role="alert">{translationError}</p>}
+                                </div>
+                            </details>
+                        )}
+
                         <label className="block">
                             <span className="eyebrow block mb-2">Maximum words per caption</span>
                             <select className="input-field" value={maxWords ?? ''}
@@ -675,11 +768,16 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                             // differs from what the transcript produced.
                             const textEdited = originalCaptions.length > 0
                                 && JSON.stringify(captions) !== JSON.stringify(originalCaptions);
+                            const languageChanged = captionLanguage !== originalLanguage;
+                            const forceServer = controlsEdited || captionOverrides.length > 0 || textEdited || languageChanged || Boolean(captionLanguage);
                             const styleOptions = {
                                 ...look,
                                 // Remotion data
                                 remotion: useRemotionPreview && !activePreset.startsWith('saved:') ? subtitleConfig : null,
-                                captions: textEdited ? captions : null,
+                                captions: textEdited || languageChanged ? captions : null,
+                                captionOverrides: controlsEdited ? captionOverrides : undefined,
+                                captionLanguage: languageChanged ? captionLanguage : undefined,
+                                forceServer,
                             };
                             const bulkRunning = bulkProgress?.running;
                             return (
@@ -690,7 +788,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                         </button>
                                         <button
                                             onClick={() => onGenerate(styleOptions)}
-                                            disabled={isProcessing || invalidWords}
+                                            disabled={isProcessing || invalidWords || translationBusy}
                                             className="btn-primary flex-1"
                                         >
                                             {(isProcessing && !bulkRunning) && <Loader2 size={16} className="animate-spin text-brassink" />}

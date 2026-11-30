@@ -11,6 +11,7 @@ pipeline CLI accepts `--framing-method`.
 | --- | --- |
 | `auto` | Follows a distinct area of motion or visual detail. Shows the whole scene when a narrow crop would discard too much of the visual signal. |
 | `motion` | Follows local changes within each scene. Centers a scene with no reliable motion. |
+| `sports` | Uses a local detector for ball and athlete tracking. Fits a shot when two reliably observed athletes cannot share the crop or their track is interrupted. |
 | `detail` | Follows a region of concentrated contrast or texture. Centers a scene with no reliable detail. |
 | `center` | Uses a fixed crop centered on the source. |
 | `fit` | Keeps the full source width with a blurred background. |
@@ -26,6 +27,11 @@ It keeps source subtitles in the picture. If they are detected it skips
 automatic captions, otherwise it applies a smaller bottom caption style.
 Recuts keep the project's method. Hook placement uses the layout and caption
 bands, and face-dependent Pro conversion is available with legacy framing.
+
+Sports uses the host's existing `SPORTS_MODEL_PATH`, `YOLO_MODEL_PATH`, or
+local `yolov8n.pt`, in that order. It samples the shot with the installed
+Ultralytics runtime and uses ball and person classes from those weights.
+The model stays on the host. Missing weights or detections use motion or fit.
 
 ## Stream and game composition (`composition.py`)
 

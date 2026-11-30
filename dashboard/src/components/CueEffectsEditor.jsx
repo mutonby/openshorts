@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import { Play, Plus, Trash2, Upload } from 'lucide-react';
 import { getApiUrl } from '../config';
+import { apiJson } from '../lib/api';
 import { roundBrollTime as milliseconds } from '../lib/brollTimeline';
 
 const DEFAULT_VOLUME = 0.35;
+const CUSTOM_SOUND = 'custom_sound';
+const MIN_SOUND_SECONDS = 0.2;
 const PREVIEW_FILTERS = {
     color_pop: 'contrast(1.08) saturate(1.3)',
     bw_moment: 'grayscale(1)',
@@ -30,17 +33,26 @@ function cuePosition(segments, time, minimum) {
 }
 
 export default function CueEffectsEditor({
-    cues = [], setCues, catalog = [], maxCues = 12, segments, playhead, selectedWord,
+    jobId, clipIndex, cues = [], setCues, catalog = [], maxCues = 12, audioAssets = [], setAudioAssets, segments, playhead, selectedWord,
     videoUrl, getPreviewTime, seek, disabled,
 }) {
     const [selectedKind, setSelectedKind] = useState('');
     const [visual, setVisual] = useState(null);
     const [error, setError] = useState('');
+    const [uploading, setUploading] = useState(false);
+    const uploadInput = useRef(null);
     const previewAudio = useRef(null);
     const previewTimer = useRef(null);
     const previewId = useRef(0);
     const vignetteRef = useRef(null);
-    const selected = catalog.find((effect) => effect.kind === selectedKind) || catalog[0];
+    const wipeRef = useRef(null);
+    const effects = [...catalog.map((effect) => ({ ...effect, key: effect.kind })),
+        ...audioAssets.filter((asset) => asset.duration >= MIN_SOUND_SECONDS).map((asset) => ({
+            key: `${CUSTOM_SOUND}:${asset.id}`, kind: CUSTOM_SOUND, label: asset.name, category: 'Sound effect',
+            asset_id: asset.id, url: asset.url, duration: Math.min(0.8, asset.duration),
+            min_duration: MIN_SOUND_SECONDS, max_duration: Math.min(2, asset.duration),
+        }))];
+    const selected = effects.find((effect) => effect.key === selectedKind) || effects[0];
     const atPlayhead = sourceAtPlayhead(segments, playhead);
     const atWord = selectedWord?.s ?? null;
     const canAdd = !disabled && cues.length < maxCues;
@@ -56,10 +68,33 @@ export default function CueEffectsEditor({
     if (!selected) return null;
 
     const change = (index, patch) => setCues(cues.map((cue, i) => i === index ? { ...cue, ...patch } : cue));
+    async function upload(event) {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file || uploading) return;
+        if (file.size > 40 * 1024 * 1024) { setError('Choose audio up to 40 MB.'); return; }
+        setUploading(true);
+        setError('');
+        stopAudio();
+        try {
+            const data = new FormData();
+            data.set('file', file);
+            const asset = await apiJson(`/api/clip/${jobId}/${clipIndex}/music/assets`, { method: 'POST', body: data });
+            setAudioAssets((previous) => [...previous, asset]);
+            if (asset.duration >= MIN_SOUND_SECONDS) setSelectedKind(`${CUSTOM_SOUND}:${asset.id}`);
+            else setError('Choose a sound at least 0.2 seconds long.');
+        } catch (failure) {
+            setError(failure.detail || failure.message || 'Could not upload the sound.');
+        } finally {
+            setUploading(false);
+        }
+    }
+
     const add = (time) => {
         if (!canAdd || cuePosition(segments, time, selected.min_duration) == null) return;
         setCues([...cues, {
             kind: selected.kind, source_time: milliseconds(time), duration: selected.duration, volume: DEFAULT_VOLUME,
+            ...(selected.asset_id ? { asset_id: selected.asset_id } : {}),
         }]);
     };
 
@@ -68,7 +103,7 @@ export default function CueEffectsEditor({
         setError('');
         setVisual(null);
         if (effect.category === 'Sound effect') {
-            const audio = new Audio(getApiUrl(`/api/clip-cues/sounds/${effect.kind}`));
+            const audio = new Audio(getApiUrl(effect.url || `/api/clip-cues/sounds/${effect.kind}`));
             previewAudio.current = audio;
             audio.volume = cue.volume;
             try {
@@ -91,6 +126,10 @@ export default function CueEffectsEditor({
         const duration = visual.duration * 1000;
         if (visual.kind === 'dip_to_black') {
             video.animate([{ filter: 'brightness(1)' }, { filter: 'brightness(0)' }, { filter: 'brightness(1)' }], duration);
+        } else if (visual.kind === 'dip_to_white') {
+            wipeRef.current?.animate([{ opacity: 0 }, { opacity: 1 }, { opacity: 0 }], duration);
+        } else if (visual.kind === 'wipe_left') {
+            wipeRef.current?.animate([{ transform: 'translateX(100%)' }, { transform: 'translateX(-100%)' }], duration);
         } else if (visual.kind === 'vignette') {
             vignetteRef.current?.animate([{ opacity: 1 }, { opacity: 1 }], duration);
         } else {
@@ -107,17 +146,24 @@ export default function CueEffectsEditor({
             </div>
             <label className="block">
                 <span className="sr-only">Choose an effect</span>
-                <select value={selected.kind} disabled={disabled} className="input-field py-1.5"
+                <select value={selected.key} disabled={disabled} className="input-field py-1.5"
                     onChange={(event) => { setSelectedKind(event.target.value); stopAudio(); setVisual(null); }}>
                     {['Sound effect', 'Transition', 'Video effect'].map((category) => (
                         <optgroup key={category} label={category}>
-                            {catalog.filter((effect) => effect.category === category).map((effect) => (
-                                <option key={effect.kind} value={effect.kind}>{effect.label}</option>
+                            {effects.filter((effect) => effect.category === category).map((effect) => (
+                                <option key={effect.key} value={effect.key}>{effect.label}</option>
                             ))}
                         </optgroup>
                     ))}
                 </select>
             </label>
+            {setAudioAssets && <>
+                <button type="button" className="btn-ghost py-1 text-xs" disabled={disabled || uploading}
+                    onClick={() => uploadInput.current?.click()}><Upload size={13} /> {uploading ? 'Uploading…' : 'Upload cue audio'}</button>
+                <input type="file" ref={uploadInput} className="hidden" accept=".mp3,.wav,.m4a,.ogg,.flac"
+                    aria-label="Upload cue audio" onChange={upload} />
+                {selected.kind === CUSTOM_SOUND && <p className="text-xs text-muted">Use up to the first two seconds of this track.</p>}
+            </>}
             <div className="flex flex-wrap gap-1.5">
                 <button type="button" className="btn-ghost py-1 text-xs" onClick={() => add(atPlayhead)}
                     disabled={!canAdd || cuePosition(segments, atPlayhead, selected.min_duration) == null}>
@@ -153,11 +199,18 @@ export default function CueEffectsEditor({
                         <div ref={vignetteRef} className="pointer-events-none absolute inset-0 opacity-0"
                             style={{ boxShadow: 'inset 0 0 28px 10px black' }} />
                     )}
+                    {['dip_to_white', 'wipe_left'].includes(visual.kind) && <div ref={wipeRef}
+                        className={`pointer-events-none absolute inset-0 bg-white ${visual.kind === 'dip_to_white' ? 'opacity-0' : 'translate-x-full'}`} />}
                 </div>
             )}
             {cues.map((cue, index) => {
-                const effect = catalog.find((item) => item.kind === cue.kind);
-                if (!effect) return null;
+                const key = cue.kind === CUSTOM_SOUND ? `${CUSTOM_SOUND}:${cue.asset_id}` : cue.kind;
+                const effect = effects.find((item) => item.key === key);
+                if (!effect) return <div key={index} className="flex items-center justify-between text-xs text-muted">
+                    <span>Unavailable cue</span>
+                    <button type="button" className="btn-ghost py-1 text-xs" disabled={disabled}
+                        onClick={() => setCues(cues.filter((_item, i) => i !== index))}>Remove</button>
+                </div>;
                 const time = cuePosition(segments, cue.source_time, effect.min_duration);
                 return (
                     <div key={index} className="space-y-2 rounded-input border border-rule px-2.5 py-2">

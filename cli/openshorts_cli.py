@@ -134,13 +134,26 @@ def cmd_process(args):
         body["source_end"] = args.source_end
     if args.no_captions:
         body["captions"] = False
-    if args.end_card is not None:
-        body["endcard_settings"] = {"text": args.end_card, "handle": args.end_card_handle,
+    if args.end_card is not None or args.end_card_asset:
+        body["endcard_settings"] = {"text": args.end_card if args.end_card is not None else "Follow for more", "handle": args.end_card_handle,
             "duration": args.end_card_seconds, "sound": "silent" if args.silent_end_card else "chime"}
+        if args.end_card_asset:
+            if not re.fullmatch(r"[a-f0-9]{32}", args.end_card_asset):
+                raise SystemExit("--end-card-asset must be an ID from the self-hosted artwork library.")
+            body["endcard_settings"]["asset_id"] = args.end_card_asset
     if args.auto_hook:
         body["auto_hook"] = True
     if args.hook_style:
         body["auto_hook_style"] = args.hook_style
+    if getattr(args, "hook_design", None):
+        try:
+            with open(args.hook_design, encoding="utf-8") as design_file:
+                design = json.load(design_file)
+            if not isinstance(design, dict):
+                raise ValueError
+        except (OSError, ValueError):
+            raise SystemExit("--hook-design requires a readable JSON object.") from None
+        body.update(auto_hook=True, auto_hook_design=design)
     if args.force_low_quality:
         body["force_low_quality"] = True
     status, payload = _request("POST", "/api/process", body)
@@ -537,20 +550,22 @@ def main(argv=None):
     p.add_argument("--format", help="output shape: vertical, square or horizontal")
     p.add_argument("--webhook", help="webhook URL fired once when the job ends")
     p.add_argument("--webhook-secret", help="HMAC secret for X-OpenShorts-Signature")
-    p.add_argument("--target-clips", type=int, help="how many clips to aim for (1-15)")
+    p.add_argument("--target-clips", type=int, help="how many clips to aim for (up to 60 on a local host)")
     p.add_argument("--clip-min", type=float, help="minimum clip length in seconds")
-    p.add_argument("--clip-max", type=float, help="maximum clip length in seconds")
+    p.add_argument("--clip-max", type=float, help="maximum clip length in seconds (up to 600)")
     p.add_argument("--exact-range", action="store_true", help="export one clip without selecting highlights or changing its timing")
     p.add_argument("--source-start", type=float, help="start time in the original source, in seconds")
     p.add_argument("--source-end", type=float, help="end time in the original source, in seconds")
     p.add_argument("--no-captions", action="store_true",
                    help="do not burn captions (source already has them)")
     p.add_argument("--end-card", help="append a text end card with this message")
+    p.add_argument("--end-card-asset", metavar="ID", help="self-hosted reusable end-card artwork ID")
     p.add_argument("--end-card-handle", default="", help="channel handle on the end card")
     p.add_argument("--end-card-seconds", type=int, choices=(1, 2, 3), default=2, help="end card length")
     p.add_argument("--silent-end-card", action="store_true", help="omit the end card chime")
     p.add_argument("--auto-hook", action="store_true", help="add an AI hook overlay")
     p.add_argument("--hook-style", help="hook style name for --auto-hook")
+    p.add_argument("--hook-design", metavar="JSON_FILE", help="saved opening title design JSON")
     p.add_argument("--force-low-quality", action="store_true",
                    help="faster, lower-quality render")
     p.add_argument("--wait", action="store_true", help="stream logs until the job ends")

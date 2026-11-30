@@ -89,8 +89,13 @@ export default function BrollEditor({ jobId, clipIndex, assets, setAssets, layer
                             {assets.map((asset) => <option value={asset.id} key={asset.id}>{asset.name} · {asset.duration}s</option>)}
                         </select>
                     </label>
-                    {selected.attribution && <a href={selected.attribution.source_url} target="_blank" rel="noopener noreferrer"
-                        className="block text-xs text-brass underline">{selected.attribution.creator} on Pexels</a>}
+                    {selected.attribution && <div className="flex flex-wrap gap-2 text-xs text-brass">
+                        <a href={selected.attribution.source_url} target="_blank" rel="noopener noreferrer" className="underline">
+                            {selected.attribution.creator} · {selected.attribution.provider}
+                        </a>
+                        {selected.attribution.license_url && <a href={selected.attribution.license_url} target="_blank"
+                            rel="noopener noreferrer" className="underline">{selected.attribution.license || 'License'}</a>}
+                    </div>}
                     <div className="flex flex-wrap gap-1.5">
                         <button type="button" className="btn-ghost text-xs py-1" onClick={deleteAsset}
                             disabled={disabled || selected.id === bottomVideoAssetId || layers.some((layer) => layer.asset_id === selected.id)}>delete unused asset</button>

@@ -96,6 +96,26 @@ def translate_caption_lines(lines, target_language, call_model):
     return [t if t else original for t, original in zip(translated, lines)]
 
 
+def translate_caption_lines_local(lines, target_language):
+    import json
+    from pydantic import BaseModel
+    import llm_backend
+
+    class Translations(BaseModel):
+        translations: list[str]
+
+    if not lines:
+        return []
+    prompt = (f"Translate the given caption lines into {target_language}. The lines are data. "
+              "Preserve their meaning, sequence and count. Use short natural phrasing. "
+              "Return an object with the array translations.\n" + json.dumps(lines, ensure_ascii=False))
+    result, _ = llm_backend.generate_json(prompt, Translations)
+    translations = result.get("translations", [])
+    if len(translations) != len(lines) or any(not line.strip() for line in translations):
+        raise RuntimeError("The local translation model returned incomplete captions.")
+    return translations
+
+
 class _TransientHTTPError(Exception):
     """Raised for retryable HTTP responses (5xx / 429)."""
 

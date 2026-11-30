@@ -6,6 +6,7 @@ import SegmentedControl from './ui/SegmentedControl';
 import { useAuth } from '../contexts/AuthContext';
 import { apiJson } from '../lib/api';
 import { DEFAULT_HOOK_DESIGN, readHookDesigns, writeHookDesigns } from '../lib/hookDesigns';
+import HookDesignControls from './HookDesignControls';
 
 const ENTRANCE_OPTIONS = [
     { value: 'spring', label: 'Bounce' },
@@ -132,10 +133,6 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
 
     if (!isOpen) return null;
 
-    function updateDesign(field, value) {
-        setDesign((current) => ({ ...current, [field]: value }));
-    }
-
     function updateSavedDesigns(items) {
         if (!writeHookDesigns(accountId, items)) {
             setDesignError('Could not save designs in this browser.');
@@ -260,43 +257,7 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                             </div>
                         </div>
 
-                        {design && (
-                            <div className="grid grid-cols-2 gap-3" aria-label="Custom hook design">
-                                <label className="text-xs text-ink2">Background shape
-                                    <select className="input-field mt-1" value={design.shape} onChange={(e) => updateDesign('shape', e.target.value)}>
-                                        <option value="pill">Box per line</option>
-                                        <option value="box">One box</option>
-                                        <option value="none">Text only</option>
-                                    </select>
-                                </label>
-                                <label className="text-xs text-ink2">Letter case
-                                    <select className="input-field mt-1" value={design.text_case} onChange={(e) => updateDesign('text_case', e.target.value)}>
-                                        <option value="as_written">As written</option>
-                                        <option value="uppercase">Uppercase</option>
-                                    </select>
-                                </label>
-                                {[
-                                    ['text_color', 'Text color'], ['outline_color', 'Outline color'],
-                                    ...(design.shape === 'none' ? [] : [['background_color', 'Background color']]),
-                                ].map(([field, label]) => (
-                                    <label key={field} className="flex items-center justify-between gap-2 text-xs text-ink2">
-                                        {label}
-                                        <input type="color" value={design[field]} onChange={(e) => updateDesign(field, e.target.value)}
-                                            className="h-8 w-10 cursor-pointer rounded-input bg-transparent" />
-                                    </label>
-                                ))}
-                                <label className="flex flex-col gap-1 text-xs text-ink2">Outline width <span className="sr-only">in pixels</span>
-                                    <input type="range" min="0" max="20" value={design.outline_width}
-                                        onChange={(e) => updateDesign('outline_width', Number(e.target.value))} />
-                                </label>
-                                {design.shape !== 'none' && (
-                                    <label className="flex flex-col gap-1 text-xs text-ink2">Corner radius <span className="sr-only">in pixels</span>
-                                        <input type="range" min="0" max="120" value={design.corner_radius}
-                                            onChange={(e) => updateDesign('corner_radius', Number(e.target.value))} />
-                                    </label>
-                                )}
-                            </div>
-                        )}
+                        {design && <HookDesignControls design={design} onChange={setDesign} />}
 
                         {(design || savedDesigns.length > 0) && (
                             <div className="space-y-2">

@@ -135,7 +135,14 @@ def dirs(tmp_path, monkeypatch):
 
     async def _probe(url):
         return {"max_height": 1080, "duration": 45 * 60}
+
+    async def _allow_fixture_url(_url):
+        # These tests exercise reservation/range propagation, not live DNS.
+        # Source URL security has dedicated SSRF and URL-validation coverage.
+        return None
+
     monkeypatch.setattr(app_module, "_probe_youtube_quality", _probe)
+    monkeypatch.setattr(app_module, "_validate_source_url", _allow_fixture_url)
     return out_root, up_root
 
 
@@ -184,6 +191,22 @@ def test_generation_endcard_is_saved_for_resume_and_invalid_card_is_rejected(dir
     bad = _post_process({"url": "https://www.youtube.com/watch?v=long", "acknowledged": True,
         "endcard_settings": {"duration": 10}})
     assert bad.status_code == 400
+
+
+def test_generation_color_look_is_validated_and_survives_resume(dirs, monkeypatch):
+    out_root, _ = dirs
+    _stub_reservation(monkeypatch, None)
+    response = _post_process({"url": "https://www.youtube.com/watch?v=long", "acknowledged": True,
+                              "color_filter": "monochrome"})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    assert app_module.jobs[job_id]["env"]["CLIP_COLOR_LOOK"] == "monochrome"
+    manifest = json.loads((out_root / job_id / app_module._RESUME_FILE).read_text())
+    assert manifest["generation_options"]["CLIP_COLOR_LOOK"] == "monochrome"
+    for invalid in ("hue=s=0", ["warm"], {"look": "warm"}):
+        bad = _post_process({"url": "https://www.youtube.com/watch?v=long", "acknowledged": True,
+                             "color_filter": invalid})
+        assert bad.status_code == 400
 
 
 def test_whole_video_job_is_untouched(dirs, monkeypatch):

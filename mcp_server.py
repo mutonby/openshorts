@@ -108,6 +108,29 @@ TOOLS = [
                     "enum": ["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow"],
                     "description": "Look of the hook text (with auto_hook). Default pill.",
                 },
+                "auto_hook_design": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["design"],
+                    "description": "Reusable opening title design. Applied to newly generated clips.",
+                    "properties": {
+                        "design": {
+                            "type": "object", "additionalProperties": False,
+                            "properties": {
+                                "shape": {"enum": ["pill", "box", "none"]},
+                                "text_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "background_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "outline_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "outline_width": {"type": "integer", "minimum": 0, "maximum": 20},
+                                "corner_radius": {"type": "integer", "minimum": 0, "maximum": 120},
+                                "text_case": {"enum": ["as_written", "uppercase"]},
+                            },
+                        },
+                        "font": {"enum": ["montserrat", "anton", "serif", None]},
+                        "size": {"enum": ["S", "M", "L"]},
+                        "position": {"enum": ["auto", "top", "center", "bottom"]},
+                        "style": {"enum": ["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow"]},
+                    },
+                },
                 "captions": {
                     "type": "boolean",
                     "description": "Default true: burn word-level captions on every clip. Set false "
@@ -117,12 +140,13 @@ TOOLS = [
                 },
                 "endcard_settings": {
                     "type": "object", "additionalProperties": False,
-                    "description": "Optional text end card appended after each finished clip.",
+                    "description": "Optional end card appended after each finished clip. Artwork IDs are available on self-hosted installations.",
                     "properties": {
                         "text": {"type": "string", "maxLength": 96},
                         "handle": {"type": "string", "maxLength": 40},
                         "duration": {"type": "integer", "enum": [1, 2, 3]},
-                        "sound": {"type": "string", "enum": ["silent", "chime"]}
+                        "sound": {"type": "string", "enum": ["silent", "chime"]},
+                        "asset_id": {"type": "string", "pattern": "^[a-f0-9]{32}$", "description": "Self-hosted reusable artwork library ID."}
                     }
                 },
                 "confirm_rights": {
@@ -169,10 +193,10 @@ TOOLS = [
                     "description": "Set true to proceed after a needs_confirmation low-resolution warning.",
                 },
                 "target_clips": {
-                    "type": "integer", "minimum": 1, "maximum": 15,
+                    "type": "integer", "minimum": 1, "maximum": 60,
                     "description": "How many clips to aim for. A target, not a guarantee: "
                                    "fewer come back when the material doesn't hold them. "
-                                   "Default: the AI decides (usually 2-6).",
+                                   "Managed hosting allows up to 15. Default: the AI decides (usually 2-6).",
                 },
                 "exact_range": {
                     "type": "boolean",
@@ -187,11 +211,11 @@ TOOLS = [
                     "description": "End time in the original source, in seconds. Omit to use the end of the source.",
                 },
                 "clip_min_seconds": {
-                    "type": "number", "minimum": 5, "maximum": 175,
+                    "type": "number", "minimum": 5, "maximum": 595,
                     "description": "Minimum clip length in seconds (default 15).",
                 },
                 "clip_max_seconds": {
-                    "type": "number", "minimum": 10, "maximum": 180,
+                    "type": "number", "minimum": 10, "maximum": 600,
                     "description": "Maximum clip length in seconds (default 60). Must be ≥ 5s above the minimum.",
                 },
             },
@@ -360,7 +384,8 @@ TOOLS = [
                         "required": ["start", "end"],
                     },
                     "minItems": 1,
-                    "description": "Ordered source segments the new clip is made of.",
+                    "maxItems": 12,
+                    "description": "Ordered source segments for a clip of up to 600 seconds total.",
                 },
                 "snap_to_words": {
                     "type": "boolean",
@@ -485,7 +510,8 @@ async def _tool_process_video(client, args):
         "webhook_secret": args.get("webhook_secret"),
     }
     for k in ("target_clips", "clip_min_seconds", "clip_max_seconds", "captions", "framing_method",
-              "framing_focus", "source_audio_language", "exact_range", "source_start", "source_end", "endcard_settings"):
+              "framing_focus", "source_audio_language", "exact_range", "source_start", "source_end",
+              "endcard_settings", "auto_hook_design"):
         if args.get(k) is not None:
             body[k] = args[k]
     # Same default as the dashboard: hook on unless the caller opts out. The

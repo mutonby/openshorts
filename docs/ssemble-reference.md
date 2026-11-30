@@ -4,7 +4,7 @@ Public product snapshot reviewed on 25 November 2026, compared with OpenShorts c
 
 **Present** means an implementation path exists in that commit. **Partial** means a related path exists or needs broader coverage. **Gap** means the equivalent product capability was not identified in the reviewed paths. The verification column describes observable behavior for an OpenShorts implementation or provider integration.
 
-The tables below preserve the initial baseline. The later local-work sections record the implementation added through 26 November 2026.
+The tables below preserve the initial baseline. The later local-work sections and the self-hosted follow-up below record subsequent implementation; baseline Gap/Partial labels are historical.
 
 ## Import and clip discovery
 
@@ -117,3 +117,27 @@ Use the same source file, time window, output aspect, requested clip duration, l
 Record for every case the fixture, expected outcome, test method, measured outputs, sample size, and a link to evidence. Where a fixture, provider, or feature is unavailable, record that condition alongside the result. This plan requires paired exports before drawing any comparative quality conclusion.
 
 Public Ssemble docs describe product behavior. Its ranking and tracking algorithms, model versions, media rights, provider account configuration, and real-world quality comparisons remain unverified. The automation guide uses a 0–100 score scale. The API result examples also use scores on that scale, while the webhook guide describes a 0–10 scale. Treat these examples as surface-specific until verified against an authorized account. [Automation settings](https://help.ssemble.com/docs/automations/choosing-the-right-clip-settings) · [Results](https://www.ssemble.com/docs/endpoints/get-shorts) · [Webhook fields](https://www.ssemble.com/docs/webhooks)
+
+## Self-hosted follow-up — 28 November 2026
+
+These entries update the earlier baseline. Implementation and regression checks
+establish the listed workflows; they do not establish matched Ssemble output
+quality. Setup and boundaries are documented in
+[self-hosted creator workflows](self-hosted-creator-workflows.md).
+
+| Earlier gap | Current OpenShorts behavior | Verification or boundary |
+| --- | --- | --- |
+| Longer clips and full-source batches | Up to 600-second clips and 60 requested clips on self-host; channel workflows batch long sources and preserve short tails. | Dashboard/API/CLI/MCP and generation/recut regressions. Batch boundaries remain explicit source ranges. |
+| Sports play and paired athletes | Installed class-aware ball/person detection, bounded interpolation, pair-preserving crops, and full-picture fallbacks. | Synthetic tracking regressions pass. Labelled real-footage coverage remains unmeasured. |
+| Individual caption controls | Hide individual groups, change vertical position, correct words/times, and retain controls across edits. | Real ASS/FFmpeg output and browser/server timeline checks. |
+| Translated burned captions | Translate a draft using the configured text model, then burn it while retaining original audio. | Audio identity, saved appearance, intro-offset SRT, and stale-request cancellation checks. |
+| Reusable generation styles | Saved custom hook designs, color looks, intros, and text or reusable image/animated end cards in generation and channel automation. | Settings survive resume; artwork is copied into each project and rendered locally. Removing a library original cannot break a committed copy. |
+| Music, loops, intros and stock | Nine original offline assets, CC0 Commons search/import, and optional Pexels. | Real imports and combined media export. Pexels still requires its provider key. |
+| Uploaded cues and transitions | Uploaded tracks as word/playhead sound cues; white dips and left wipes alongside existing effects. | Asset-reference deletion guards, timeline remapping, and real media exports. |
+| Local history and retention | Reopen current project files with sparse clip IDs and saved editor state; keep projects until deletion or choose retention. | Recovery, malformed data, state ownership, deletion, and no-expiry regressions. |
+| Public channel automation | Authorized YouTube/Twitch/Kick sources, polling, initial baselines, batching, schedules, score thresholds, and optional publishing. | Durable claims and pause/delete/edit races tested. Live social posting needs authorized provider accounts. |
+| Generated-template queues | Five local templates, model/script previews, duplicate exclusion, draft edits, order, approval, schedules, cancellation, download, and project reopen. | Real local script, neural voice and image output; queue recovery and current-content checks. Estimated timing fallback is identified when local ASR is unavailable. |
+| Self-hosted calendar and analytics | Provider-backed profiles, calendar, reschedule/cancel, and engagement views. | Browser/API contracts and ownership tests. Live account delivery remains unverified without test profiles. |
+| Campaign workflow | Local briefs, fixed rewards, budgets, submissions, moderation, view evidence, earnings owed, and receipts. | Transactional local accounting and post-ID normalization. Budgets are not deposits; metrics and receipts are operator-recorded. |
+| Funded public marketplace and automatic transfers | Separate public creator accounts, authenticated submissions, verified Checkout funding, Connect onboarding, source-bound clipping/publishing, observed metrics, reward policies, exact payout quotes and optional automatic transfers. | Mocked-provider and browser coverage. Organic eligibility needs owner review; live network acceptance, bank settlement and distribution reach are unverified. |
+| Comparative selection, voice, framing and latency quality | No assertion of zero quality gaps. | Requires matched authorized footage, paired outputs, reviewers and suitable hardware. |

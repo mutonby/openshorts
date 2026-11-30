@@ -100,3 +100,43 @@ def test_provider_redirect_is_followed_without_ambient_proxy(monkeypatch, tmp_pa
     target = tmp_path / "asset.mp4"
     stock_media.download(123, target)
     assert target.read_bytes() == b"video"
+
+
+def commons_page(page_id, *, license_id="cc0"):
+    metadata = {name: {"value": value} for name, value in (
+        ("License", license_id), ("LicenseShortName", "CC0"),
+        ("LicenseUrl", "http://creativecommons.org/publicdomain/zero/1.0/deed.en"),
+        ("AttributionRequired", "false"), ("Artist", "<b>Fixture Artist</b>"), ("Restrictions", ""),
+    )}
+    return {"ns": 6, "pageid": page_id, "imagerepository": "local", "title": "File:Wave.webm",
+            "videoinfo": [{"duration": 8, "size": 800, "width": 640, "height": 360, "mediatype": "VIDEO",
+                           "mime": "video/webm", "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Wave.webm",
+                           "thumburl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Wave.webm/320px-Wave.webm.jpg",
+                           "extmetadata": metadata}]}
+
+
+def test_commons_search_and_import_are_keyless_and_carry_cc0_provenance(monkeypatch, tmp_path):
+    visited = []
+
+    def respond(request):
+        visited.append(request.url.host)
+        assert "authorization" not in request.headers
+        assert request.headers["user-agent"].startswith("OpenShorts/")
+        if request.url.host == "commons.wikimedia.org":
+            if "generator" in request.url.params:
+                assert 'incategory:"CC-Zero"' in request.url.params["gsrsearch"]
+                return httpx.Response(200, json={"query": {"pages": [commons_page(1), commons_page(2, license_id="cc-by-sa")]}})
+            assert request.url.params["pageids"] == "1"
+            return httpx.Response(200, json={"query": {"pages": [commons_page(1)]}})
+        assert request.url.host == "upload.wikimedia.org"
+        return httpx.Response(200, content=b"fixture-cc0-video")
+
+    constructor = httpx.Client
+    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    monkeypatch.setattr(stock_media.httpx, "Client", lambda **opts: constructor(transport=httpx.MockTransport(respond), **opts))
+    hits = stock_media.commons_search("waves")["videos"]
+    assert [(row["id"], row["creator"], row["license"]) for row in hits] == [(1, "Fixture Artist", "CC0-1.0")]
+    destination = tmp_path / "asset.webm"
+    assert stock_media.commons_download(1, destination) == hits[0]
+    assert destination.read_bytes() == b"fixture-cc0-video"
+    assert visited == ["commons.wikimedia.org", "commons.wikimedia.org", "upload.wikimedia.org"]

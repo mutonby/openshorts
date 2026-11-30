@@ -32,13 +32,15 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
     config.captions,
     config.maxChars ?? 20,
     config.maxDurationMs ?? 2000,
-    config.maxWords
+    config.maxWords,
+    config.overrides
   );
 
   return (
     <AbsoluteFill>
       <style>{antonFontFace + montserratFontFace}</style>
       {blocks.map((block, i) => {
+        if (block.override?.hidden) return null;
         const startFrame = Math.round((block.startMs / 1000) * fps);
         const durationFrames = Math.max(
           1,
@@ -83,7 +85,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const currentTimeMs = blockStartMs + (frame / fps) * 1000;
   const activeIndex = getActiveWordIndex(block.words, currentTimeMs);
 
-  const positionStyle = POSITION_MAP[position] ?? POSITION_MAP.bottom;
+  const positionStyle = block.override?.y != null
+    ? { top: `${block.override.y * 100}%`, bottom: "auto", transform: "translateY(-50%)" }
+    : POSITION_MAP[position] ?? POSITION_MAP.bottom;
   const fontStack = getFontStack(style.fontFamily);
 
   // Background box style
