@@ -64,7 +64,10 @@ _IMAGE_FILE_BYTES = 32 * 1024 * 1024
 # storage secret: this host downloads the source and delivers the result.
 _OPTION_NAMES = frozenset({
     "WATERMARK", "MAX_SOURCE_MINUTES", "SOURCE_CAP_MINUTES", "HOOK_LAZY",
-    "CUT_MAX_FPS"})
+    "CUT_MAX_FPS",
+    # The source sent is a light copy (light_source.py): the worker asks this
+    # host for the clips' full-quality windows. Set by app.py per job.
+    "LIGHT_SOURCE"})
 _OPTION_PREFIXES = ("AUTO_", "CLIP_")
 # Only for a worker that fetches the link itself: where the user's stretch
 # starts. A worker that is sent the source gets it already cut, and cutting
@@ -169,6 +172,18 @@ def link_of(cmd):
     if parsed is None or not source_is_url(cmd):
         return None
     return safe_link(parsed[0])
+
+
+def source_url(cmd):
+    """The ``-u`` value of a job's main.py command, or None."""
+    cmd = [str(a) for a in (cmd or [])]
+    start = next((i + 1 for i, a in enumerate(cmd) if a.endswith("main.py")), None)
+    if start is None:
+        return None
+    for i in range(start, len(cmd) - 1):
+        if cmd[i] in ("-u", "--url"):
+            return cmd[i + 1]
+    return None
 
 
 def source_is_url(cmd):

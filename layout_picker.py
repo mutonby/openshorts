@@ -200,6 +200,41 @@ def sample_frames(video_path, n=None, width=None):
     return out
 
 
+def sample_frames_across(paths, n=None, width=None):
+    """``n`` frames spread evenly over several files taken as one timeline
+    (a light-source job's full-quality windows, light_source.py): each file
+    gets its share by length, at the same width as ``sample_frames``."""
+    import cv2
+
+    n = n or SAMPLE_FRAMES
+    width = width or SAMPLE_WIDTH
+    lengths = []
+    for path in paths:
+        cap = cv2.VideoCapture(path)
+        lengths.append(max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))))
+        cap.release()
+    total = sum(lengths)
+    if total <= 0:
+        return []
+    out = []
+    for i in range(n):
+        pos = int((i + 0.5) * total / n)
+        for path, frames in zip(paths, lengths):
+            if pos < frames:
+                cap = cv2.VideoCapture(path)
+                try:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+                    ok, frame = cap.read()
+                finally:
+                    cap.release()
+                jpg = _encode_frame(frame, width) if ok else None
+                if jpg:
+                    out.append(jpg)
+                break
+            pos -= frames
+    return out
+
+
 def _sample_frames(video_path, n, width, cv2):
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -221,7 +256,7 @@ def _sample_frames(video_path, n, width, cv2):
     return out
 
 
-def pick(video_path, video_duration):
+def pick(video_path, video_duration, frames=None):
     """The layout Gemini picks for this video, or "none" on any failure.
 
     Never raises: a missing answer has to degrade to today's routing rather
@@ -242,7 +277,7 @@ def pick(video_path, video_duration):
         from google.genai import types as genai_types
         import gemini_worker
 
-        frames = sample_frames(video_path)
+        frames = frames if frames is not None else sample_frames(video_path)
         if not frames:
             print("   ⚠️ No readable frames — keeping the default layout.")
             return "none"
@@ -274,9 +309,10 @@ def pick(video_path, video_duration):
     return decision
 
 
-def pick_and_apply(video_path, video_duration):
-    """Decide, switch on (unless shadowing), report what changed."""
-    decision = pick(video_path, video_duration)
+def pick_and_apply(video_path, video_duration, frames=None):
+    """Decide, switch on (unless shadowing), report what changed. ``frames``:
+    already sampled (a light-source job samples its full-quality windows)."""
+    decision = pick(video_path, video_duration, frames=frames)
 
     if SHADOW:
         # One greppable line per job. Deliberately not routed through the

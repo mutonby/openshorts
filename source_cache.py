@@ -38,6 +38,7 @@ Fail-open everywhere: any error means "not cached" and the job downloads as
 it always did.
 """
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -61,9 +62,28 @@ def _float_env(name, default):
         return float(default)
 
 
+# Light copies (light_source.py: small video, the usual audio) live in a
+# subdirectory of their own with the same layout, so a light entry is never
+# taken for a whole source and the size cap of each is its own.
+LIGHT = "light"
+LIGHT_SHARE = 0.25          # of SOURCE_CACHE_MAX_GB
+_variant = contextvars.ContextVar("source_cache_variant", default="")
+
+
 def cache_dir():
     """The cache directory, or "" when the cache is off."""
-    return os.environ.get("SOURCE_CACHE_DIR", "").strip()
+    d = os.environ.get("SOURCE_CACHE_DIR", "").strip()
+    sub = _variant.get()
+    return os.path.join(d, sub) if d and sub else d
+
+
+@contextlib.contextmanager
+def _light():
+    token = _variant.set(LIGHT)
+    try:
+        yield
+    finally:
+        _variant.reset(token)
 
 
 def ttl_seconds():
@@ -71,7 +91,8 @@ def ttl_seconds():
 
 
 def max_bytes():
-    return int(_float_env("SOURCE_CACHE_MAX_GB", 150) * 1e9)
+    share = LIGHT_SHARE if _variant.get() == LIGHT else 1.0
+    return int(_float_env("SOURCE_CACHE_MAX_GB", 150) * 1e9 * share)
 
 
 def max_entry_bytes():
@@ -224,8 +245,10 @@ def fetch(url, output_dir):
 
 
 @contextlib.contextmanager
-def claim(url):
+def claim(url, light=False):
     """Hold the id's lock while downloading it (no-op when off or not YouTube).
+    ``light``: the lock of the id's light copy (the code under the lock still
+    sees the cache as usual).
 
     Waits up to ``wait_seconds()`` for another job's download of the same
     video, then goes ahead without the lock: a stuck download elsewhere must
@@ -234,8 +257,10 @@ def claim(url):
     fd = None
     if vid:
         try:
-            os.makedirs(cache_dir(), exist_ok=True)
-            fd = os.open(_paths(vid)[2], os.O_RDWR | os.O_CREAT, 0o600)
+            with (_light() if light else contextlib.nullcontext()):
+                os.makedirs(cache_dir(), exist_ok=True)
+                lock_path = _paths(vid)[2]
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
             deadline = time.monotonic() + wait_seconds()
             told = False
             while True:
@@ -578,11 +603,42 @@ def prune(now=None):
         total -= size
 
 
+def fetch_light(url, output_dir):
+    """A cached light copy of ``url`` linked into ``output_dir``, or None."""
+    with _light():
+        return fetch(url, output_dir)
+
+
+def store_light(url, path, title):
+    with _light():
+        return store(url, path, title)
+
+
+def claim_light(url):
+    return claim(url, light=True)
+
+
+def fetch_light_transcript(url, duration):
+    with _light():
+        return fetch_transcript(url, duration)
+
+
+def store_light_transcript(url, duration, transcript, source_path):
+    with _light():
+        return store_transcript(url, duration, transcript, source_path)
+
+
+def prune_light(now=None):
+    with _light():
+        prune(now)
+
+
 def is_whole_free_download(route):
     """Whether a finished download (its ``PROXY_ROUTE`` summary) is the whole
     source at full quality: not a ranged fetch (only the paid minutes) and
     not won on the per-GB proxy (capped at 720p to save its bandwidth)."""
-    if not isinstance(route, dict) or route.get("ranged") or not route.get("winner"):
+    if (not isinstance(route, dict) or route.get("ranged") or route.get("light")
+            or not route.get("winner")):
         return False
     won = [a for a in (route.get("attempts") or []) if isinstance(a, dict) and a.get("ok")]
     return bool(won) and not won[-1].get("paid")

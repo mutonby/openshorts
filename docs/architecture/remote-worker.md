@@ -283,3 +283,24 @@ What limits a CPU worker is rarely its slots:
 - **Encoder effort.** Most of a CPU job is libx264. `X264_PRESET` (for example
   `veryfast`) replaces every tier's preset at the same CRF: less CPU per clip
   for a somewhat larger file. Leave it unset on a GPU host.
+
+## Light-source jobs
+
+A free job with `LIGHT_SOURCE=1` (docs/architecture/proxy-routing.md) sent to
+a worker that does not fetch links itself:
+
+- The API host's `--prepare-only` downloads the light copy and keeps how its
+  windows are fetched in `.light-handle.json` (the extraction and a route
+  key, never a proxy URL; never sent anywhere). The worker is sent the light
+  copy, a tenth of the whole source's size, and the job option `LIGHT_SOURCE`.
+- main.py on the worker transcribes and picks the clips from it, then prints
+  `LIGHT_WINDOWS_WANTED <spans>`. worker.py posts the spans (numbers only,
+  `light_source.valid_spans`) to `/internal/worker/jobs/{id}/windows`; the API
+  host runs `main.py --fetch-windows` once with its own routes, and serves
+  the plan and each window file named in it (`.../windows/{name}`). worker.py
+  writes the plan last; main.py cuts the clips from the windows.
+- Windows that cannot be had (`.light-failed`) make main.py exit 75 after
+  `LIGHT_WINDOWS_UNAVAILABLE`, and the worker hands the job back as
+  `no_source`: the API host runs it with its own routes.
+- A prepare that could not keep a handle (no extraction at hand) sends the
+  whole source as before, without the option.
