@@ -1693,6 +1693,10 @@ Technical Details: {str(last_err)}
         "attempts": attempt_log,
         # Only the paid minutes were fetched: not the whole source.
         "ranged": bool(_dl_bytes.get("ranged")),
+        # What the download cost in bytes against what it holds: the baseline
+        # for cutting the bytes a job fetches (bytes per second of source).
+        "bytes_total": sum(int(a.get("bytes") or 0) for a in attempt_log),
+        **_media_facts(downloaded_file),
     }
     if isinstance(route_out, dict):
         route_out.update(route)
@@ -1703,6 +1707,29 @@ Technical Details: {str(last_err)}
         print(f"PROXY_BYTES={paid_bytes}")
     print(f"✅ Video downloaded in {time.time() - step_start_time:.2f}s: {downloaded_file}")
     return downloaded_file, sanitized_title
+
+def _media_facts(path):
+    """{"file_bytes", "source_s", "height"} of a downloaded file, as plain
+    numbers for the PROXY_ROUTE trail; whatever cannot be read is left out."""
+    out = {}
+    try:
+        out["file_bytes"] = int(os.path.getsize(path))
+    except (OSError, TypeError):
+        return out
+    try:
+        cap = cv2.VideoCapture(path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0
+        cap.release()
+        if fps > 0 and frames > 0:
+            out["source_s"] = round(float(frames) / float(fps), 1)
+        if height > 0:
+            out["height"] = int(height)
+    except Exception:
+        pass
+    return out
+
 
 def finalize_clip_passthrough(input_video, final_output_video):
     """Keep the clip's native framing (for horizontal/16:9 output).
