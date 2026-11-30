@@ -117,6 +117,8 @@ def test_plan_round_trip_and_locate(tmp_path):
     {"windows": [{"file": ls.WINDOW_PREFIX + "0.mp4", "start": 5, "end": 1}]},
     {"windows": [{"file": ls.WINDOW_PREFIX + "0.mp4", "start": True, "end": 1}]},
     {"windows": [{"file": ls.WINDOW_PREFIX + "0.mp4", "start": "a", "end": 1}]},
+    {"windows": [{"file": ls.WINDOW_PREFIX + "0.mp4", "start": -61, "end": 1}]},
+    {"windows": [{"file": ls.WINDOW_PREFIX + "0.mp4", "start": 0, "end": float("inf")}]},
     {"windows": []}, {"windows": "x"}, [],
 ])
 def test_a_plan_from_disk_is_only_numbers_and_plain_names(tmp_path, bad):

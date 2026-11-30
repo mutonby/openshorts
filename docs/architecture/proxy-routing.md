@@ -299,7 +299,7 @@ empty; Cloud points it at `output/.source_cache`) a video is asked for once:
 Free jobs are nearly all of the download traffic, and each fetched its whole
 source at up to 1080p to deliver a few clips of under a minute. With
 `FREE_LIGHT_SOURCE=1` the API sets `LIGHT_SOURCE=1` on a free YouTube job
-(never one that picked a stretch of its source) and main.py:
+(never an upload) and main.py:
 
 1. downloads a light copy (`LIGHT_SOURCE_HEIGHT`, 360p, plus the usual m4a
    audio) through the usual routes. It is the job's `source_video`: the
@@ -323,6 +323,19 @@ because of this. A whole copy already in the download cache wins over a light
 one. Light copies live in their own subdirectory of the cache
 (`source_cache.fetch_light`/`store_light`, a quarter of the size cap) and are
 never taken for a whole source.
+
+A partial job (the first minutes the balance covers, or a stretch picked in
+the dashboard) runs light too, while the video is at most
+`app.LIGHT_PARTIAL_MAX_RATIO` (15) times the minutes read up to the stretch's
+end: past that, the ranged fetch of the whole-quality stretch is cheaper than
+a light copy of the whole video. The light copy is fetched whole (never
+ranged) and cut like any source; a stretch that starts past 0 is cut by
+re-encoding (`cap_source_duration(exact=True)`) so that the copy's 0 is that
+source second exactly. Clips, windows and the plan stay in the copy's times;
+the stream is read at those times plus the start (`fetch_light_windows`
+`offset`, kept in `.light-handle.json` for a worker's job). A window may start
+a few seconds before 0 (its segment began before the stretch): that lead is
+silent. The fallback download is cut the same way, exactly.
 
 The editor cuts a light job's edits from the window holding them
 (`app._light_edit_source`); an edit that leaves the windows gets a 409.

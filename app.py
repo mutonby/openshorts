@@ -3343,15 +3343,39 @@ def _light_source_link(url) -> bool:
     return host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com",))
 
 
+# A partial job's light copy is the whole video at about a twentieth of the
+# bytes per minute, while the whole download it replaces reads only up to the
+# stretch's end once the video is far longer (main.py's ranged fetch). Past
+# this many times the stretch's reach, that ranged fetch is the cheaper one.
+LIGHT_PARTIAL_MAX_RATIO = 15.0
+
+
+def _light_partial_ok(partial) -> bool:
+    """Whether a partial job is cheaper with a light copy of the whole video
+    than with today's download (see ``LIGHT_PARTIAL_MAX_RATIO``)."""
+    if not partial:
+        return True
+    try:
+        total = float(partial.get("total_minutes") or 0)
+        if partial.get("end_seconds") is not None:
+            reach = float(partial["end_seconds"]) / 60.0
+        else:
+            reach = float(partial.get("processed_minutes") or 0)
+    except (TypeError, ValueError):
+        return False
+    return total > 0 and reach > 0 and total <= LIGHT_PARTIAL_MAX_RATIO * reach
+
+
 def _apply_light_source(env, free, partial, url=None):
     """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. Never a job
-    that picked a stretch of its source, and only a YouTube link: an upload
+    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
+    too, while the light copy of the whole video is the cheaper fetch
+    (``_light_partial_ok``); and only a YouTube link: an upload
     has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
     as a remote worker's light job (it would wait for windows nobody sends).
-    A remote worker is never told (not a job option): a job it renders gets
-    the whole source as before."""
-    if (free and not partial and _light_source_link(url)
+    A remote worker is sent the light copy only if it asks for windows
+    (``_remote_light_source``)."""
+    if (free and _light_partial_ok(partial) and _light_source_link(url)
             and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
         env["LIGHT_SOURCE"] = "1"
     else:

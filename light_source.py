@@ -28,6 +28,7 @@ The plan of what was fetched (``PLAN_FILE``, a dot file of the job directory)
 is read back as numbers and plain file names only.
 """
 import json
+import math
 import os
 import struct
 import subprocess
@@ -223,12 +224,22 @@ def fetch_window_video(get, start, end, out_path):
 def mux_window(video_part, light_copy, seg_start, seg_end, out_path):
     """The window as one playable file starting at 0: the full-quality video
     part and the same stretch of the light copy's audio, cut exactly (the
-    audio is re-encoded so it starts on the video's first frame)."""
+    audio is re-encoded so it starts on the video's first frame).
+
+    ``seg_start`` below 0 (a partial job's light copy starts mid-segment):
+    the light copy has no sound before its 0, so the window's first
+    ``-seg_start`` seconds are silent and the rest stays in sync."""
     dur = max(0.1, float(seg_end) - float(seg_start))
+    lead = max(0.0, -float(seg_start))
+    if lead:
+        light_in = ["-t", f"{max(0.1, dur - lead):.3f}", "-i", light_copy]
+        audio = ["-af", f"adelay=delays={int(round(lead * 1000))}:all=1", "-t", f"{dur:.3f}"]
+    else:
+        light_in = ["-ss", f"{float(seg_start):.3f}", "-t", f"{dur:.3f}", "-i", light_copy]
+        audio = []
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-           "-i", video_part,
-           "-ss", f"{float(seg_start):.3f}", "-t", f"{dur:.3f}", "-i", light_copy,
-           "-map", "0:v:0", "-map", "1:a:0?",
+           "-i", video_part, *light_in,
+           "-map", "0:v:0", "-map", "1:a:0?", *audio,
            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
            "-movflags", "+faststart", out_path]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -281,6 +292,11 @@ def _plain_name(name):
             and "/" not in name and "\\" not in name and name not in (".", ".."))
 
 
+# How far before a light copy's 0 a window may start (one DASH segment is a
+# few seconds; anything further back is not a window of this job).
+MIN_WINDOW_START = -60.0
+
+
 def read_plan(job_dir):
     """The job's windows as data (numbers and plain names), or None."""
     path = os.path.join(job_dir, PLAN_FILE)
@@ -303,7 +319,10 @@ def read_plan(job_dir):
             s, e = float(w["start"]), float(w["end"])
         except (KeyError, TypeError, ValueError):
             return None
-        if not (0 <= s < e) or isinstance(w.get("start"), bool) or isinstance(w.get("end"), bool):
+        # A window may start a little before 0: a partial job's light copy
+        # begins mid-segment (its first seconds are then silent).
+        if (not (MIN_WINDOW_START <= s < e) or not math.isfinite(e)
+                or isinstance(w.get("start"), bool) or isinstance(w.get("end"), bool)):
             return None
         out.append({"file": w["file"], "start": s, "end": e})
     if not out:
