@@ -5503,6 +5503,13 @@ def _worker_link(output_dir, cmd, env):
     return link
 
 
+def _remote_light_source() -> bool:
+    """Light-source jobs go to the remote worker only once every worker runs
+    a build that knows the option (``REMOTE_LIGHT_SOURCE=1``): an older one
+    would render from the light copy. Until then they get the whole source."""
+    return os.environ.get("REMOTE_LIGHT_SOURCE", "").strip() == "1"
+
+
 async def _run_job_remote(job_id, job_data):
     """A job whose main.py runs on the remote worker. This host fetches the
     source (download and cut, ``main.py --prepare-only``) unless the worker
@@ -5520,6 +5527,10 @@ async def _run_job_remote(job_id, job_data):
     try:
         parsed = remote_worker.worker_args(cmd)
         env = dict(job_data['env'])
+        if not _remote_light_source():
+            # A worker older than light_source.py drops the option and
+            # renders the light copy as if it were the source.
+            env.pop("LIGHT_SOURCE", None)
         if await _paid_proxy_budget_exceeded():
             env.pop("PROXY_URL", None)
         if remote_worker.source_only(output_dir):

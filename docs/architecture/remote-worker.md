@@ -287,7 +287,11 @@ What limits a CPU worker is rarely its slots:
 ## Light-source jobs
 
 A free job with `LIGHT_SOURCE=1` (docs/architecture/proxy-routing.md) sent to
-a worker that does not fetch links itself:
+a worker that does not fetch links itself, only while the API host has
+`REMOTE_LIGHT_SOURCE=1`. A worker image older than this drops the unknown
+option and would render the light copy as the source, so turn the switch on
+only once every worker runs a build that knows it; until then a light job
+sent to a worker is prepared with the whole source:
 
 - The API host's `--prepare-only` downloads the light copy and keeps how its
   windows are fetched in `.light-handle.json` (the extraction and a route
