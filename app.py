@@ -2648,7 +2648,8 @@ def _register_resumed(picked) -> int:
         _apply_rate_cap(env)
         partial = m.get("partial")
         _apply_source_cut(env, partial)
-        _apply_light_source(env, bool(m.get("watermark")), partial)
+        _apply_light_source(env, bool(m.get("watermark")), partial,
+                            remote_worker.source_url(m.get("cmd")))
         if m.get("source_cap_minutes"):
             env["SOURCE_CAP_MINUTES"] = str(m["source_cap_minutes"])
         else:
@@ -3332,12 +3333,26 @@ def _apply_brake_clips(job, cap=None, log=BRAKE_CLIPS_LOG):
         logs.append(log.format(n=cap))
 
 
-def _apply_light_source(env, free, partial):
+def _light_source_link(url) -> bool:
+    """A link light_source.py can fetch windows for: YouTube only."""
+    from urllib.parse import urlparse
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com",))
+
+
+def _apply_light_source(env, free, partial, url=None):
     """A free job downloads a light copy and only the clips' windows in full
     quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. Never a job
-    that picked a stretch of its source. A remote worker is never told (not a
-    job option): a job it renders gets the whole source as before."""
-    if free and not partial and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1":
+    that picked a stretch of its source, and only a YouTube link: an upload
+    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
+    as a remote worker's light job (it would wait for windows nobody sends).
+    A remote worker is never told (not a job option): a job it renders gets
+    the whole source as before."""
+    if (free and not partial and _light_source_link(url)
+            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)
@@ -6728,7 +6743,7 @@ async def process_endpoint(
         env["WATERMARK"] = "1"
         env["CLEAN_LAZY"] = "1"
     _apply_rate_cap(env)
-    _apply_light_source(env, user_plan == "free", partial)
+    _apply_light_source(env, user_plan == "free", partial, url)
 
     # Absolute-URL base for the webhook payload: explicit env wins (the API may
     # sit behind a proxy whose forwarded headers we can't trust), else what the

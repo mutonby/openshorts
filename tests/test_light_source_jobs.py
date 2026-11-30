@@ -238,6 +238,32 @@ def test_frames_are_spread_over_the_windows(tmp_path):
 
 # --- the editor on a light job ----------------------------------------------------------
 
+def test_only_a_free_youtube_link_runs_light(monkeypatch):
+    """An upload runs main.py with -i, which with LIGHT_SOURCE is a remote
+    worker's light job: it would wait for windows nobody fetches, then fail."""
+    app_module = pytest.importorskip("app")
+    monkeypatch.setenv("FREE_LIGHT_SOURCE", "1")
+
+    def light(free=True, partial=None, url=URL):
+        env = {"LIGHT_SOURCE": "1"}
+        app_module._apply_light_source(env, free, partial, url)
+        return env.get("LIGHT_SOURCE") == "1"
+    assert light()
+    assert light(url="https://youtu.be/q6fgVVmdpgY")
+    assert not light(url=None)                            # an upload
+    assert not light(url="")
+    assert not light(url="https://www.twitch.tv/videos/1")
+    assert not light(url="https://notyoutube.com/watch?v=x")
+    assert not light(free=False)
+    assert not light(partial={"processed_minutes": 5})
+    monkeypatch.delenv("FREE_LIGHT_SOURCE")
+    assert not light()
+    # A resumed job finds its link in the command it saved; an upload has none.
+    import remote_worker
+    assert remote_worker.source_url(["python", "-u", "main.py", "-u", URL]) == URL
+    assert remote_worker.source_url(["python", "-u", "main.py", "-i", "uploads/a.mp4"]) is None
+
+
 def test_the_editor_cuts_from_the_window_or_says_why_not(tmp_path, monkeypatch):
     app_module = pytest.importorskip("app")
     from fastapi import HTTPException
