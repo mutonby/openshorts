@@ -61,8 +61,23 @@ _ACCOUNT_HINTS = (
 )
 
 
+# A static exit answering the CONNECT with 429: the provider's fair-usage
+# threshold for the period is spent and the plan is down to one connection per
+# IP. Not a balance, not one site: every static refuses every request until
+# the subscription is renewed (30-nov-2026, hours of failed downloads behind
+# an alert that said "check your proxy balance").
+_STATIC_CAP = "tunnel connection failed: 429"
+
+
+def _looks_like_static_cap(err: str) -> bool:
+    e = (err or "").lower()
+    return _STATIC_CAP in e or ("proxyerror" in e and "429 too many requests" in e)
+
+
 def _looks_like_proxy_error(err: str) -> bool:
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return False
     if _EXIT_REFUSAL in e:
         return any(k in e for k in _ACCOUNT_HINTS)
     return any(k in e for k in _PROXY_HINTS)
@@ -87,6 +102,8 @@ def _looks_like_ai_account_error(err: str) -> bool:
 def _classify_failure(err: str) -> str:
     """One-word category for the last error, so the alert points the right way."""
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return "static proxy cap"
     if _looks_like_proxy_error(e):
         return "proxy"
     if _looks_like_ai_account_error(e):
@@ -331,6 +348,25 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     if ok:
         return
 
+    # 0) The static proxies' fair-usage cap: renewing the subscription is the
+    # only fix, and the watcher takes it from here (nag, then the recovery
+    # restarts the period counter).
+    if _looks_like_static_cap(error_text):
+        _static_capped["since"] = _static_capped["since"] or time.time()
+        if _cooldown_ok("static_cap"):
+            await send_admin_alert(
+                "🔴 Static proxies hit their fair-usage cap: renew the subscription",
+                "A managed job failed because the static proxies answer every CONNECT "
+                "with 429 Too Many Requests: the provider's traffic threshold for this "
+                "period is spent. It is not the balance and not one video: nothing goes "
+                "through them until the subscription is renewed. Meanwhile uncached "
+                "YouTube downloads fall to the per-GB proxy until its daily budget runs "
+                "out, then fail.\n\n"
+                f"Error:\n{error_text[:600]}",
+                urgent=True,
+            )
+        return
+
     # 1) Proxy / credits problem — most urgent, alert immediately AND open the
     # incident so the proxy watcher keeps nagging until the balance is back
     # (one alert at 3am is easy to miss; an exhausted proxy takes all
@@ -493,6 +529,7 @@ _watch_down = {}                    # target name -> down-since epoch
 _watch_nag = {}                     # target name -> last-nag epoch
 _watch_strikes = {}                 # target name -> consecutive failed probes
 _watch_paged = {}                   # target name -> its down alert went out as urgent
+_static_capped = {"since": None}    # the statics answered 429 (fair-usage cap)
 
 _PAID_TARGET = "paid proxy"
 _STATIC_TARGET = "static proxy pool"
@@ -562,6 +599,13 @@ def _watch_severity(name):
             "to the PER-GB proxy (and fail once its daily budget is hit). Fix: log in "
             "to YouTube in a private window, export the cookies, close the window "
             "without logging out, update YOUTUBE_COOKIES and redeploy.")
+    if name == _STATIC_TARGET and _static_capped["since"]:
+        return "🔴", "static proxies hit their fair-usage cap", (
+            "Every CONNECT through the static IPs gets 429 Too Many Requests: the "
+            "provider's traffic threshold for this period is spent. Renew the static "
+            "proxy subscription. Until then uncached YouTube downloads use the per-GB "
+            "proxy and fail once its daily budget is spent. The period counter "
+            "restarts by itself when the statics answer again.")
     static_down = bool(_watch_down.get(_STATIC_TARGET))
     paid_down = bool(_watch_down.get(_PAID_TARGET))
     other_configured = len(_watch_targets()) > 1
@@ -582,11 +626,25 @@ async def _watch_update(name, ok, detail):
     now = time.time()
     if ok:
         _watch_strikes[name] = 0
+        note = ""
+        if name == _STATIC_TARGET and _static_capped["since"]:
+            capped_down = bool(_watch_down.get(name))
+            _static_capped["since"] = None
+            # Only a cap the probe itself saw: a renewal is what lifted it, so
+            # a new period starts now. A job's 429 the probe never confirmed
+            # restarts nothing.
+            if capped_down:
+                try:
+                    from . import static_proxy_budget
+                    static_proxy_budget.reset()
+                    note = " The fair-usage cap is lifted: the period counter restarts now."
+                except Exception:
+                    pass
         if _watch_down.get(name):
             mins = int((now - _watch_down[name]) / 60)
             await send_admin_alert(
                 f"✅ {name} recovered",
-                f"The {name} answers again after ~{mins} min down.",
+                f"The {name} answers again after ~{mins} min down.{note}",
                 urgent=bool(_watch_paged.get(name)),
             )
             _watch_down[name] = None
@@ -594,9 +652,13 @@ async def _watch_update(name, ok, detail):
             _watch_nag[name] = 0.0
         return
     _watch_strikes[name] = _watch_strikes.get(name, 0) + 1
-    # A rotated session is deterministic (the same answer on every IP), so
-    # it does not get the benefit of the doubt a flaky proxy gets.
-    strikes = 1 if name == _COOKIE_TARGET else _PROXY_STRIKES
+    if name == _STATIC_TARGET and _looks_like_static_cap(detail):
+        _static_capped["since"] = _static_capped["since"] or now
+    # A rotated session or a spent fair-usage cap is deterministic (the same
+    # answer on every IP), so it does not get the benefit of the doubt a
+    # flaky proxy gets.
+    strikes = 1 if (name == _COOKIE_TARGET or (
+        name == _STATIC_TARGET and _static_capped["since"])) else _PROXY_STRIKES
     if not _watch_down.get(name):
         if _watch_strikes[name] < strikes:
             return  # one miss: wait for the next probe before saying anything
@@ -626,6 +688,14 @@ async def _watch_update(name, ok, detail):
         )
 
 
+async def _static_budget_tick():
+    try:
+        from . import static_proxy_budget
+        await static_proxy_budget.check()
+    except Exception as e:
+        print(f"⚠️  Static proxy budget check error: {e}")
+
+
 async def proxy_watch_tick():
     """One probe cycle over every configured route."""
     # Paid-proxy events held back by the ledger's cooldown go out with the
@@ -649,6 +719,7 @@ async def proxy_watch_tick():
         await _watch_update(_COOKIE_TARGET, _session_seen["logged_in"],
                             'watch page ytcfg says "LOGGED_IN":false with the '
                             'configured cookies attached')
+    await _static_budget_tick()
 
 
 async def proxy_watch_loop():

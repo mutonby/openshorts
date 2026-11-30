@@ -1483,6 +1483,10 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # below so app.py can keep a durable trail of WHY a job reached the paid
     # proxy (the container log rotates within the hour; see cloud/proxy_ledger).
     attempt_log = []
+    # Which exits are the flat-rate statics: their bytes count against the
+    # provider's fair-usage threshold (cloud/static_proxy_budget.py).
+    def _via_static(p):
+        return bool(p) and p in _statics
     # The probe of this video asked YouTube the same question minutes ago and
     # kept the answer (source_cache.info_put): downloading from it spends no
     # request of a YouTube account. Only on the route that asked (media links
@@ -1496,6 +1500,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             print(f"📥 Download attempt: {label} (extraction reused)")
             sanitized_title = _attempt(ea, fmt, proxy, cookies, info=info)
             attempt_log.append({"label": label, "ok": True, "paid": False, "reused": True,
+                                "static": _via_static(proxy),
                                 "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
             print(f"✅ Download succeeded ({label}).")
         except Exception as e:
@@ -1507,11 +1512,12 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 # Ended for being slow: the part that came in is kept.
                 sanitized_title = e.sanitized
                 attempt_log.append({"label": label, "ok": True, "short": True, "slow": True,
-                                    "paid": False, "reused": True,
+                                    "paid": False, "reused": True, "static": _via_static(proxy),
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
                 print(f"⚠️  {e}: keeping the part that came in ({label}).")
             else:
                 attempt_log.append({"label": label, "ok": False, "paid": False, "reused": True,
+                                    "static": _via_static(proxy),
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
                                     "error": str(e)[:300]})
                 print(f"⚠️  The reused extraction did not download ({str(e)[:160]}): asking YouTube again.")
@@ -1553,7 +1559,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 used_proxy = proxy is not None and proxy == _proxy
                 attempt_log.append({"label": label, "ok": True,
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
-                                    "paid": used_proxy})
+                                    "paid": used_proxy, "static": _via_static(proxy)})
                 print(f"✅ Download succeeded ({label}).")
                 break
             except Exception as e:
@@ -1567,7 +1573,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                     used_proxy = proxy is not None and proxy == _proxy
                     entry = {"label": label, "ok": True, "short": True,
                              "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
-                             "paid": used_proxy}
+                             "paid": used_proxy, "static": _via_static(proxy)}
                     if slow:
                         entry["slow"] = True
                     attempt_log.append(entry)
@@ -1577,6 +1583,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 attempt_log.append({"label": label, "ok": False,
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
                                     "paid": proxy is not None and proxy == _proxy,
+                                    "static": _via_static(proxy),
                                     "error": str(e)[:300]})
                 print(f"⚠️  Download attempt '{label}' failed: {str(e)[:200]}")
                 if cookies and yt_account.is_rate_limit(str(e)):

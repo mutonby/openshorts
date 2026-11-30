@@ -86,6 +86,31 @@ while other hosts keep answering. When `YOUTUBE_COOKIES` is set it also checks
 the ytcfg `LOGGED_IN` marker and alerts on the first probe that says the session
 is gone (`cloud/alerts.py`).
 
+## Static proxies' fair-usage cap (`cloud/static_proxy_budget.py`)
+
+The static ISP plan is "unlimited" with a fair-usage threshold per subscription
+period: past it the plan drops to one connection per IP and every CONNECT gets
+`429 Too Many Requests` until the subscription is renewed. That is not a
+balance problem and not one site: `alerts._looks_like_static_cap` tells it
+apart from the credit/auth signatures, the job alert says to renew, and the
+watcher pages on the first probe that sees it (no second strike).
+
+The provider has no usage API for this product, so the count is ours: every
+download attempt that went out through a static exit carries `"static": true`
+in its `proxy_usage` detail, and the watcher sums those bytes since the period
+started. `STATIC_PROXY_PERIOD_GB` (0 = off) is the figure of *that count* at
+which the urgent warning goes out, with a non-urgent heads-up at 80 %. The
+count misses what never reaches the ledger (early audio track, extraction
+requests, free tools), so it reads lower than the provider's dashboard: keep
+the setting well below the provider's threshold.
+
+The period start lives in `output/.static-proxy-period.json`
+(`STATIC_PROXY_PERIOD_START` seeds a host without one). The watcher restarts it
+when the statics answer again after a cap its probe saw (a renewal is what
+lifts it). After renewing before the cap was hit, restart it by hand:
+`python -m cloud.static_proxy_budget reset` in the API container (without
+arguments it prints the current state).
+
 ## The account's request budget (`yt_account.py`)
 
 Every probe and every download that sends `YOUTUBE_COOKIES` spends the same
