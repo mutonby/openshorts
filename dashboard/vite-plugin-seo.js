@@ -93,6 +93,32 @@ const LLMS_EXCLUDED_PATHS = new Set([
   '/free-ai-clip-generator-no-watermark',
 ])
 
+/* IndexNow (Bing, Yandex, Seznam, Naver...). The key file is
+ * public/<key>.txt; the container posts indexnow.json on start
+ * (docker/indexnow.sh), so every deploy announces what changed: the homepage,
+ * every page whose `updated` date is within the last INDEXNOW_DAYS, and the
+ * URLs retired into a 301 in that window (IndexNow wants redirects reported
+ * too). Pages that did not change are left out: announcing the whole site on
+ * every deploy is how a ping stops being trusted. */
+const INDEXNOW_KEY = '69be2e1786e348d6bad29d153a190d5d'
+const INDEXNOW_DAYS = 30
+const RETIRED_ON = {}
+
+const indexNowJson = (pages, today = new Date()) => {
+  const since = new Date(today.getTime() - INDEXNOW_DAYS * 86400 * 1000).toISOString().slice(0, 10)
+  const paths = [
+    '/',
+    ...pages.filter((p) => !p.noindex && (p.updated || '') >= since).map((p) => p.path),
+    ...Object.entries(RETIRED_ON).filter(([, d]) => d >= since).map(([path]) => path),
+  ]
+  return JSON.stringify({
+    host: new URL(SITE.url).host,
+    key: INDEXNOW_KEY,
+    keyLocation: `${SITE.url}/${INDEXNOW_KEY}.txt`,
+    urlList: [...new Set(paths)].map((p) => `${SITE.url}${p}`),
+  })
+}
+
 /* "Starter $12/month for 100 minutes, ..." from the same plans the pricing
  * page renders, so llms.txt cannot quote a price without its minutes. */
 const PAID_LINE = PRICE_MODELS.openshorts.plans
@@ -326,6 +352,7 @@ export default function seoPlugin() {
       this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: sitemapXml(allPages) })
       this.emitFile({ type: 'asset', fileName: 'llms.txt', source: llmsTxt(allPages) })
       this.emitFile({ type: 'asset', fileName: 'llms-full.txt', source: llmsFullTxt(pages) })
+      this.emitFile({ type: 'asset', fileName: 'indexnow.json', source: indexNowJson(allPages) })
 
       // Served by nginx's error_page for unknown paths. Kept out of `pages` so
       // it never reaches the sitemap or llms.txt, and marked noindex, because a
