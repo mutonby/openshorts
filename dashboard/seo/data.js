@@ -221,13 +221,14 @@ export const COMPETITORS = {
       'OpenShorts has a free plan you can keep using (the first video up to 60 minutes, then 20 minutes a month); Klap gives one free video.',
       'Klap is faster to a first result if you have never used a clipping tool, and its layout set is broader than a first look suggests.',
     ],
-    // "klap ai" and "klap review" are the searches: the page is a review of
-    // Klap first and a comparison second.
+    // The clicks come from "klap (ai) free alternative": the title and h1 say
+    // alternative, and the body still answers "is klap free" and what it costs
+    // (review: true keeps that order).
     seo: {
-      title: 'Klap AI Review 2026: Pricing, Free Plan & Free Alternative',
+      title: 'Free Klap AI Alternative, Open Source (MIT)',
       description:
-        'Klap AI review, October 2026: one free video, no free plan, from $14/month billed yearly for 100 clips, per-clip billing, and an open source alternative.',
-      h1: 'Klap AI review: what it does, what it costs, and the open source alternative',
+        'Free Klap AI alternative: OpenShorts is MIT, free self-hosted or $12/month hosted, billed monthly. Klap gives one free video, then $14/month billed yearly.',
+      h1: 'The free, open source Klap AI alternative, and what Klap costs',
       breadcrumb: 'Klap',
     },
     review: true,

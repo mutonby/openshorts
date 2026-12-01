@@ -723,7 +723,7 @@ export default function Landing({ onLaunchApp }) {
       {/* Features Section */}
       <section id="features" className="py-20 px-6 border-t border-rule">
         <div className="max-w-6xl mx-auto">
-          <SectionHeader eyebrow="01 · Features" title="AI clipping that finds the moments worth posting">
+          <SectionHeader eyebrow="01 · Features" title="AI clip generator that finds the moments worth posting">
             Screens from the app and clips it made. Pick a feature, or let it play.
           </SectionHeader>
           <FeatureShowcase />
@@ -899,6 +899,7 @@ export default function Landing({ onLaunchApp }) {
           <div className="max-w-6xl mx-auto">
             <SectionHeader eyebrow="06 · Pricing" title="Free plan vs paid: what you actually get">
               Your first video is free, up to 60 minutes. Then 20 free minutes a month — no credit card. Cancel anytime.
+              {' '}Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.
             </SectionHeader>
             <PricingSection onRequireLogin={() => { window.location.hash = '#/pricing'; }} />
           </div>
@@ -945,6 +946,9 @@ export default function Landing({ onLaunchApp }) {
           </div>
           <div className="mt-10">
             <h3 className="font-display text-xl lowercase text-ink mb-4">switching from another tool?</h3>
+            <p className="text-muted max-w-2xl leading-relaxed mb-4">
+              Leaving Opus Clip? The <a href="/alternatives/opus-clip" className="underline underline-offset-2 hover:text-ink">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.
+            </p>
             <div className="flex flex-wrap gap-2">
               {SWITCHING.map(([href, label]) => (
                 <a key={href} href={href} className="px-4 py-1.5 rounded-full border border-rule text-sm lowercase text-muted hover:text-ink hover:border-brass transition-colors">

@@ -195,6 +195,7 @@ ${NAV_SCRIPT}
 
 <section id="pricing" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">Free plan vs paid: what you actually get</h2>
+  <p style="${S.muted};max-width:48rem">Your first video is free, up to 60 minutes. Then 20 free minutes a month, no credit card. Cancel anytime. Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.</p>
   <div style="${S.grid};max-width:56rem">
     ${card('OpenShorts self-hosted &middot; $0', EDITIONS.selfHosted.summary)}
     ${card('OpenShorts Cloud &middot; free tier, then from $12/month', EDITIONS.cloud.summary)}
@@ -202,7 +203,7 @@ ${NAV_SCRIPT}
 </div></section>
 
 <section id="features" style="${S.section}"><div style="${S.wrap}">
-  <h2 style="${S.h2}">AI clipping that finds the moments worth posting</h2>
+  <h2 style="${S.h2}">AI clip generator that finds the moments worth posting</h2>
   <div style="${S.grid}">${FEATURES.map(([t, b]) => card(t, b)).join('')}</div>
 </div></section>
 
@@ -217,6 +218,7 @@ ${NAV_SCRIPT}
   <h2 style="${S.h2}">OpenShorts vs Opus Clip, Klap and Vizard</h2>
   <p style="${S.muted};max-width:48rem">Entry pricing checked 5 October 2026. OpenShorts is $0 self-hosted or $12/month hosted without a watermark, billed monthly. 2short.ai starts at $9.90/month, Submagic at $12, Klap at $14 and Vizard at $14.50 a month on yearly billing, Opus Clip at $15/month and Quso (formerly Vidyo.ai) at $19/month yearly. OpenShorts is the only open source and self-hostable option.</p>
   <h3 style="${S.h3};margin-top:1.5rem">Switching from another tool?</h3>
+  <p style="${S.muted};max-width:48rem">Leaving Opus Clip? The <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.</p>
   <p style="${S.muted}">${SWITCHING.map(link).join(' &middot; ')}</p>
   <p style="${S.muted}">
     <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> &middot;

@@ -512,7 +512,7 @@ const freeCompared = () => {
     h1: 'Free AI clipping tools compared: minutes, watermark and limits',
     breadcrumb: [{ name: 'Alternatives', path: '/alternatives' }, { name: 'Free plans compared' }],
     published: PUBLISHED,
-    updated: '2026-10-30',
+    updated: '2026-12-01',
     cta: {
       label: 'Free, two ways',
       title: 'Self-host with no watermark, or try it hosted',
@@ -571,6 +571,9 @@ are watermarked, and paid plans from ${money(STARTER.monthly)}/month are not. Th
 ${vendorRows.filter((r) => r.ongoing).map((r) => `<li><strong>${esc(r.name)}:</strong> paid plans from ${esc(r.paid)}.</li>`).join('\n')}
 <li><strong>OpenShorts Cloud:</strong> ${STARTER.name} at ${money(STARTER.monthly)}/month for ${STARTER.minutes} minutes, or self-host for $0.</li>
 </ul>
+<p>Outgrowing Opus Clip's free 60 minutes is the most common case: the
+<a href="/alternatives/opus-clip">Opus Clip alternative</a> page compares its
+paid plans with ours and the free self-hosted route.</p>
 <p>To price your own monthly volume across the tools that meter minutes, use the
 calculator on <a href="/alternatives">the alternatives hub</a> or the
 <a href="/opus-clip-pricing">Opus Clip pricing breakdown</a>.</p>
@@ -632,7 +635,7 @@ const howToClip = () => ({
   h1: 'How to clip a YouTube video: 4 free ways, from a link to a vertical Short',
   breadcrumb: [{ name: 'Guides', path: '/how-to' }, { name: 'How to clip a YouTube video' }],
   published: PUBLISHED,
-  updated: PUBLISHED,
+  updated: '2026-12-01',
   cta: {
     label: 'The fast way',
     title: 'Paste a YouTube link, get vertical clips',
@@ -745,7 +748,9 @@ other people's videos.</p>
 <p>Methods 1 to 3 assume you already know which 30 seconds you want. With a
 45-minute podcast or a two-hour stream, finding them is the real work. An AI
 clipper does that part: it reads the whole video and returns the strongest
-moments already cut, reframed and captioned.</p>
+moments already cut, reframed and captioned. The
+<a href="/platforms/youtube">YouTube clipper</a> page covers the tool itself;
+here is what it does step by step.</p>
 <p>With OpenShorts:</p>
 <ol>
 <li>Paste the YouTube link (or upload the file) at openshorts.app, or in your own self-hosted copy.</li>
@@ -756,7 +761,7 @@ moments already cut, reframed and captioned.</p>
 </ol>
 <p>The same rights rule applies: use it on your own videos, on channels you
 manage, or on footage you are licensed to clip. The details for YouTube sources
-are on <a href="/platforms/youtube">the YouTube clip maker</a> page, and for
+are on the <a href="/platforms/youtube">YouTube clipper</a> page, and for
 turning a channel's long videos into Shorts, see
 <a href="/platforms/youtube-shorts">the YouTube Shorts maker</a> and
 <a href="/youtube-to-shorts-converter">the YouTube to Shorts converter</a>.</p>

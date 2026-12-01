@@ -210,6 +210,8 @@ const checkedLede = (c, where, extra = '') =>
  * ranked alternatives list, the paste-a-link form) last changed these pages.
  * dateModified follows the page's own substance, not the deploy. */
 const REVISED = '2026-10-30'
+/* Hub title/H1 made generic and the per-tool anchors added (Dec 2026). */
+const HUB_REVISED = '2026-12-01'
 
 /* OpenShorts with its price, in one clause: what an engine lifting the first
  * sentence of a comparison page should carry away. */
@@ -233,6 +235,26 @@ ${ol(picks.map(([s, label, line]) => `<strong>${link(s, label)}</strong>: ${esc(
 <p class="checked">Prices checked ${esc(monthYear(checked))} on each vendor's public pricing page.</p>
 </section>`
 }
+
+/* "<Tool> vs OpenShorts at a glance": the comparison an engine lifts for
+ * "<tool> alternative", right under the opening answer, with the date its
+ * figures were read. Every cell restates a figure the page already carries
+ * further down (data.js), so the table can never disagree with the page. */
+const GLANCE_REVISED = '2026-12-01'
+const glanceTable = (c) => `<section class="glance">
+<h2>${esc(c.name)} vs OpenShorts at a glance</h2>
+<p class="checked">${esc(c.name)} figures checked ${esc(c.checked)} on its public pricing page; OpenShorts figures are our current plans.</p>
+<table>
+<thead><tr><th></th><th>OpenShorts</th><th>${esc(c.name)}</th></tr></thead>
+<tbody>
+<tr><td>Cheapest paid plan</td><td class="os">$${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes, billed monthly, no watermark</td><td>${esc(c.entryPrice)}</td></tr>
+<tr><td>Free</td><td class="os">First video free up to 60 minutes, then ${CLOUD.freeMinutes} min/month, watermarked; self-hosted: unlimited, no watermark</td><td>${esc(c.tiers[0][1])}</td></tr>
+<tr><td>What is metered</td><td class="os">Minutes of source video; nothing when self-hosted</td><td>${esc(c.rows?.['Usage cap'] || 'See the plans below')}</td></tr>
+<tr><td>Open source, self-hostable</td><td class="os">Yes, MIT, Docker</td><td>No, cloud only</td></tr>
+${c.pick ? `<tr><td>Pick it if</td><td class="os">${esc(c.pick.us[0])}</td><td>${esc(c.pick.them[0])}</td></tr>` : ''}
+</tbody>
+</table>
+</section>`
 
 /* Comparison pages whose brand or pricing questions are answered on a page of
  * their own. The comparison links there instead of repeating the plan list, so
@@ -435,8 +457,8 @@ ${sources([
     ),
     breadcrumb: [{ name: 'Alternatives', path: '/alternatives' }, { name: c.seo?.breadcrumb || c.name }],
     published: c.published,
-    updated: REVISED > c.checked ? REVISED : c.checked,
-    top: bestAlternatives(slug, c.name, c.checked),
+    updated: [REVISED, GLANCE_REVISED, c.checked].sort().pop(),
+    top: glanceTable(c) + bestAlternatives(slug, c.name, c.checked),
     pasteLink: true,
     facts: c.facts,
     relatedTitle: 'Related comparisons',
@@ -482,12 +504,15 @@ const hubPage = () => {
     { k: 'Open source', v: '1 of 10', s: 'Only OpenShorts can be self-hosted' },
     { k: 'Prices checked', v: 'Oct 2026', s: 'On every vendor pricing page' },
   ],
-  title: 'Open Source Opus Clip & Klap Alternatives | OpenShorts',
+  // Generic on purpose: the hub answers "AI clipping tool alternatives" and
+  // hands every single-tool query ("opus clip alternative") to that tool's own
+  // page, so the two stop competing for it.
+  title: 'AI Clipping Tool Alternatives Compared (2026) | OpenShorts',
   description:
-    'OpenShorts vs Opus Clip, Klap, Vizard, Submagic, Quso (Vidyo.ai), 2short and SendShort: pricing checked October 2026, free plans, and where each wins.',
-  h1: 'Open source alternatives to the main AI clipping tools',
+    'AI clipping tool alternatives side by side: 10 tools, entry prices checked October 2026, free plans, what each one meters, and the only open source option.',
+  h1: 'AI clipping tool alternatives: 10 tools compared on price, free plan and source',
   breadcrumb: [{ name: 'Alternatives' }],
-  updated: REVISED,
+  updated: HUB_REVISED,
   pasteLink: true,
   tldr: [
     `OpenShorts is the only open source, self-hostable tool in this category: ${esc(OS_PRICE_CLAUSE)}. Every other tool on this page is a closed-source cloud service.`,
@@ -503,6 +528,10 @@ editor with an AI first pass. Choosing on price alone is how people end up payin
 for two tools that each do half the work. If price is the deciding factor, start
 with what a <a href="/free-ai-clip-generator">free AI clip generator</a> actually
 includes.</p>
+<p>Looking at one tool in particular? Each has its own page with the full plan
+list, when to stay and how to move. The most asked-for is the
+<a href="/alternatives/opus-clip">Opus Clip alternative</a>; the others are
+linked from the table below.</p>
 
 <h2>Entry pricing and free plans side by side</h2>
 <p class="checked">Pricing checked ${esc(checked)} on each vendor's pricing page. Verify on the vendor's site before buying.</p>
@@ -1180,7 +1209,7 @@ const youtubeConverter = () => ({
   breadcrumb: [{ name: 'YouTube to Shorts converter' }],
   relatedTitle: 'Related tools',
   published: '2026-08-04',
-  updated: REVISED,
+  updated: '2026-12-01',
   lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'YouTube video link' },
   tldr: [
@@ -1215,6 +1244,9 @@ reframing follows the content: a single speaker is face-tracked with a
 stabiliser that holds the camera still instead of chasing every head movement, a
 two-person conversation renders as a stacked split layout, and screen shares
 keep the screen legible instead of cropping it to ribbons.</p>
+<p>This page is the one-off job: one link in, a set of Shorts out. For running a
+channel's Shorts week after week (clip length, hooks, titles, scheduling one a
+day), see the <a href="/platforms/youtube-shorts">YouTube Shorts maker</a>.</p>
 
 <h2>Whose videos can you convert?</h2>
 <p>Yours, and those you have permission for. Your own uploads, your podcast
@@ -1754,7 +1786,7 @@ const opusClipPricing = () => ({
     { name: 'Pricing' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   cta: {
     label: 'Before you upgrade',
@@ -1839,6 +1871,8 @@ ${factTiles([
 prices your own monthly minutes plan by plan.</p>
 
 <h2>Opus Clip vs OpenShorts on price</h2>
+<p>The open source <a href="/alternatives/opus-clip">Opus Clip alternative</a>,
+priced the same way, by the minute of source video:</p>
 <table>
 <thead><tr><th></th><th>Opus Clip</th><th>OpenShorts</th></tr></thead>
 <tbody>
@@ -1856,7 +1890,7 @@ ${faqBlock(OPUS_PRICING_FAQ)}
 
 ${sources([
   `${esc(OPUS.name)} plans, trial and credit rules checked ${esc(OPUS.checked)} on opus.pro/pricing and the OpusClip help centre (how credits are consumed, free trial, watermark).`,
-  `OpenShorts pricing from <a href="/alternatives/opus-clip">the full comparison</a> and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+  `OpenShorts pricing from the <a href="/alternatives/opus-clip">Opus Clip alternative</a> comparison and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
 ])}
 `,
   faq: OPUS_PRICING_FAQ,
@@ -1973,10 +2007,12 @@ const opusAi = () => ({
     { k: 'Paid from', v: '$15/mo', s: 'Starter; Pro $14.50/mo billed yearly' },
     { k: 'Max source', v: '10 hours', s: '25+ languages, most in beta' },
   ],
-  title: 'Opus AI (OpusClip): What It Is, Pricing, Is It Free?',
+  // "What is it / is it free" only. The plan-by-plan prices are the job of
+  // /opus-clip-pricing, which this page summarises in one paragraph and links.
+  title: 'What Is Opus AI (OpusClip), and Is It Free?',
   description:
-    'Opus AI is OpusClip, the AI video clipper at opus.pro. Yes, it has a free plan: 60 minutes a month, watermarked. Paid from $15/month. What it does, explained.',
-  h1: 'Opus AI (OpusClip): what it is, what it costs, and whether it is free',
+    'Opus AI is OpusClip, the AI video clipper at opus.pro. Is it free? Yes: a free plan of 60 watermarked minutes a month, plus a 7-day trial. What it does.',
+  h1: 'What is Opus AI (OpusClip), and is it free?',
   lede: brandLede(OPUS, 'opus.pro and its pricing page',
     `Opus AI is OpusClip, from $15/month. Cheaper tools that do the same job: OpenShorts (open source; $0 self-hosted, $${CLOUD.lowPrice}/month hosted for ${STARTER.monthly.minutes} minutes), Vizard ($14.50/month billed yearly for 600 minutes) and Klap (from $14/month billed yearly for 100 clips).`),
   relatedTitle: 'Related comparisons',
@@ -1986,7 +2022,7 @@ const opusAi = () => ({
     { name: 'Opus AI' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   tldr: [
     'Opus AI is OpusClip: the AI video clipping tool at opus.pro, made by OpusClip Inc., that turns long videos into short vertical clips. It is free to start, with a free plan of 60 credits (minutes of source video) a month and watermarked exports, plus a 7-day Pro trial.',
@@ -2039,7 +2075,7 @@ source video, with 1080p exports that carry a watermark, no editing and a 3-day
 window to export. There is also a 7-day Pro trial with no credit card, still
 watermarked. Removing the watermark starts at Starter, $15/month.</p>
 
-<h2>What Opus AI costs</h2>
+<h2>What Opus AI costs, in short</h2>
 <p>In one line: Free, Starter at $15/month, Pro at $29/month or $14.50/month
 billed yearly, and a custom-priced Business plan, all billed in credits per
 minute of source video imported. Every plan, the trial, how a credit is rounded
@@ -2047,6 +2083,9 @@ and what the Pro plan adds are on the
 <a href="/opus-clip-pricing">Opus Clip pricing page</a>.</p>
 
 <h2>Where OpenShorts differs</h2>
+<p>If you are looking for an <a href="/alternatives/opus-clip">Opus Clip
+alternative</a> rather than a definition, that page compares the two plan by
+plan. In short:</p>
 ${li([
   'OpenShorts is MIT-licensed and can be self-hosted with Docker, so the source video never leaves your machine. Opus is cloud only.',
   'OpenShorts self-hosted has no meter of any kind. Opus bills credits per minute of source imported, and monthly credits expire after 60 days.',
@@ -3554,7 +3593,7 @@ export function relatedFor(page, all) {
     '/submagic-reviews': 'Pricing, the captions, Magic Clips and the per-video cap.',
     '/alternativas': 'Todas las comparativas, en español, ordenadas por pregunta.',
     '/alternatives/opus-clip': 'The free routes without the watermark trap, and where each wins.',
-    '/alternatives/klap': 'Klap reviewed: one free video, per-clip billing, the alternative.',
+    '/alternatives/klap': 'The free Klap alternative: a free plan you keep, not one free video.',
     '/alternatives/vizard': 'When to leave Vizard, when to stay, and how to move.',
     '/alternatives/submagic': 'Captions-first, now with Magic Clips, metered per video.',
     '/free-ai-clip-generator': 'What free means, and where no watermark is actually true.',
