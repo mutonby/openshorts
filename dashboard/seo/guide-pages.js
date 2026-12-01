@@ -76,6 +76,10 @@ if (STARTER.monthly !== EDITIONS.cloud.lowPrice || PRO.monthly !== EDITIONS.clou
 
 const SELF_FAQ = [
   {
+    q: 'Is there an open source video clipper I can self-host?',
+    a: 'Yes. OpenShorts is an MIT-licensed open source video clipper you run with Docker Compose: AI moment detection, face-tracked 9:16 reframing and word-level subtitles, with the source video never leaving your machine. It is the only open source tool in this category; Opus Clip, Klap, Vizard and Submagic are closed-source cloud services.',
+  },
+  {
     q: 'Is there an open source version of Opus Clip?',
     a: 'Opus Clip itself is closed source and cloud only. OpenShorts is the open source alternative: MIT-licensed, self-hosted with Docker, and covering the same job of finding the best moments in a long video, reframing them to 9:16 with face tracking and burning in word-level subtitles.',
   },
@@ -128,7 +132,7 @@ const selfHosted = () => {
       { name: 'Self-hosting guide' },
     ],
     published: PUBLISHED,
-    updated: '2026-10-30',
+    updated: '2026-12-01',
     lede: `OpenShorts is the open source AI clip maker you can self-host: MIT-licensed, free with no watermark and no cap on your own machine with Docker, or hosted from ${money(STARTER.monthly)}/month for ${STARTER.minutes} minutes if you would rather not run it.`,
     cta: {
       label: 'Self-host or try it hosted',
@@ -155,6 +159,34 @@ open source clipping in general, see <a href="/open-source-video-clipper">the op
 source video clipper</a>; if you are not sure a clipper is what you want rather
 than a text-to-video model, start with <a href="/open-source-ai-video-generator">the
 open source AI video generator</a> page.</p>
+
+<h2 id="open-source-video-clipper">An open source video clipper: why self-host one at all</h2>
+<p>OpenShorts is an MIT-licensed open source video clipper that runs entirely on
+your own hardware with Docker Compose; the source video never leaves the
+machine. It is the only open source tool in this category: Opus Clip, Klap,
+Vizard and Submagic are all closed-source cloud services. Three reasons come up
+again and again for running one yourself:</p>
+<ul>
+<li><strong>Privacy.</strong> Unreleased footage, client work and internal recordings should not be uploaded to a third party whose retention policy you have not read.</li>
+<li><strong>Cost at volume.</strong> A per-minute cloud tool gets expensive quickly if you process long recordings every week; self-hosting costs electricity.</li>
+<li><strong>Control.</strong> The output is opinionated. If you disagree with how it reframes or where it cuts, having the source means you change it instead of filing a feature request.</li>
+</ul>
+<p>The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe,
+YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.</p>
+<h3>What is the licence?</h3>
+<p>MIT for the core application, which means you can use it commercially, modify
+it and redistribute it. The <code>cloud/</code> directory, which holds billing,
+managed keys and the hosted-service infrastructure, is carved out under a
+separate commercial licence and is not needed to self-host.</p>
+<h3>How does it compare to the closed-source clippers?</h3>
+<p>As of ${esc(monthName(COMPETITORS['opus-clip'].checked))}, the cheapest paid
+plans are Submagic at ${esc(COMPETITORS.submagic.entryPrice)}, Klap at
+${esc(COMPETITORS.klap.entryPrice)}, Vizard at ${esc(COMPETITORS.vizard.entryPrice)}
+and Opus Clip at ${esc(COMPETITORS['opus-clip'].entryPrice)}, and none of them
+can be self-hosted or audited. The trade-off is real in both directions: they
+ship more caption presets and need no setup, and you cannot read a line of what
+they do with your video. The plan-by-plan comparisons are in
+<a href="/alternatives">the alternatives hub</a>.</p>
 
 <h2>What do you get when you self-host?</h2>
 <p>The same software as the hosted service, not a cut-down community edition.
