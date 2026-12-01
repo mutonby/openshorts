@@ -3,7 +3,7 @@
  * Each hub is the parent of a cluster. The platform pages and the sermon page
  * live under their hub's path (/platforms/youtube, /use-cases/sermons, ...);
  * the pages that were already ranking on a flat URL (/podcast-to-shorts,
- * /gta-5-clips, /auto-clip, /how-openshorts-works, ...) stay where they are and
+ * /gta-5-clips, /how-openshorts-works, ...) stay where they are and
  * are only listed here, with a breadcrumb pointing back at the hub.
  *
  * A card is rendered only when a page with that path is actually built (the
@@ -150,7 +150,6 @@ export const USE_CASE_CHILDREN = [
   { path: '/gta-6-clips', name: 'GTA 6 clips', blurb: 'Console captures and stream VODs into TikToks, facecam kept, silent footage handled.' },
   { path: '/wow-forever-clips', name: 'WoW Forever clips', blurb: 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips with the facecam kept.' },
   { path: '/auto-reframe', name: 'Auto reframe 9:16', blurb: 'Horizontal to vertical by tracking the speaker, stacking two, or keeping the screen.' },
-  { path: '/auto-clip', name: 'Auto clip', blurb: 'Every new upload on your channel clipped on its own, with your rules.' },
   { path: '/youtube-automation', name: 'YouTube automation', blurb: 'Autopilot, n8n or the API: automate a real channel, not a content farm.' },
   { path: '/ai-ugc-video-generator', name: 'AI UGC video generator', blurb: 'Short product videos with an AI presenter, for ads and social.' },
 ]

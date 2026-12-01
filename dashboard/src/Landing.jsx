@@ -1215,7 +1215,7 @@ export default function Landing({ onLaunchApp }) {
             <a href="/youtube-transcript-generator" className="hover:text-ink transition-colors">youtube transcript generator</a>
             <a href="/youtube-tag-generator" className="hover:text-ink transition-colors">youtube tag generator</a>
             <a href="/video-aspect-ratio-converter" className="hover:text-ink transition-colors">video to 9:16 converter</a>
-            <a href="/auto-clip" className="hover:text-ink transition-colors">auto clip</a>
+            <a href="/platforms/youtube#autopilot" className="hover:text-ink transition-colors">auto clip</a>
             <a href="/youtube-automation" className="hover:text-ink transition-colors">youtube automation</a>
             <a href="/platforms" className="hover:text-ink transition-colors">all platforms</a>
             <a href="/use-cases" className="hover:text-ink transition-colors">use cases</a>
@@ -1242,11 +1242,10 @@ export default function Landing({ onLaunchApp }) {
             <a href="/opus-clip-pricing" className="hover:text-ink transition-colors">opus clip pricing</a>
             <a href="/opus-ai" className="hover:text-ink transition-colors">opus ai</a>
             <a href="/vizard-ai" className="hover:text-ink transition-colors">vizard ai</a>
-            <a href="/vizard-ai-video-to-text" className="hover:text-ink transition-colors">vizard ai video to text</a>
             <a href="/alternatives/vidyo-ai" className="hover:text-ink transition-colors">vidyo ai (quso)</a>
             <a href="/alternatives/2short" className="hover:text-ink transition-colors">2short ai</a>
             <a href="/alternatives/sendshort" className="hover:text-ink transition-colors">sendshort</a>
-            <a href="/submagic-reviews" className="hover:text-ink transition-colors">submagic review</a>
+            <a href="/alternatives/submagic" className="hover:text-ink transition-colors">submagic review</a>
             <a href="/mcp" className="hover:text-ink transition-colors">mcp server & api</a>
             <a href="/automate-shorts-api" className="hover:text-ink transition-colors">automate shorts</a>
             <a href="/n8n-youtube-shorts-automation" className="hover:text-ink transition-colors">n8n workflow</a>

@@ -52,7 +52,7 @@ Topic clusters: `seo/hub-pages.js` builds the hubs `/platforms`, `/use-cases`
 and `/how-to`. Pages created inside a cluster live under its path
 (`/platforms/youtube`, `/use-cases/sermons`, `/how-to/clip-a-youtube-video`);
 pages that already ranked on a flat URL (`/podcast-to-shorts`, `/gta-5-clips`,
-`/auto-clip`, `/how-openshorts-works`, ...) keep it and only point their
+`/how-openshorts-works`, ...) keep it and only point their
 breadcrumb at the hub. Never move an established URL; a moved page gets a 301
 in `nginx.conf` for the clean path, `.html` and the trailing slash. Hub cards,
 footer entries marked `optional` and llms.txt key pages render only when the
@@ -99,7 +99,8 @@ jump, and every logo on the site must reach the landing.
 - Pages: `seo/tools.js` (hub, 3 tools and `/tools/tiktok-transcript-generator`,
   which mounts the transcript widget with `data-platform="tiktok"`; the widget
   picks the endpoint from the pasted link) and `seo/autopilot-pages.js`
-  (`/auto-clip`, `/youtube-automation`). A tool page carries `tool: {entry, html}`:
+  (`/youtube-automation`; `/auto-clip` 301s to the Autopilot section of
+  `/platforms/youtube`). A tool page carries `tool: {entry, html}`:
   the form is in the static HTML, the behaviour is a Vite entry in
   `dashboard/tools/*.js` (`vite.config.js` rollupOptions.input) that
   `vite-plugin-seo.js` looks up by name in the bundle. The 9:16 converter runs

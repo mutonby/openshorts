@@ -382,7 +382,6 @@ const FOOTER_COLUMNS = [
     ['/gta-6-clips', 'GTA 6 clips'],
     ['/wow-forever-clips', 'WoW Forever clips'],
     ['/auto-reframe', 'Auto reframe'],
-    ['/auto-clip', 'Auto clip'],
     ['/youtube-automation', 'YouTube automation'],
     ['/ai-ugc-video-generator', 'AI UGC video generator', { optional: true }],
   ]],
@@ -432,8 +431,6 @@ const FOOTER_PRODUCT = [
 const FOOTER_MORE = [
   ['/opus-ai', 'Opus AI'],
   ['/vizard-ai', 'Vizard AI'],
-  ['/vizard-ai-video-to-text', 'Vizard AI video to text'],
-  ['/submagic-reviews', 'Submagic review'],
   ['/alternatives/vidyo-ai', 'Vidyo.ai (Quso)'],
   ['/alternatives/2short', '2short AI'],
   ['/alternatives/sendshort', 'SendShort'],

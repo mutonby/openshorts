@@ -262,7 +262,6 @@ ${c.pick ? `<tr><td>Pick it if</td><td class="os">${esc(c.pick.us[0])}</td><td>$
 const COMPANION = {
   'opus-clip': { pricing: '/opus-clip-pricing', pricingLabel: 'Opus Clip pricing, plan by plan', review: '/opus-ai', reviewLabel: 'what Opus AI is' },
   vizard: { pricing: '/vizard-ai', pricingLabel: 'the Vizard AI review', review: '/vizard-ai', reviewLabel: 'the Vizard AI review' },
-  submagic: { pricing: '/submagic-reviews', pricingLabel: 'the Submagic review', review: '/submagic-reviews', reviewLabel: 'the Submagic review' },
 }
 
 function competitorPage(slug) {
@@ -1932,6 +1931,39 @@ const OPUS_PRICING_FAQ = [
  * a 301 here): "free opus clip alternative" is the same searcher as "opus clip
  * alternative", and two pages split the signal between them. */
 const COMPETITOR_EXTRAS = {
+  // /submagic-reviews was folded in here (301, Dec 2026): the review intent is
+  // answered on the comparison page, right after the opening answer.
+  submagic: () => ({
+    afterIntro: `
+<h2>Submagic review: what users praise, and where it is weaker</h2>
+<p>The recurring theme across public reviews is the one the product leads with:
+the caption styling is the best in this category, with emoji and keyword
+highlighting, and around it B-roll, auto zooms, hook titles and silence and
+bad-take removal. The presets are why people stay, and the speed on short inputs
+comes up almost as often.</p>
+<p>The clipping side is younger than the captions. Magic Clips takes a long
+video or a YouTube link and returns short clips, but Submagic does not publish
+how it picks moments or how it reframes multi-person footage, every plan counts
+videos and caps each one's length (2, 5 or 30 minutes), and there is no edition
+you can run yourself. We do not publish an aggregate star rating for a
+competitor: directory scores move monthly, so check them at the source.</p>
+
+<h2>Is Submagic free?</h2>
+<p>No. There is no free plan, only a trial with no credit card. The cheapest plan
+is Starter at $12/month billed yearly, or $19 month to month, for 15 videos of up
+to 2 minutes each, without a watermark.</p>
+`,
+    faq: [
+      {
+        q: 'Is Submagic worth it?',
+        a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
+      },
+      {
+        q: 'Can Submagic clip long videos?',
+        a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
+      },
+    ],
+  }),
   'opus-clip': () => ({
     replaceFreeQ: true,
     afterIntro: `
@@ -2149,6 +2181,10 @@ const vizardAi = () => {
       q: 'Does Vizard AI have an API?',
       a: 'Yes. The API is included in every paid plan and draws from the same credits as the web app, with videos up to 600 minutes and 10 GB. Above 10,000 minutes a month it is a sales conversation.',
     },
+    {
+      q: 'Does Vizard AI convert video to text?',
+      a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT. OpenShorts returns a word-level transcript with every job, free when self-hosted.`,
+    },
   ]
   return {
     path: '/vizard-ai',
@@ -2164,7 +2200,7 @@ const vizardAi = () => {
       { name: 'Vizard AI review' },
     ],
     published: '2026-10-05',
-    updated: REVISED,
+    updated: '2026-12-01',
     pasteLink: true,
     relatedTitle: 'Related comparisons',
     cta: {
@@ -2211,9 +2247,30 @@ plans in the category up to its 600 credits.</p>
 with it: 60 minutes of source a month is one podcast episode, exports stop at
 720p and 10 minutes, every export carries the watermark, and files are kept for
 3 days. The transcript downloads as TXT only; SRT subtitles need a paid plan. If
-the transcript is what you came for, the
-<a href="/vizard-ai-video-to-text">Vizard AI video to text comparison</a> covers
-that case on its own.</p>
+the transcript is what you came for, see
+<a href="#video-to-text">Vizard AI video to text</a> below.</p>
+
+<h2 id="video-to-text">Vizard AI video to text: transcripts and subtitles</h2>
+<p>Vizard's "video to text" is the transcript from the same pass that finds the
+clips, with timestamps. Paste a YouTube link or upload a file; Vizard says its
+video-to-text tool covers 180+ languages (its API documentation lists 36 for
+clipping). The free plan downloads the transcript as TXT only; SRT subtitles
+need a paid plan, from ${esc(c.entryPrice)}.</p>
+<p>Three different outputs get called video to text, and they are not
+interchangeable: a <strong>transcript</strong> (the words with timestamps), a
+<strong>subtitle file</strong> (the same words cut into readable lines for
+playback) and a <strong>summary or article</strong> (a document a language model
+writes from the words). Clipping tools mean the first two. They fall out of the
+transcription pass the tool runs anyway to find the moments, which is why no
+tool sells them separately and why they are not worth choosing a tool over.</p>
+<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
+word, not every sentence: that is what lands each caption on the right frame and
+lets a clip boundary fall inside a sentence. The transcript comes back with the
+finished job, next to the clips, free when self-hosted (the audio never leaves
+your machine) and from $${CLOUD.lowPrice}/month hosted. If the video is already
+on YouTube with captions, the free
+<a href="/youtube-transcript-generator">YouTube transcript generator</a> gives
+you the text as TXT or SRT in seconds, with no account and no upload.</p>
 
 <h2>Pros and cons</h2>
 <h3>What it does well</h3>
@@ -2245,249 +2302,6 @@ ${sources([
   }
 }
 
-/* "vizard ai video to text" is its own intent: the searcher wants a transcript,
- * not clips, and lands on clipper pages that never answer it. The honest answer
- * is that both tools produce the transcript: OpenShorts with word-level timing
- * from faster-whisper, which is what the burned-in captions are cut from. */
-const videoToText = () => {
-  const c = COMPETITORS.vizard
-  return {
-    path: '/vizard-ai-video-to-text',
-    facts: [
-      { k: 'Vizard free', v: 'TXT only', s: 'SRT subtitles need a paid plan' },
-      { k: 'Languages', v: '180+', s: "Vizard's claim for transcripts" },
-      { k: 'OpenShorts', v: 'Word-level', s: 'A timestamp per word, free self-hosted' },
-      { k: 'No sign-up', v: 'Free tool', s: 'Our YouTube transcript generator, TXT or SRT' },
-    ],
-    title: 'Vizard AI Video to Text: Transcripts, Compared | OpenShorts',
-    description:
-      'Vizard AI turns a video into text: a transcript, subtitles and clips. What that costs per minute, and how to get a word-level transcript free by self-hosting.',
-    h1: 'Vizard AI video to text: what you get, and what it costs',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Vizard', path: '/alternatives/vizard' },
-      { name: 'Video to text' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      `Vizard's "video to text" is a transcript with timestamps from the same pass that finds the clips. Paste a YouTube link or upload a file; Vizard says it covers 180+ languages. The free plan downloads the transcript as TXT only; SRT needs a paid plan, from ${esc(c.entryPrice)}.`,
-      'A transcript is a by-product of the transcription stage every clipper already runs, which is why no tool charges for it separately and why it is not worth choosing a tool over.',
-      'OpenShorts transcribes with faster-whisper at word level and returns the transcript alongside the clips, subtitles included, free when self-hosted and from $12/month hosted.',
-    ],
-    cta: {
-      label: 'Transcript included',
-      title: 'Get the transcript and the clips',
-      body: 'Word-level timestamps, burned-in captions and the clip list, from one pasted link. 20 free minutes a month.',
-      button: 'Get free clips',
-    },
-    body: `
-<h2>What "video to text" means in a clipping tool</h2>
-<p>Three different outputs get described as video to text, and they are not
-interchangeable. A <strong>transcript</strong> is the words with timestamps. A
-<strong>subtitle file</strong> is the same words shaped for playback, cut into
-readable lines. A <strong>summary or article</strong> is a written document
-generated from the words, which is a language-model task sitting on top of the
-transcript rather than a transcription task at all.</p>
-<p>When a clipping tool advertises video to text, it means the first two. They
-fall out of the transcription pass the tool has to run anyway to find the good
-moments, which is why they are bundled rather than sold.</p>
-
-<h2>What Vizard gives you</h2>
-<p>Vizard runs the whole thing in the browser and treats the timeline as the
-product: it transcribes the upload, lets you edit the captions and the clip
-boundaries on a timeline, and exports both the clips and the text. Multi-language
-subtitles and subtitle translation are among its stronger features, and its
-video-to-text tool says it transcribes 180+ languages (its API documentation
-lists 36 languages for clipping). The free plan gives 60 credits a month, uploads
-up to 60 minutes and the transcript as TXT only; the paid plans, from
-${esc(c.entryPrice)}, add SRT.</p>
-<p>${esc(c.gotcha)}</p>
-
-<div class="note"><span class="label">Only need the text?</span><p>If the video is on YouTube and already has captions,
-the free <a href="/youtube-transcript-generator">YouTube transcript generator</a> gives you the transcript
-as TXT or SRT in seconds, with no account and no upload.</p></div>
-
-<h2>Doing the same thing with OpenShorts</h2>
-<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
-word, not every sentence. Word-level timing is what makes the subtitle file
-land on the right frame and what lets the clip boundaries fall inside a sentence
-instead of at the nearest one. The transcript is returned with the finished job
-next to the clips, and the burned-in captions are cut from it.</p>
-<ul>
-<li><strong>Self-hosted:</strong> free, MIT-licensed, no watermark, no cap. Transcription runs locally, so the audio never leaves your machine.</li>
-<li><strong>Hosted:</strong> 20 free minutes a month with no credit card, then flat plans from $12/month with no watermark.</li>
-<li><strong>Via API or MCP:</strong> the transcript and the clips come back from the same job, so an agent can summarise the text without a second transcription bill.</li>
-</ul>
-
-<h2>Which one should you pick?</h2>
-<p>If you want to hand-correct captions on a timeline before exporting, Vizard's
-editor is the better fit and it is not close. If you want the text as a
-by-product of clipping at volume, or you need the transcript to stay on your own
-machine, self-hosted OpenShorts is free and the transcript comes with the job.</p>
-
-${faqBlock([
-  {
-    q: 'Does Vizard AI convert video to text?',
-    a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT.`,
-  },
-  {
-    q: 'How do I get a free transcript from a video?',
-    a: 'Self-host OpenShorts: transcription runs locally with faster-whisper at word level and the transcript comes back with the finished job, at no cost and with no watermark. The self-hosted edition needs Docker and a Google Gemini API key for the moment scoring, whose free tier covers 1,500 requests a day.',
-  },
-  {
-    q: 'Is word-level timing important in a transcript?',
-    a: 'For subtitles, yes. Sentence-level timestamps force captions to appear for the whole sentence at once, which is where the timing drifts out of sync with the speech. Word-level timestamps let each caption start and end on the word being spoken, and they are also what lets a clip boundary land mid-sentence without cutting a word in half.',
-  },
-])}
-
-${sources([
-  `Vizard plan limits checked ${esc(c.checked)} on the vendor's public pricing page.`,
-  `OpenShorts transcription and subtitle stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq: [
-      {
-        q: 'Does Vizard AI convert video to text?',
-        a: `Yes, alongside the clips. The free plan gives 60 credits a month and a TXT transcript; paid plans, from ${c.entryPrice}, add SRT.`,
-      },
-      {
-        q: 'Is there a free way to turn a video into text?',
-        a: 'Yes: self-hosted OpenShorts transcribes locally with faster-whisper at word level and returns the transcript with the job, free, with no watermark and no cap.',
-      },
-    ],
-  }
-}
-
-/* Reviews intent for a competitor. Written as product facts plus the recurring
- * themes in public reviews: no invented quotes and no star rating, because a
- * rating we cannot verify is exactly the kind of thing this site refuses to
- * publish elsewhere. */
-const submagicReview = () => {
-  const c = COMPETITORS.submagic
-  const tierRows = c.tiers.map(([n, d]) => `<tr><td class="os">${esc(n)}</td><td>${esc(d)}</td></tr>`).join('')
-  const faq = [
-    {
-      q: 'Is Submagic worth it?',
-      a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
-    },
-    {
-      q: 'Can Submagic clip long videos?',
-      a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
-    },
-    {
-      q: 'Does Submagic have a free plan?',
-      a: 'No. It offers a trial with no credit card, then plans from $12/month billed yearly ($19 month to month). OpenShorts has a free plan (first video up to 60 minutes, then 20 minutes a month) and is free with no cap when self-hosted.',
-    },
-    {
-      q: 'What is a free alternative to Submagic?',
-      a: 'OpenShorts, self-hosted: MIT-licensed, free, no watermark and no cap, with moment detection, 9:16 reframing and word-level burned-in captions in the same pipeline. Its caption presets are plainer than Submagic\'s; that is the honest trade.',
-    },
-  ]
-  return {
-    path: '/submagic-reviews',
-    facts: c.facts,
-    title: 'Submagic Review 2026: Pricing, Captions & Alternative',
-    description:
-      'Submagic review, October 2026: top-tier captions, Magic Clips, no free plan, from $12/month yearly ($19 monthly), per-video caps, and an alternative.',
-    h1: 'Submagic review 2026: pricing, captions, Magic Clips and the catch',
-    lede: checkedLede(c, 'submagic.co/pricing'),
-    relatedTitle: 'Related comparisons',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Submagic', path: '/alternatives/submagic' },
-      { name: 'Review' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      'The recurring theme across public reviews is the same one the product page leads with: the caption styling is the best in this category, and the presets are why people stay.',
-      'Submagic now also clips long videos with Magic Clips. The catch is the meter: every plan counts videos and caps each one\'s length (2, 5 or 30 minutes), and there is no free plan, only a trial.',
-      'OpenShorts is built the other way round, clipping-first: moment detection, 9:16 reframing with two-speaker and screencast layouts, and word-level captions, free when self-hosted and from $12/month hosted. Its caption designs are plainer than Submagic\'s, and that is the real trade.',
-    ],
-    body: `
-<h2>What Submagic is for</h2>
-<p>Submagic started as a caption styler and is still built around captions. You
-bring a video, it transcribes it and burns in animated, well-designed captions
-with emoji and keyword highlighting, and around that it adds B-roll, auto zooms,
-hook titles and silence and bad-take removal. Since then it has added
-<strong>Magic Clips</strong>, which takes a long video or a YouTube link and
-returns short clips, so it is no longer only the second half of a clipping
-workflow.</p>
-
-<h2>What the reviews consistently praise</h2>
-<p>The caption library and the speed on short inputs come up in almost every
-public review. If caption design is the reason you are shopping, the
-recommendation is straightforward and it is not ours.</p>
-
-<h2>How the workflow compares</h2>
-${flowCompare(
-  {
-    title: 'Submagic',
-    steps: [
-      'Upload a video or paste a link',
-      'Captions transcribed and styled',
-      'Optional: Magic Clips cuts a long video into clips',
-      { text: 'Pick a template, B-roll and zooms' },
-      { text: 'Export each video' },
-    ],
-  },
-  OS_LANE
-)}
-
-<h2>Where it is weaker</h2>
-<p>${esc(c.gotcha)}</p>
-<p>The clipping side is younger than the captions. Submagic does not publish how
-Magic Clips picks moments or how it reframes multi-person footage, and it cannot
-be self-hosted, so a per-video meter is the only way to buy it.</p>
-
-<h2>Submagic pricing in ${esc(c.checked.slice(0, 4))}</h2>
-<p class="checked">Checked ${esc(c.checked)} on the vendor's public pricing page. Vendors change tiers without notice.</p>
-<table>
-<thead><tr><th>Plan</th><th>What it includes</th></tr></thead>
-<tbody>${tierRows}</tbody>
-</table>
-<p>Every tier is metered in videos per month with a cap on each video's length.
-For a podcast that is the number to check first: on the self-serve plans only
-Business allows a 30-minute video.</p>
-
-<h2>Is Submagic free?</h2>
-<p>No. There is no free plan, only a trial with no credit card. The cheapest
-plan is Starter at $12/month billed yearly, or $19 month to month, for 15 videos
-of up to 2 minutes each, without a watermark.</p>
-
-<h2>What a clipping-first tool produces</h2>
-<p>For comparison, a real OpenShorts clip next to its source:</p>
-${demoBlock()}
-
-<h2>The verdict</h2>
-<p>Submagic is the right buy if captions are your product and your videos are
-short. If you are starting from long recordings, compare what Magic Clips does
-with your footage against a clipping-first tool before committing to a yearly
-plan. OpenShorts does the clipping in depth and loses on exactly the axis
-Submagic wins on: caption design. The side-by-side table, when to stay and how
-to move are on the <a href="/alternatives/submagic">Submagic alternative
-page</a>.</p>
-<div class="note"><span class="label">On star ratings</span><p>We do not publish
-an aggregate score for a competitor. The numbers on the software directories move
-monthly and we would be quoting a snapshot as if it were a fact. Check them at the
-source if a rating is what you want; the product description above does not
-depend on one.</p></div>
-
-${faqBlock(faq)}
-
-${sources([
-  `Submagic plans and limits checked ${esc(c.checked)} on submagic.co/pricing; Magic Clips on submagic.co/features/magic-clips.`,
-  `OpenShorts pipeline stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq,
-  }
-}
-
-/* Reading order for the comparison cluster, used by the Spanish index and by
- * relatedFor's blurbs. Kept next to the pages it describes so a new comparison
- * has one obvious place to register. */
 const COMPARISON_INDEX = [
   {
     path: '/alternatives/opus-clip',
@@ -2515,24 +2329,14 @@ const COMPARISON_INDEX = [
     blurb: 'El plan gratuito (60 créditos, 720p, marca de agua), los planes de pago y la API.',
   },
   {
-    path: '/vizard-ai-video-to-text',
-    title: 'Vizard AI: vídeo a texto',
-    blurb: 'Transcripción, subtítulos y clips: qué es cada cosa y cuánto cuesta.',
-  },
-  {
     path: '/alternatives/klap',
     title: 'Klap, comparado',
     blurb: 'La vía más rápida de URL a clip, y lo que se pierde por el camino.',
   },
   {
     path: '/alternatives/submagic',
-    title: 'Submagic, comparado',
-    blurb: 'Subtítulos primero; ahora también recorta vídeos largos con Magic Clips.',
-  },
-  {
-    path: '/submagic-reviews',
-    title: 'Análisis de Submagic',
-    blurb: 'Subtítulos de primera, Magic Clips y un medidor por vídeo con límite de duración.',
+    title: 'Submagic: análisis y alternativa',
+    blurb: 'Subtítulos primero, Magic Clips con límite por vídeo, sin plan gratis, y la alternativa abierta.',
   },
   {
     path: '/alternatives/vidyo-ai',
@@ -2930,7 +2734,7 @@ still clip up to 5 more a day by hand from the same tab.</p>
 <p>The Twitch connection is read-only: Autopilot lists your past broadcasts and
 never posts anything to Twitch. With autopublish on, the best clips of each
 stream go out one a day on TikTok, Instagram and YouTube Shorts. The
-<a href="/auto-clip">auto clip</a> page has the full rules.</p>`
+<a href="/platforms/youtube#autopilot">Autopilot section of the YouTube clipper</a> has the full rules.</p>`
 
 /* Official trailers, embedded from the publishers' own YouTube channels
  * (uploader checked with YouTube oEmbed, embeddable and not age-gated, 7 Nov
@@ -3505,27 +3309,25 @@ const RELATED = {
   '/alternatives': ['/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/opus-clip-pricing', '/alternatives/klap'],
   '/alternatives/opus-clip': ['/opus-clip-pricing', '/opus-ai', '/alternatives'],
   '/alternatives/klap': ['/alternatives', '/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/alternatives/2short'],
-  '/alternatives/vizard': ['/vizard-ai', '/vizard-ai-video-to-text', '/alternatives'],
-  '/alternatives/submagic': ['/submagic-reviews', '/alternatives', '/alternatives/opus-clip'],
+  '/alternatives/vizard': ['/vizard-ai', '/alternatives', '/opusclip-vs-vizard'],
+  '/alternatives/submagic': ['/alternatives', '/alternatives/opus-clip', '/free-ai-clipping-tools-compared'],
   '/alternatives/vidyo-ai': ['/alternatives', '/alternatives/opus-clip', '/alternatives/sendshort'],
   '/alternatives/2short': ['/alternatives', '/youtube-to-shorts-converter', '/alternatives/klap'],
   '/alternatives/sendshort': ['/alternatives', '/alternatives/submagic', '/alternatives/vidyo-ai'],
   '/opus-clip-pricing': ['/opus-ai', '/alternatives/opus-clip', '/alternatives'],
   '/opus-ai': ['/opus-clip-pricing', '/alternatives/opus-clip', '/alternatives'],
-  '/vizard-ai': ['/alternatives/vizard', '/vizard-ai-video-to-text', '/alternatives'],
-  '/vizard-ai-video-to-text': ['/vizard-ai', '/youtube-transcript-generator', '/alternatives/vizard'],
-  '/submagic-reviews': ['/alternatives/submagic', '/alternatives', '/opus-clip-pricing'],
+  '/vizard-ai': ['/alternatives/vizard', '/youtube-transcript-generator', '/alternatives'],
   '/alternativas': ['/alternatives', '/alternatives/opus-clip', '/opus-clip-pricing'],
   '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/open-source-video-clipper', '/alternatives/opus-clip', '/tools'],
   '/open-source-video-clipper': ['/self-hosted-ai-clip-maker', '/how-openshorts-works', '/open-source-ai-video-generator', '/free-ai-clip-generator'],
   '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/open-source-video-clipper', '/how-openshorts-works', '/free-ai-clip-generator'],
   '/how-openshorts-works': ['/auto-reframe', '/podcast-to-shorts', '/gta-5-clips', '/youtube-to-shorts-converter'],
-  '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works', '/auto-clip'],
-  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube', '/auto-clip'],
+  '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works'],
+  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube'],
   '/youtube-to-shorts-converter': ['/how-to/clip-a-youtube-video', '/platforms/youtube-shorts', '/podcast-to-shorts', '/how-openshorts-works', '/video-aspect-ratio-converter'],
   '/mcp': ['/automate-shorts-api', '/n8n-youtube-shorts-automation', '/youtube-automation'],
-  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/auto-clip'],
-  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/auto-clip', '/mcp'],
+  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/youtube-automation'],
+  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/youtube-automation', '/mcp'],
   '/alternatives/choppity': ['/alternatives', '/podcast-to-shorts', '/platforms/youtube', '/alternatives/opus-clip'],
   '/alternatives/getmunch': ['/alternatives', '/platforms', '/alternatives/sendshort', '/alternatives/vidyo-ai'],
 }
@@ -3546,8 +3348,6 @@ export function buildPages() {
     opusClipPricing(),
     opusAi(),
     vizardAi(),
-    videoToText(),
-    submagicReview(),
     alternativasIndex(),
     freeClipGenerator(),
     openSourceClipper(),
@@ -3583,19 +3383,17 @@ export function relatedFor(page, all) {
     '/tools/ai-thumbnail-maker': 'Thumbnails, 10 titles and a chaptered description from your video.',
     '/ai-ugc-video-generator': 'A product URL in, a 20-25 s ad with a lip-synced AI actor out.',
     '/tools/tiktok-transcript-generator': 'Paste a TikTok link, get its captions as text, TXT or SRT.',
-    '/vizard-ai': 'A review: what it does, pricing, the free plan, pros and cons.',
+    '/vizard-ai': 'A review: what it does, pricing, the free plan, video to text.',
     '/alternatives/vidyo-ai': 'Vidyo.ai became Quso: what changed and what it costs.',
     '/alternatives/2short': 'Cheapest per hour, unwatermarked free plan, links only.',
     '/alternatives/sendshort': 'A short-video suite; long-video clipping from $29/month.',
     '/opus-clip-pricing': 'Free, Starter $15 and Pro $29 explained, and what a credit is.',
     '/opus-ai': 'What Opus AI (OpusClip) is, whether it is free, what it costs.',
-    '/vizard-ai-video-to-text': 'Transcript, subtitles or clips: which one you are asking for.',
-    '/submagic-reviews': 'Pricing, the captions, Magic Clips and the per-video cap.',
     '/alternativas': 'Todas las comparativas, en español, ordenadas por pregunta.',
     '/alternatives/opus-clip': 'The free routes without the watermark trap, and where each wins.',
     '/alternatives/klap': 'The free Klap alternative: a free plan you keep, not one free video.',
     '/alternatives/vizard': 'When to leave Vizard, when to stay, and how to move.',
-    '/alternatives/submagic': 'Captions-first, now with Magic Clips, metered per video.',
+    '/alternatives/submagic': 'Submagic reviewed: captions-first, Magic Clips, no free plan.',
     '/free-ai-clip-generator': 'What free means, and where no watermark is actually true.',
     '/open-source-video-clipper': 'Self-hosting with Docker, and the MIT licence carve-out.',
     '/open-source-ai-video-generator': 'Text-to-video or clips from your footage: which you want.',
@@ -3608,7 +3406,6 @@ export function relatedFor(page, all) {
     '/mcp': 'Drive the whole pipeline from Claude, ChatGPT or n8n.',
     '/automate-shorts-api': 'One POST in, one signed webhook out, no polling.',
     '/n8n-youtube-shorts-automation': 'The importable workflow: channel in, approved shorts out.',
-    '/auto-clip': 'Every new upload on your channel clipped on its own, with the rules.',
     '/youtube-automation': 'Autopilot, n8n or the API: automate a real channel, not a content farm.',
     '/tools': 'Free transcript, metadata and 9:16 tools, no sign-up.',
     '/youtube-transcript-generator': 'Paste a link, get the transcript with timestamps, TXT or SRT.',

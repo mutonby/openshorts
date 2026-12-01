@@ -1,12 +1,12 @@
-/* /auto-clip and /youtube-automation: the two pages about running a channel's
- * clipping without opening the app.
+/* /youtube-automation: running a channel's clipping without opening the app.
+ * (/auto-clip was folded into the Autopilot section of /platforms/youtube in
+ * Dec 2026 and 301s there; its rules are restated in seo/clip-tools.js.)
  *
  * Every rule stated here is a constant in cloud/autopilot.py (checked
  * 23-sep-2026); if one changes there, change it here. Screenshots are the real
  * Autopilot tab in production with the connected channel's name, handle,
  * thumbnails and video titles blurred: that channel belongs to someone who did
- * not agree to be on a marketing page. The usage numbers are aggregates over
- * all accounts from usage_ledger, nothing per user.
+ * not agree to be on a marketing page.
  */
 
 import { SITE } from './data.js'
@@ -22,156 +22,6 @@ const faqBlock = (faq) =>
 const sources = (items) =>
   `<h2>Sources</h2><ul class="sources">${items.map((s) => `<li>${s}</li>`).join('')}</ul>`
 
-/* Checked against GET https://api.openshorts.app/api/billing/plans on
- * 23-sep-2026. Autopilot is in every paid plan and in none of the free ones. */
-const PLANS = [
-  ['Starter', '$12/month', '100 minutes'],
-  ['Creator', '$29/month', '300 minutes'],
-  ['Pro', '$59/month', '750 minutes'],
-]
-
-/* usage_ledger, job_type "process", status committed, 24-aug to 23-sep-2026. */
-const USAGE = { jobs: '4,641', minutes: '56,590', median: 12, window: '24 August to 23 September 2026' }
-
-const plansTable = `
-<table>
-<thead><tr><th>Plan</th><th>Price</th><th>Source video per month</th><th>Autopilot</th></tr></thead>
-<tbody>
-<tr><td>Free</td><td>$0</td><td>20 minutes, watermarked</td><td>No (clip by hand)</td></tr>
-${PLANS.map(([n, p, m]) => `<tr><td class="os">${n}</td><td>${p}</td><td>${m}</td><td class="yes">Yes</td></tr>`).join('\n')}
-</tbody>
-</table>
-<p class="sources">Prices from the OpenShorts billing API, checked 23 September 2026. Yearly plans cost ten times the monthly price.</p>`
-
-const autoClip = () => ({
-  path: '/auto-clip',
-  title: 'Auto Clip Your YouTube Videos Into Shorts | OpenShorts',
-  description:
-    'Autopilot auto clips every new video on your YouTube channel into vertical shorts with subtitles and can post the best ones daily. Rules, limits, price.',
-  h1: 'Auto clip: every new YouTube video turned into shorts on its own',
-  breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'Auto clip' }],
-  published: PUBLISHED,
-  updated: PUBLISHED,
-  relatedTitle: 'Related',
-  related: ['/youtube-automation', '/n8n-youtube-shorts-automation', '/how-openshorts-works'],
-  cta: {
-    label: 'Autopilot',
-    title: 'Connect your channel once',
-    body: 'Included in every paid plan from $12/month. On the free plan you can still clip any video by hand.',
-    button: 'Open Autopilot',
-    href: `${SITE.url}/#app?tab=autopilot`,
-  },
-  tldr: [
-    'Automatic clipping means software watches a long video, picks the moments that stand on their own and cuts them into short vertical clips. OpenShorts does that for any video you paste, and Autopilot does it for every new upload on your YouTube channel without you opening anything.',
-    'Autopilot checks your channel about once an hour, clips each new video (only videos published after you switch it on, at most one a day, the first 10 to 90 minutes of each), emails you when the clips are ready and, if you turn on autopublish, schedules the best 1 to 5 of them one a day on TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky.',
-  ],
-  body: `
-<h2>What "auto clip" does, step by step</h2>
-<ol>
-<li><strong>Transcribe.</strong> The audio is transcribed with word-level timestamps, so every clip can start and end on a word.</li>
-<li><strong>Find the cuts.</strong> Scene detection marks where the picture changes.</li>
-<li><strong>Score the moments.</strong> Google Gemini reads the transcript and rates stretches of 15 to 60 seconds on whether they make sense alone and hold attention, then keeps the 3 to 15 best.</li>
-<li><strong>Reframe to 9:16.</strong> Face tracking keeps the speaker in the frame; screen recordings and two-person shots get their own layouts.</li>
-<li><strong>Subtitle and title.</strong> Captions are burned in from the transcript and each clip gets a hook and a title.</li>
-</ol>
-<p>That pipeline is the same whether you paste a link by hand or Autopilot starts
-it. The details are on <a href="/how-openshorts-works">how OpenShorts works</a>.
-Across all accounts, OpenShorts Cloud ran ${USAGE.jobs} clipping jobs on
-${USAGE.minutes} minutes of source video between ${USAGE.window}; the median
-source video was ${USAGE.median} minutes long.</p>
-
-<h2>Autopilot: the channel clips itself</h2>
-<figure class="shot">
-<img src="/screens/autopilot-settings.webp" width="920" height="672" loading="eager"
-     alt="The Autopilot tab in OpenShorts: a connected YouTube channel, the Autopilot switch turned on with the first 10 minutes of each video selected, and the autopublish switch off.">
-<figcaption>The Autopilot tab in production, 23 September 2026. The channel name is blurred because it belongs to a user.</figcaption>
-</figure>
-<p>You connect your YouTube channel once. From then on Autopilot reads your
-channel's uploads through the YouTube account you connected, so it also sees
-videos you upload straight to YouTube, and it clips them through the normal
-pipeline. The rules are deliberately conservative, because it spends your
-plan's minutes while you are not looking:</p>
-<ul>
-<li><strong>Only new videos.</strong> Switching it on never clips your back catalogue: only videos published after that moment, and only while they are at most 3 days old.</li>
-<li><strong>One automatic video a day.</strong> If you publish three videos in a day, the others wait for you. You can still clip up to 5 more a day by hand from the same tab.</li>
-<li><strong>A cap per video.</strong> Autopilot clips the first 10, 20, 30, 45, 60 or 90 minutes of each video (30 by default), so a three-hour stream cannot empty your plan.</li>
-<li><strong>Shorts are skipped.</strong> A video that is already a Short is not clipped again.</li>
-<li><strong>You get an email</strong> when the clips of each video are ready.</li>
-</ul>
-
-<figure class="shot">
-<img src="/screens/autopilot-channel-videos.webp" width="920" height="454" loading="lazy"
-     alt="The latest videos list in the Autopilot tab: each upload with its date, a clips count or not clipped, and open or clip it buttons.">
-<figcaption>Your latest uploads, what Autopilot did with each, and a "clip it" button for any of them. Titles and thumbnails blurred.</figcaption>
-</figure>
-
-<h2>Autopublish: the best clips go out one a day</h2>
-<p>Off by default. Turn it on and, for each video, Autopilot takes the 1 to 5
-clips with the highest predicted score (3 by default) and schedules them one per
-day at the hour you choose, in your own time zone, on the accounts you pick:
-TikTok, Instagram and YouTube Shorts. TikTok clips arrive as drafts in your
-TikTok inbox, so you open the app to post them. Leave autopublish off and you
-review and post the clips yourself.</p>
-
-<h2>What it costs</h2>
-<p>Autopilot runs on your plan's minutes, so it is part of the paid plans and not
-the free one. A 30-minute cap per video uses at most 30 minutes of your plan for
-that video.</p>
-${plansTable}
-<p>The free plan still includes the clip generator itself: 20 minutes a month,
-with a watermark, clipped by hand. Or self-host the
-<a href="/open-source-video-clipper">open source video clipper</a> and wire the
-same automation yourself with the
-<a href="/n8n-youtube-shorts-automation">n8n workflow</a>.</p>
-
-<h2>What it does not do</h2>
-<ul>
-<li>It watches YouTube and Twitch. Twitch is read-only: Autopilot lists your past broadcasts, waits until a stream has ended, clips the stretch your viewers clipped most instead of the first minutes, and never posts to Twitch. Podcasts, Kick VODs or files on your drive have to be pasted or sent through <a href="/automate-shorts-api">the API</a>.</li>
-<li>It does not guarantee views. It picks the moments the model scores highest; some weeks those will be the wrong ones, which is why autopublish is off until you turn it on.</li>
-<li>It is new: Autopilot launched on 22 September 2026.</li>
-</ul>
-
-${faqBlock([
-  {
-    q: 'What is auto clipping?',
-    a: 'Software that watches a long video, finds the moments that work on their own and cuts them into short vertical clips with subtitles, instead of you scrubbing the timeline by hand. OpenShorts returns 3 to 15 clips of 15 to 60 seconds per video.',
-  },
-  {
-    q: 'Can OpenShorts clip my new YouTube videos automatically?',
-    a: 'Yes. Autopilot checks your connected channel about once an hour and clips each new video on its own: only videos published after you switch it on, at most one a day, up to the minute cap you set.',
-  },
-  {
-    q: 'Does Autopilot post the clips for me?',
-    a: 'Only if you turn on autopublish. Then it schedules the best 1 to 5 clips of each video one a day on TikTok, Instagram and YouTube Shorts. TikTok clips arrive as drafts you post from the app.',
-  },
-  {
-    q: 'Is automatic clipping free?',
-    a: 'Clipping a video you paste is free for 20 minutes a month on OpenShorts Cloud, or unlimited if you self-host. Autopilot, which runs on its own, is included in the paid plans from $12/month.',
-  },
-  {
-    q: 'Will it clip my whole back catalogue and burn my minutes?',
-    a: 'No. It only picks up videos published after you switch it on, at most 3 days old, one a day, and only the first 10 to 90 minutes of each.',
-  },
-  {
-    q: 'Can Autopilot clip my Twitch streams?',
-    a: 'Yes. Connect Twitch in the Autopilot tab (read-only) and each new past broadcast is clipped once the stream has ended, under the same rules. Instead of the first minutes, it clips the stretch your viewers clipped most, because the start of a stream is usually a "starting soon" screen.',
-  },
-])}
-
-${sources([
-  `Autopilot rules: <code>cloud/autopilot.py</code> in the <a href="${SITE.repo}" rel="noopener">OpenShorts source</a>, checked 23 September 2026.`,
-  'Usage figures: OpenShorts Cloud billing ledger, all accounts aggregated, 24 August to 23 September 2026.',
-])}
-`,
-  faq: [
-    { q: 'What is auto clipping?', a: 'Software that finds the moments of a long video that work on their own and cuts them into short vertical clips with subtitles. OpenShorts returns 3 to 15 clips of 15 to 60 seconds per video.' },
-    { q: 'Can OpenShorts clip my new YouTube videos automatically?', a: 'Yes. Autopilot checks your connected channel about once an hour and clips each new video: only videos published after you switch it on, at most one a day.' },
-    { q: 'Does Autopilot post the clips for me?', a: 'Only if you turn on autopublish. Then it schedules the best 1 to 5 clips of each video one a day on TikTok, Instagram and YouTube Shorts.' },
-    { q: 'Is automatic clipping free?', a: 'Clipping a pasted video is free for 20 minutes a month, or unlimited self-hosted. Autopilot is included in the paid plans from $12/month.' },
-    { q: 'Can Autopilot clip my Twitch streams?', a: 'Yes. Connect Twitch in the Autopilot tab (read-only) and each new past broadcast is clipped once the stream has ended, from the stretch your viewers clipped most instead of the first minutes.' },
-  ],
-})
-
 const youtubeAutomation = () => ({
   path: '/youtube-automation',
   title: 'YouTube Automation for Shorts, Step by Step | OpenShorts',
@@ -182,7 +32,7 @@ const youtubeAutomation = () => ({
   published: PUBLISHED,
   updated: PUBLISHED,
   relatedTitle: 'Related',
-  related: ['/auto-clip', '/n8n-youtube-shorts-automation', '/mcp'],
+  related: ['/platforms/youtube', '/n8n-youtube-shorts-automation', '/mcp'],
   cta: {
     label: 'Start with no code',
     title: 'Turn on Autopilot for your channel',
@@ -233,8 +83,8 @@ channel you actually make is not that. Generating the channel is.</p>
 </figure>
 <p>From then on Autopilot looks at your channel about once an hour, starts a
 job for each new upload it finds and emails you when the clips are ready. The exact rules (one automatic
-video a day, only new videos, Shorts skipped) are on the
-<a href="/auto-clip">auto clip page</a>.</p>
+video a day, only new videos, Shorts skipped) are in the
+<a href="/platforms/youtube#autopilot">Autopilot section of the YouTube clipper</a>.</p>
 
 <h2>Route 2: the n8n template, with a human in the loop</h2>
 <figure class="shot">
@@ -302,5 +152,5 @@ ${sources([
 })
 
 export function autopilotPages() {
-  return [autoClip(), youtubeAutomation()]
+  return [youtubeAutomation()]
 }

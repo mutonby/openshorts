@@ -230,7 +230,7 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/youtube-transcript-generator">YouTube transcript generator</a> &middot;
     <a style="${S.a}" href="/youtube-tag-generator">YouTube tag generator</a> &middot;
     <a style="${S.a}" href="/video-aspect-ratio-converter">Video to 9:16 converter</a> &middot;
-    <a style="${S.a}" href="/auto-clip">Auto clip</a> &middot;
+    <a style="${S.a}" href="/platforms/youtube#autopilot">Auto clip</a> &middot;
     <a style="${S.a}" href="/youtube-automation">YouTube automation</a> &middot;
     <a style="${S.a}" href="/platforms">All platforms</a> &middot;
     <a style="${S.a}" href="/use-cases">Use cases</a> &middot;
@@ -257,11 +257,9 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/opus-clip-pricing">Opus Clip pricing</a> &middot;
     <a style="${S.a}" href="/opus-ai">Opus AI</a> &middot;
     <a style="${S.a}" href="/vizard-ai">Vizard AI</a> &middot;
-    <a style="${S.a}" href="/vizard-ai-video-to-text">Vizard AI video to text</a> &middot;
     <a style="${S.a}" href="/alternatives/vidyo-ai">Vidyo.ai (Quso) alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/2short">2short AI alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/sendshort">SendShort alternative</a> &middot;
-    <a style="${S.a}" href="/submagic-reviews">Submagic review</a> &middot;
     <a style="${S.a}" href="/mcp">MCP server &amp; API</a> &middot;
     <a style="${S.a}" href="/automate-shorts-api">Automate shorts via API</a> &middot;
     <a style="${S.a}" href="/n8n-youtube-shorts-automation">n8n template: channel on autopilot</a>

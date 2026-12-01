@@ -1868,7 +1868,7 @@ ${nextStep(path, {
 every day. If you publish long videos, OpenShorts cuts several Shorts from each
 one and can schedule them one a day at the hour your viewers are online. See
 <a href="/platforms/youtube-shorts">the YouTube Shorts maker</a> for the clips and
-posting, <a href="/auto-clip">auto clip</a> for clipping every new upload on its
+posting, <a href="/platforms/youtube#autopilot">auto clip</a> for clipping every new upload on its
 own, and <a href="/youtube-automation">YouTube automation</a> for Autopilot, n8n
 and the API.</p>`,
   title: 'Paste a link, schedule a week of Shorts',
@@ -1894,7 +1894,7 @@ ${sources([
           ['Schedule at the winning time', 'Schedule Shorts at the slot that performs best, keep a steady rhythm, and test again every few months.'],
         ], { totalTime: 'P28D' }),
     ],
-    related: ['/platforms/youtube-shorts', '/auto-clip', '/youtube-automation'],
+    related: ['/platforms/youtube-shorts', '/platforms/youtube', '/youtube-automation'],
   })
 }
 

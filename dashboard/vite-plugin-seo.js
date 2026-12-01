@@ -91,6 +91,9 @@ const LLMS_EXCLUDED_PATHS = new Set([
   '/opus-pro',
   '/opus-clip-free-alternative',
   '/free-ai-clip-generator-no-watermark',
+  '/auto-clip',
+  '/vizard-ai-video-to-text',
+  '/submagic-reviews',
 ])
 
 /* IndexNow (Bing, Yandex, Seznam, Naver...). The key file is
@@ -102,7 +105,11 @@ const LLMS_EXCLUDED_PATHS = new Set([
  * every deploy is how a ping stops being trusted. */
 const INDEXNOW_KEY = '69be2e1786e348d6bad29d153a190d5d'
 const INDEXNOW_DAYS = 30
-const RETIRED_ON = {}
+const RETIRED_ON = {
+  '/auto-clip': '2026-12-01',
+  '/vizard-ai-video-to-text': '2026-12-01',
+  '/submagic-reviews': '2026-12-01',
+}
 
 const indexNowJson = (pages, today = new Date()) => {
   const since = new Date(today.getTime() - INDEXNOW_DAYS * 86400 * 1000).toISOString().slice(0, 10)
