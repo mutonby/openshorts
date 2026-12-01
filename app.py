@@ -4627,6 +4627,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# Swagger UI, ReDoc and the OpenAPI schema stay out of search results
+# (X-Robots-Tag: noindex). Outermost, so every response on those paths has it.
+import robots_headers
+
 
 class _QuietAccessLog(__import__("logging").Filter):
     """Drop the access-log line of a successful status poll, config read or
@@ -4679,6 +4683,7 @@ app.add_middleware(
 if BILLING_ENABLED:
     # Outside CORS: the support-ops routes never answer a browser.
     app.add_middleware(cloud.support_ops.CorsGuard)
+app.add_middleware(robots_headers.NoindexDocs)
 
 # --- Who may read /videos and /thumbnails ------------------------------------
 # A job id used to be the whole lock on a job's clips and on the untouched
