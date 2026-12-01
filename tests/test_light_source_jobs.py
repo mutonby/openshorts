@@ -186,6 +186,52 @@ def test_windows_are_fetched_counted_and_located(cdn, tmp_path, monkeypatch, cap
     assert not [n for n in os.listdir(job) if n.startswith(".light-part-")]
 
 
+def _first_loud_second(path):
+    """Where the first loud sample of ``path``'s audio is, in seconds."""
+    import numpy as np
+    pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1",
+                          "-ar", "8000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    samples = np.abs(np.frombuffer(pcm, dtype=np.int16).astype(np.int32))
+    loud = np.nonzero(samples > 3000)[0]
+    assert loud.size, "no burst in the audio"
+    return loud[0] / 8000.0
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg")
+def test_a_picked_stretch_gets_its_windows_at_the_right_source_time(cdn, tmp_path, monkeypatch):
+    """A partial job's light copy is cut exactly from the stretch's start; its
+    windows are read at its times plus that start, picture and sound in step."""
+    import numpy as np
+    from test_light_source import _frame_at
+    main, seen, _blob = cdn
+    monkeypatch.setenv("MAX_SOURCE_MINUTES", "0.5")
+    monkeypatch.setenv("SOURCE_START_SECONDS", "31.0")
+    job = tmp_path / "job"
+    job.mkdir()
+    light = job / "Title.mp4"
+    # The light copy of the whole video, with a beep at source second 40.
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=192x108:rate=30", "-f", "lavfi", "-i",
+                    "aevalsrc='if(between(t,40,40.3),0.8*sin(2*PI*1000*t),0)':s=48000",
+                    "-t", "90", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                    str(light)], check=True)
+    cut = main.cut_to_reserved(str(light), exact=True)
+    assert abs(main._media_seconds(cut) - 30.0) < 0.2
+    assert abs(_first_loud_second(cut) - 9.0) < 0.05           # 40 - 31: the cut is exact
+    assert main.reserved_offset() == 31.0
+    handle = {"info": {"formats": [1]}, "proxy": None, "paid": False}
+    win = main.fetch_light_windows(URL, handle, cut, [{"start": 2.0, "end": 12.0}], 30.0,
+                                   str(job), offset=main.reserved_offset())
+    assert win is not None
+    path, w0 = win.locate(2.0, 12.0)
+    assert w0 == -1.0                       # the source's segment starts at 30, before the stretch
+    # Picture: the window's second 10 is source second 40, pixel for pixel.
+    src = tmp_path / "stream.mp4"
+    assert np.array_equal(_frame_at(src, 40.0), _frame_at(path, 40.0 - 31.0 - w0))
+    # Sound: the beep at source second 40 is at the same window second.
+    assert abs(_first_loud_second(path) - (40.0 - 31.0 - w0)) < 0.05
+
+
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg")
 def test_a_failed_window_leaves_nothing_and_says_why(cdn, tmp_path, capsys):
     main, seen, _blob = cdn
@@ -237,6 +283,41 @@ def test_frames_are_spread_over_the_windows(tmp_path):
 
 
 # --- the editor on a light job ----------------------------------------------------------
+
+def test_only_a_free_youtube_link_runs_light(monkeypatch):
+    """An upload runs main.py with -i, which with LIGHT_SOURCE is a remote
+    worker's light job: it would wait for windows nobody fetches, then fail."""
+    app_module = pytest.importorskip("app")
+    monkeypatch.setenv("FREE_LIGHT_SOURCE", "1")
+
+    def light(free=True, partial=None, url=URL):
+        env = {"LIGHT_SOURCE": "1"}
+        app_module._apply_light_source(env, free, partial, url)
+        return env.get("LIGHT_SOURCE") == "1"
+    assert light()
+    assert light(url="https://youtu.be/q6fgVVmdpgY")
+    assert not light(url=None)                            # an upload
+    assert not light(url="")
+    assert not light(url="https://www.twitch.tv/videos/1")
+    assert not light(url="https://notyoutube.com/watch?v=x")
+    assert not light(free=False)
+    # A partial job, while the light copy of the whole video is the cheaper
+    # fetch: up to 5 times the minutes read up to the stretch's end.
+    monkeypatch.setattr(app_module, "LIGHT_PARTIAL_MAX_RATIO", 5.0)
+    assert light(partial={"processed_minutes": 20, "total_minutes": 63})
+    assert light(partial={"processed_minutes": 20, "total_minutes": 100})
+    assert not light(partial={"processed_minutes": 20, "total_minutes": 240})
+    assert not light(partial={"processed_minutes": 4, "total_minutes": 585})
+    assert light(partial={"processed_minutes": 4, "total_minutes": 585, "chosen": True,
+                          "start_seconds": 34800.0, "end_seconds": 35040.0})
+    assert not light(partial={"processed_minutes": 5})            # length unknown
+    monkeypatch.delenv("FREE_LIGHT_SOURCE")
+    assert not light()
+    # A resumed job finds its link in the command it saved; an upload has none.
+    import remote_worker
+    assert remote_worker.source_url(["python", "-u", "main.py", "-u", URL]) == URL
+    assert remote_worker.source_url(["python", "-u", "main.py", "-i", "uploads/a.mp4"]) is None
+
 
 def test_the_editor_cuts_from_the_window_or_says_why_not(tmp_path, monkeypatch):
     app_module = pytest.importorskip("app")
@@ -296,7 +377,17 @@ def test_the_saved_handle_keeps_no_proxy_url(tmp_path, monkeypatch):
     assert "secret" not in raw and "static2.example" not in raw
     loaded = main.load_light_handle(str(tmp_path))
     assert loaded[0]["proxy"] == proxy and loaded[1] == str(light)
-    assert loaded[2] == {"winner": "HD-static2"}
+    assert loaded[2] == {"winner": "HD-static2"} and loaded[0]["offset"] == 0.0
+    # A partial job's stretch start travels with it, for the worker's windows.
+    monkeypatch.setenv("MAX_SOURCE_MINUTES", "5")
+    monkeypatch.setenv("SOURCE_START_SECONDS", "125.5")
+    assert main.save_light_handle(str(tmp_path), handle, str(light), {})
+    assert main.load_light_handle(str(tmp_path))[0]["offset"] == 125.5
+    data = json.loads((tmp_path / ls.HANDLE_FILE).read_text())
+    for bad in ("x", -3, 1e9):
+        (tmp_path / ls.HANDLE_FILE).write_text(json.dumps({**data, "offset": bad}))
+        assert main.load_light_handle(str(tmp_path)) is None
+    (tmp_path / ls.HANDLE_FILE).write_text(json.dumps(data))
     monkeypatch.setenv("STATIC_PROXY_URLS", "http://other:1")          # that exit is gone
     assert main.load_light_handle(str(tmp_path)) is None
     assert not main.save_light_handle(str(tmp_path), None, str(light), {})

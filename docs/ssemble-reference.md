@@ -7,7 +7,7 @@ and including the comparison-driven fixes in the audit report, with primary Ssem
 product, and API pages. It replaces historical Gap/Partial labels below when
 judging the current implementation. It is a function inventory, not an assertion
 that every possible input, network, model, device, or account has been tested.
-The [audit report](creator-workflow-audit.md) records 3,427 passing backend tests,
+The [audit report](creator-workflow-audit.md) records 3,436 passing backend tests,
 33 optional skips, browser checks, real exports and image generation, dependency
 findings and installed-runtime checks at this checkpoint. Later changes must
 update their affected rows with their own regression evidence.

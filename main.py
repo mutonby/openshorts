@@ -977,6 +977,12 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
     boundary a fraction of a second past N). If the container refuses a copy
     the fallback re-encodes, which is slow but rare.
 
+    ``exact=True`` re-encodes a cut from ``start_seconds`` instead of copying:
+    a copy starts on the keyframe before the start, so the file's 0 is not
+    exactly that source second. A light-source job (light_source.py) needs it
+    exact: its full-quality windows are fetched at the file's times plus the
+    start, and must match it frame for frame.
+
     ``safety=True`` is the whole-video case (``SOURCE_CAP_MINUTES``): the
     reservation covered the duration the metering probe saw, rounded up, and
     the cut only exists for a download that turns out clearly longer than
@@ -1054,6 +1060,29 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
             print(f"⚠️ Could not cut the source to {float(max_minutes):g} min "
                   f"({' '.join(codec_args[:2])}): {str(e)[:200]}")
     raise RuntimeError(f"could not cut the source to its first {float(max_minutes):g} minutes")
+
+
+def cut_to_reserved(path, exact=False):
+    """``path`` cut to what the job reserved: the picked stretch or first
+    minutes (``MAX_SOURCE_MINUTES``/``SOURCE_START_SECONDS``), else the safety
+    cap of a whole-video job (``SOURCE_CAP_MINUTES``)."""
+    if os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        return cap_source_duration(path, os.environ["MAX_SOURCE_MINUTES"],
+                                   start_seconds=os.environ.get("SOURCE_START_SECONDS", 0),
+                                   exact=exact)
+    if os.environ.get("SOURCE_CAP_MINUTES", "").strip():
+        return cap_source_duration(path, os.environ["SOURCE_CAP_MINUTES"], safety=True)
+    return path
+
+
+def reserved_offset() -> float:
+    """The source second at a partial job's 0 (``SOURCE_START_SECONDS``)."""
+    if not os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        return 0.0
+    try:
+        return max(0.0, float(os.environ.get("SOURCE_START_SECONDS", 0) or 0))
+    except ValueError:
+        return 0.0
 
 
 AGE_RESTRICTED_MESSAGE = ("This video is age-restricted on YouTube and could not be "
@@ -1185,13 +1214,16 @@ def _window_route(url, handle):
 
 
 def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, route=None,
-                        spans=None):
+                        spans=None, offset=0.0):
     """Fetch the full-quality windows around ``clips`` (light_source.py).
 
     Returns the job's ``light_source.Windows``, or None when they could not
     all be fetched: the caller then downloads the whole source as before.
     ``route`` (the download's PROXY_ROUTE summary) gets the windows' bytes, so
-    the ledger and the static proxies' budget count them."""
+    the ledger and the static proxies' budget count them. ``offset``: the
+    source second at the light copy's 0 (a partial job's picked stretch): the
+    clips, the plan and the windows are in the light copy's times, the stream
+    is read at those times plus the offset."""
     import copy as _copy
     import light_source
     import ssrf_guard
@@ -1230,8 +1262,10 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                     part = os.path.join(output_dir, f".light-part-{k}.mp4")
                     out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
                     try:
-                        s0, s1, n = light_source.fetch_window_video(_get, s, e, part)
+                        s0, s1, n = light_source.fetch_window_video(
+                            _get, s + offset, e + offset, part)
                         total += n
+                        s0, s1 = s0 - offset, s1 - offset
                         light_source.mux_window(part, light_copy, s0, s1, out)
                     finally:
                         with contextlib.suppress(OSError):
@@ -1279,7 +1313,7 @@ def save_light_handle(output_dir, handle, light_copy, route):
         return False
     data = {"route": source_cache.route_key(handle.get("proxy")), "paid": bool(handle.get("paid")),
             "source": os.path.basename(light_copy), "download_route": route or {},
-            "info": handle["info"]}
+            "offset": float(reserved_offset()), "info": handle["info"]}
     write_json_atomic(os.path.join(output_dir, light_source.HANDLE_FILE), data)
     return True
 
@@ -1299,13 +1333,20 @@ def load_light_handle(output_dir):
         return None
     if not isinstance(info, dict) or not source or source.startswith("."):
         return None
+    try:
+        offset = float(data.get("offset") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= offset < 10 ** 6):
+        return None
     paid = (os.environ.get("PROXY_URL", "").strip() or None) if data.get("paid") else None
     routes = [None] + [p.strip() for p in os.environ.get("STATIC_PROXY_URLS", "").split(",")
                        if p.strip()] + ([paid] if paid else [])
     for proxy in routes:
         if source_cache.route_key(proxy) == key:
             route = data.get("download_route") if isinstance(data.get("download_route"), dict) else {}
-            return ({"info": info, "proxy": proxy, "paid": bool(data.get("paid")) and proxy == paid},
+            return ({"info": info, "proxy": proxy, "paid": bool(data.get("paid")) and proxy == paid,
+                     "offset": offset},
                     os.path.join(output_dir, source), route)
     return None
 
@@ -1325,7 +1366,8 @@ def fetch_windows_for_worker(url, output_dir):
         print("❌ The light copy is gone.")
         return 1
     windows = fetch_light_windows(url, handle, light_copy, None, _media_seconds(light_copy),
-                                  output_dir, route=dict(route), spans=spans)
+                                  output_dir, route=dict(route), spans=spans,
+                                  offset=float(handle.get("offset") or 0))
     return 0 if windows is not None else 1
 
 
@@ -1642,7 +1684,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # on a 19-min cap took 8 min ranged against ~30 s whole (prod,
         # 25-sep-2026); a finished 6.7 h livestream is ~13 GB whole.
         ranged = False
-        if _range_cap:
+        # A light copy is fetched whole (a tenth of the bytes) and cut after:
+        # a ranged fetch crawls through ffmpeg and may be cut short.
+        if _range_cap and not isinstance(light_out, dict):
             _dur = info.get('duration')
             ranged = not _dur or float(_dur) > max(3 * _range_cap, _range_cap + 2700)
         # Once per download, and not on the per-GB proxy (that is paid bytes,
@@ -3838,9 +3882,7 @@ if __name__ == '__main__':
                         and staged_source is None and not selected_audio
                         and not (args.skip_analysis or args.review_candidates or args.render_candidates
                                  or args.audio_first or args.highlight_discovery or exact_range or editorial)
-                        and is_youtube_url(args.url)
-                        and not os.environ.get("MAX_SOURCE_MINUTES", "").strip()
-                        and not os.environ.get("SOURCE_START_SECONDS", "").strip())
+                        and is_youtube_url(args.url))
         use_early = (not (args.skip_analysis or args.transcript or exact_range)
                      and not args.prepare_only and not light_wanted
                      # The hype engine transcribes only its candidate windows.
@@ -3885,7 +3927,7 @@ if __name__ == '__main__':
     if not args.render_candidates and os.environ.get("MAX_SOURCE_MINUTES", "").strip():
         input_video = cap_source_duration(input_video, os.environ["MAX_SOURCE_MINUTES"],
                                           start_seconds=os.environ.get("SOURCE_START_SECONDS", 0),
-                                          exact=exact_range)
+                                          exact=exact_range or light_mode)
     elif not args.render_candidates and os.environ.get("SOURCE_CAP_MINUTES", "").strip():
         # Whole-video metered job: never process more than was reserved.
         def _stamp(path):
@@ -3915,10 +3957,8 @@ if __name__ == '__main__':
                 handle = {"info": picked[0], "proxy": picked[1], "paid": picked[2]} if picked else None
             if not save_light_handle(output_dir, handle, input_video, download_route):
                 light_mode = False
-                full_video, _t = download_youtube_video(args.url, output_dir, use_cache=True)
-                if os.environ.get("SOURCE_CAP_MINUTES", "").strip():
-                    full_video = cap_source_duration(
-                        full_video, os.environ["SOURCE_CAP_MINUTES"], safety=True)
+                full_video, _t = download_youtube_video(args.url, output_dir, use_cache=True, audio_language=selected_audio)
+                full_video = cut_to_reserved(full_video, exact=exact_range or light_mode)
                 with contextlib.suppress(OSError):
                     if os.path.abspath(full_video) != os.path.abspath(input_video):
                         os.remove(input_video)
@@ -4193,15 +4233,14 @@ if __name__ == '__main__':
                 else:
                     light_windows = fetch_light_windows(
                         args.url, light_state.get("handle"), input_video, clips_data['shorts'],
-                        duration, output_dir, route=download_route)
+                        duration, output_dir, route=download_route, offset=reserved_offset())
                 if light_windows is None:
                     # Whatever went wrong, the job renders as it always did:
                     # the whole source, cut to what was reserved.
                     light_mode = False
                     full_video, _t = download_youtube_video(args.url, output_dir, use_cache=True, audio_language=selected_audio)
-                    if os.environ.get("SOURCE_CAP_MINUTES", "").strip():
-                        full_video = cap_source_duration(
-                            full_video, os.environ["SOURCE_CAP_MINUTES"], safety=True)
+                    # Match the exact source clock used to select the light-copy clips.
+                    full_video = cut_to_reserved(full_video, exact=True)
                     with contextlib.suppress(OSError):
                         if os.path.abspath(full_video) != os.path.abspath(input_video):
                             os.remove(input_video)

@@ -2809,7 +2809,8 @@ def _register_resumed(picked, *, environment=None, announce=True, on_enqueue=Non
                         and remote_worker.allowed_option(key, value)})
         partial = m.get("partial")
         _apply_source_cut(env, partial)
-        _apply_light_source(env, bool(m.get("watermark")), partial)
+        _apply_light_source(env, bool(m.get("watermark")), partial,
+                            remote_worker.source_url(m.get("cmd")))
         if m.get("source_cap_minutes"):
             env["SOURCE_CAP_MINUTES"] = str(m["source_cap_minutes"])
         else:
@@ -3520,12 +3521,55 @@ def _apply_brake_clips(job, cap=None, log=BRAKE_CLIPS_LOG):
         logs.append(log.format(n=cap))
 
 
-def _apply_light_source(env, free, partial):
+def _light_source_link(url) -> bool:
+    """A link light_source.py can fetch windows for: YouTube only."""
+    from urllib.parse import urlparse
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com",))
+
+
+# A partial job's light copy is the whole video at a seventh to a fifteenth of
+# the bytes per minute (fast-moving footage is the dear end), while the whole
+# download it replaces reads only up to the stretch's end once the video is
+# far longer (main.py's ranged fetch). Past this many times the stretch's
+# reach, that ranged fetch can be the cheaper one (measured in production: a
+# 4 h video for 20 min cost about the same either way at 12 times).
+try:
+    LIGHT_PARTIAL_MAX_RATIO = float(os.environ.get("LIGHT_PARTIAL_MAX_RATIO", "5") or 5)
+except ValueError:
+    LIGHT_PARTIAL_MAX_RATIO = 5.0
+
+
+def _light_partial_ok(partial) -> bool:
+    """Whether a partial job is cheaper with a light copy of the whole video
+    than with today's download (see ``LIGHT_PARTIAL_MAX_RATIO``)."""
+    if not partial:
+        return True
+    try:
+        total = float(partial.get("total_minutes") or 0)
+        if partial.get("end_seconds") is not None:
+            reach = float(partial["end_seconds"]) / 60.0
+        else:
+            reach = float(partial.get("processed_minutes") or 0)
+    except (TypeError, ValueError):
+        return False
+    return total > 0 and reach > 0 and total <= LIGHT_PARTIAL_MAX_RATIO * reach
+
+
+def _apply_light_source(env, free, partial, url=None):
     """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. Never a job
-    that picked a stretch of its source. A remote worker is never told (not a
-    job option): a job it renders gets the whole source as before."""
-    if free and not partial and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1":
+    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
+    too, while the light copy of the whole video is the cheaper fetch
+    (``_light_partial_ok``); and only a YouTube link: an upload
+    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
+    as a remote worker's light job (it would wait for windows nobody sends).
+    A remote worker is sent the light copy only if it asks for windows
+    (``_remote_light_source``)."""
+    if (free and _light_partial_ok(partial) and _light_source_link(url)
+            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)
@@ -5769,12 +5813,14 @@ def _remote_eligible(job_id, priority) -> bool:
     return os.path.exists(_manifest_path(job_id))
 
 
-def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=False):
+def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=False,
+                      light_windows=False):
     """Hand the next eligible queued job to the remote worker, or None.
     ``(job_id, claim)``. Loop thread only: it edits the heap.
     ``source_only``: the worker wants the source alone (it has its own card).
     ``downloads``: it fetches a video link itself (``_worker_link``).
     ``hook_recipes``: it sends hook recipes (remote_worker.adopt_recipe).
+    ``light_windows``: it asks for a light job's windows (light_source.py).
 
     Only while a job is already waiting for a GPU slot: with room on the card
     the job runs here, where it is faster."""
@@ -5813,7 +5859,8 @@ def _claim_remote_job(worker, source_only=False, downloads=False, hook_recipes=F
         job['run_started'] = time.time()
         _touch_manifest(job_id, started=True)
         claim = remote_worker.begin(job['output_dir'], worker, source_only=source_only,
-                                    downloads=downloads, hook_recipes=hook_recipes)
+                                    downloads=downloads, hook_recipes=hook_recipes,
+                                    light_windows=light_windows)
         print(f"🛰️ Job {job_id} goes to the remote worker {str(worker)[:40]!r}.")
         asyncio.create_task(run_job_wrapper(job_id))
         return job_id, claim
@@ -5853,6 +5900,15 @@ def _worker_link(output_dir, cmd, env):
     return link
 
 
+def _remote_light_source(output_dir) -> bool:
+    """A light-source job stays light on the remote worker only when the
+    worker holding it said it asks for the windows (an older build drops the
+    option and would render the light copy as the source), and while
+    ``REMOTE_LIGHT_SOURCE`` is not ``0``. Otherwise it gets the whole source."""
+    return (os.environ.get("REMOTE_LIGHT_SOURCE", "1").strip() != "0"
+            and remote_worker.light_windows(output_dir))
+
+
 async def _run_job_remote(job_id, job_data):
     """A job whose main.py runs on the remote worker. This host fetches the
     source (download and cut, ``main.py --prepare-only``) unless the worker
@@ -5870,6 +5926,10 @@ async def _run_job_remote(job_id, job_data):
     try:
         parsed = remote_worker.worker_args(cmd)
         env = dict(job_data['env'])
+        if not _remote_light_source(output_dir):
+            # A worker older than light_source.py drops the option and
+            # renders the light copy as if it were the source.
+            env.pop("LIGHT_SOURCE", None)
         if await _paid_proxy_budget_exceeded():
             env.pop("PROXY_URL", None)
         if remote_worker.source_only(output_dir):
@@ -6067,7 +6127,8 @@ async def worker_claim(request: Request):
     claimed = _claim_remote_job(str(body.get("worker") or "worker"),
                                 source_only=body.get("source_only") is True,
                                 downloads=body.get("downloads") is True,
-                                hook_recipes=body.get("hook_recipes") is True)
+                                hook_recipes=body.get("hook_recipes") is True,
+                                light_windows=body.get("light_windows") is True)
     if claimed is None:
         return JSONResponse({"job_id": None})
     return {"job_id": claimed[0], "claim": claimed[1]}
@@ -7283,7 +7344,7 @@ async def process_endpoint(
         env["WATERMARK"] = "1"
         env["CLEAN_LAZY"] = "1"
     _apply_rate_cap(env)
-    _apply_light_source(env, user_plan == "free", partial)
+    _apply_light_source(env, user_plan == "free", partial, url)
 
     # Absolute-URL base for the webhook payload: explicit env wins (the API may
     # sit behind a proxy whose forwarded headers we can't trust), else what the

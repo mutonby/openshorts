@@ -150,7 +150,7 @@ dispatch tests cover these behaviors.
 The proxy-retry tests now isolate their downloader clock rather than replacing
 the global sleep function used by subprocess timeout polling and other threads.
 
-The final comparison checkpoint passed **3,427 backend tests with 33 optional
+The final comparison checkpoint passed **3,436 backend tests with 33 optional
 skips**, including disposable PostgreSQL integration checks. The two frontend
 timeline tests, dashboard lint/build, editor asynchronous-response browser checks,
 and public/owner/native marketplace browser regressions passed. Installed-runtime
@@ -161,3 +161,14 @@ The 64-function comparison records 36 locally tested functions, eight provider-
 dependent integrations, 14 partial functions, three product differences and three
 unmeasured comparisons. Those counts describe the inspected inventory, not a
 percentage of complete parity or a guarantee against undiscovered defects.
+
+The comparison checkpoint also integrates upstream light-source changes through
+`28be61e`: only eligible YouTube links receive light mode, workers declare window
+support, and selected source stretches carry their exact offset into full-quality
+windows and fallback downloads. Conflict resolution preserves exact-range and
+WebM exports, selected audio tracks, and full sources for candidate review and
+advanced analysis. The combined source/worker/range/recovery suite passed 247
+tests before the integrated full-suite rerun.
+
+The upstream-integrated full run passed **3,436 tests with 33 optional skips**.
+Dashboard timeline tests, lint and production build also passed after the merge.
