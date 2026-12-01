@@ -26,7 +26,9 @@ export const SITE = {
 /* Profiles that let an engine resolve "OpenShorts" to one entity. The repo has
  * 769 forks carrying the same README, so the name alone is ambiguous; sameAs is
  * what disambiguates it. Add a URL here only once the profile actually exists —
- * a sameAs pointing at a 404 is worse than a short list. */
+ * a sameAs pointing at a 404 is worse than a short list. The homepage JSON-LD
+ * in index.html repeats this list by hand: keep the two identical. OpenShorts
+ * has no X/Twitter account, so none belongs here. */
 export const SAME_AS = [
   'https://github.com/mutonby/openshorts',
   // The CLI and the MCP server listing: both published by the project itself.
