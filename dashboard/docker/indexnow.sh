@@ -15,6 +15,8 @@ command -v curl >/dev/null 2>&1 || exit 0
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
     -H 'Content-Type: application/json; charset=utf-8' \
     --data-binary "@$BODY" https://api.indexnow.org/indexnow)
-  echo "[indexnow] submitted $(grep -o '"https://' "$BODY" | wc -l) URLs, HTTP $code"
+  # urlList entries only: keyLocation is an https URL too.
+  n=$(($(grep -o '"https://' "$BODY" | wc -l) - 1))
+  echo "[indexnow] submitted $n URLs, HTTP $code"
 ) >/proc/1/fd/1 2>&1 &
 exit 0

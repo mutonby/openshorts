@@ -33,14 +33,12 @@ RUN npm run build
 
 # ---- static serving (nginx) ----
 FROM nginx:alpine@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11 AS prod
-# curl for the IndexNow ping below. Before the build copy so this layer stays
-# cached across deploys.
-RUN apk add --no-cache curl
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 # IndexNow: tell Bing and the other IndexNow engines which pages changed, once
 # per container start (= once per deploy). nginx:alpine runs
-# /docker-entrypoint.d/*.sh before starting; INDEXNOW=off disables it.
+# /docker-entrypoint.d/*.sh before starting (the pinned image ships curl);
+# INDEXNOW=off disables it.
 COPY docker/indexnow.sh /docker-entrypoint.d/90-indexnow.sh
 RUN chmod +x /docker-entrypoint.d/90-indexnow.sh
 EXPOSE 80

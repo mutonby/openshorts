@@ -243,7 +243,7 @@ ${ol(picks.map(([s, label, line]) => `<strong>${link(s, label)}</strong>: ${esc(
 const GLANCE_REVISED = '2026-12-01'
 const glanceTable = (c) => `<section class="glance">
 <h2>${esc(c.name)} vs OpenShorts at a glance</h2>
-<p class="checked">${esc(c.name)} figures checked ${esc(c.checked)} on its public pricing page; OpenShorts figures are our current plans.</p>
+<p class="checked">${esc(c.name)} figures checked ${esc(monthYear(c.checked))} on its public pricing page; OpenShorts figures are our current plans.</p>
 <table>
 <thead><tr><th></th><th>OpenShorts</th><th>${esc(c.name)}</th></tr></thead>
 <tbody>

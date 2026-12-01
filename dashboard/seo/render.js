@@ -74,6 +74,9 @@ li{margin-bottom:.45rem}
 table{width:100%;border-collapse:collapse;margin:1.25rem 0 1.5rem;font-size:.9rem;
   display:block;overflow-x:auto;white-space:nowrap}
 @media(min-width:52rem){table{display:table;white-space:normal}}
+.glance table{display:table;white-space:normal;table-layout:fixed;overflow-wrap:break-word}
+.glance th:first-child{width:26%}
+@media(max-width:40rem){.glance table{font-size:.8rem}.glance th,.glance td{padding:.55rem .45rem}}
 th,td{text-align:left;padding:.7rem .9rem;border-bottom:1px solid var(--rule);vertical-align:top}
 th{font-size:.7rem;font-family:var(--mono);letter-spacing:.08em;text-transform:uppercase;
   color:var(--muted);font-weight:500}

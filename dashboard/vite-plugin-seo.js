@@ -104,7 +104,7 @@ const LLMS_EXCLUDED_PATHS = new Set([
  * too). Pages that did not change are left out: announcing the whole site on
  * every deploy is how a ping stops being trusted. */
 const INDEXNOW_KEY = '69be2e1786e348d6bad29d153a190d5d'
-const INDEXNOW_DAYS = 30
+const INDEXNOW_DAYS = 7
 const RETIRED_ON = {
   '/auto-clip': '2026-12-01',
   '/vizard-ai-video-to-text': '2026-12-01',
