@@ -76,6 +76,31 @@ def test_broll_anchor_follows_reordered_cut_and_is_removed_when_cut_away():
     assert not list(broll.active_layers([layer], [{"start": 20, "end": 22}]))
 
 
+def test_broll_anchor_replays_and_stops_at_each_source_cut():
+    anchored = {"asset_id": "x", "start": 1, "duration": 1, "offset": 0.2, "source_time": 5.5}
+    segments = [{"start": 5, "end": 5.8}, {"start": 9, "end": 9.4}, {"start": 5.4, "end": 6.2}]
+    placed = list(broll.active_layers([anchored], segments))
+    assert [(item["start"], item["duration"], item["offset"]) for item in placed] == [(0.5, 0.3, 0.2), (1.3, 0.7, 0.2)]
+    fixed = {**anchored, "source_time": None, "start": 0.5, "duration": 1}
+    assert list(broll.active_layers([fixed], segments)) == [fixed]
+
+
+def test_repeated_broll_export_matches_source_anchors_without_covering_other_cuts(media):
+    source, insert, _track = media
+    asset = broll.prepare_asset(insert, "insert.mp4", source.parent)
+    layer = {"asset_id": asset["id"], "start": 0.5, "duration": 0.8, "offset": 0, "source_time": 5.5}
+    segments = [{"start": 5, "end": 5.8}, {"start": 9, "end": 9.4}, {"start": 5.4, "end": 6.2}]
+    audio_before = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:a:0", "-f", "md5", "-"])
+    broll.render(source, list(broll.active_layers([layer], segments)))
+    audio_after = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:a:0", "-f", "md5", "-"])
+    assert audio_before == audio_after
+    for when, red in [(0.2, False), (0.65, True), (0.95, False), (1.6, True)]:
+        rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-ss", str(when), "-i", str(source),
+                                       "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        assert (rgb[0] > rgb[2] + 100) if red else (rgb[2] > rgb[0] + 100)
+    assert float(export_quality.inspect(source)["format"]["duration"]) == pytest.approx(2, abs=0.05)
+
+
 def test_editor_media_upload_persist_and_remove(media, monkeypatch, tmp_path):
     source, insert, track = media
     ident = str(uuid.uuid4())

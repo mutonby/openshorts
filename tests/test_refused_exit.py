@@ -72,7 +72,9 @@ def _download(monkeypatch, answers):
     monkeypatch.setattr(main, "yt_dlp", types.SimpleNamespace(
         YoutubeDL=_YDL, version=types.SimpleNamespace(__version__="test"),
         utils=sys.modules.get("yt_dlp.utils")))
-    monkeypatch.setattr(main.time, "sleep", slept.append)
+    # Observe downloader retry delays without replacing the global time
+    # module used by subprocess timeout polling and background threads.
+    monkeypatch.setattr(main, "time", types.SimpleNamespace(**{**vars(main.time), "sleep": slept.append}))
     return main, seen, slept
 
 

@@ -12,9 +12,21 @@ export function brollCaptionStart(segments, sourceTime) {
 
 export function brollSpans(layers, segments, total) {
     return layers.flatMap((layer, index) => {
-        const start = layer.source_time == null ? layer.start : brollCaptionStart(segments, layer.source_time);
-        if (start == null) return [];
-        const duration = roundBrollTime(Math.min(layer.duration, total - start));
-        return duration >= MIN_BROLL_DURATION ? [{ ...layer, index, start, duration }] : [];
+        if (layer.source_time == null) {
+            const start = layer.start;
+            const duration = roundBrollTime(Math.min(layer.duration, total - start));
+            return duration >= MIN_BROLL_DURATION ? [{ ...layer, index, start, duration }] : [];
+        }
+        let position = 0;
+        const occurrences = [];
+        for (const segment of segments) {
+            if (layer.source_time >= segment.start && layer.source_time < segment.end) {
+                const start = roundBrollTime(position + layer.source_time - segment.start);
+                const duration = roundBrollTime(Math.min(layer.duration, segment.end - layer.source_time, total - start));
+                if (duration >= MIN_BROLL_DURATION) occurrences.push({ ...layer, index, start, duration });
+            }
+            position += segment.end - segment.start;
+        }
+        return occurrences;
     });
 }

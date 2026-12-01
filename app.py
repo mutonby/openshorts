@@ -2766,14 +2766,14 @@ def _apply_rate_cap(env) -> None:
         env.pop("CUT_MAX_FPS", None)
 
 
-def _register_resumed(picked) -> int:
+def _register_resumed(picked, *, environment=None, announce=True, on_enqueue=None) -> int:
     """Loop part of the resume scan: a record and a heap entry per picked
     manifest. The heap orders them by submission time, whatever order the
     directory listing gave."""
     resumed = 0
     # os.environ decodes every variable on each read: one snapshot per scan,
     # then a plain-dict copy per job (800 jobs: ~290 ms of loop time -> ~10).
-    environment = dict(os.environ)
+    environment = dict(os.environ) if environment is None else environment
     for job_id, m in picked:
         if job_id in jobs:
             continue  # registered while the disk was being read
@@ -2854,11 +2854,14 @@ def _register_resumed(picked) -> int:
             _pending_deliveries.append(job_id)
             resumed += 1
             continue
-        _enqueue_job(job_id, priority)
+        if on_enqueue is None:
+            _enqueue_job(job_id, priority)
+        else:
+            on_enqueue(job_id, priority)
         if user_id is not None:
             _owner_plan_pending.add(job_id)  # raised to the owner's plan now
         resumed += 1
-    if resumed:
+    if resumed and announce:
         print(f"♻️  Re-enqueued {resumed} interrupted job(s) after restart.")
     return resumed
 
@@ -2886,9 +2889,24 @@ def _resume_interrupted_jobs() -> set:
 
 async def _resume_interrupted_jobs_async() -> set:
     """The periodic resume scan: the manifests are read (and rewritten) in a
-    worker thread, only the records and the heap are touched on the loop."""
+    worker thread; bounded registration batches yield to HTTP/status work."""
     keep, picked = await asyncio.to_thread(_resume_candidates, set(jobs), time.time())
-    _register_resumed(picked)
+    environment = dict(os.environ)
+    resumed = 0
+    pending = []
+    try:
+        for start in range(0, len(picked), 8):
+            resumed += _register_resumed(picked[start:start + 8], environment=environment,
+                announce=False, on_enqueue=lambda job_id, priority: pending.append((job_id, priority)))
+            await asyncio.sleep(0)
+    finally:
+        # Do not dispatch from a partial batch before older/higher-priority
+        # recovered jobs are visible. Preserve a cancellation made meanwhile.
+        for job_id, priority in pending:
+            if (jobs.get(job_id) or {}).get("status") == "queued":
+                _enqueue_job(job_id, priority)
+    if resumed:
+        print(f"♻️  Re-enqueued {resumed} interrupted job(s) after restart.")
     _start_pending_deliveries()
     return keep
 

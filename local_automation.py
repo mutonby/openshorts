@@ -613,7 +613,10 @@ def build_router(runner):
     @router.put("/automation/workflows/{ident}")
     async def update_workflow(ident: str, request: Request):
         require_local_admin(request)
-        changes = await request.json()
+        try:
+            changes = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Automation settings must be valid JSON.") from None
         allowed = set(Workflow.model_fields)
         if not isinstance(changes, dict) or set(changes) - allowed:
             raise HTTPException(400, "Unsupported automation settings")

@@ -157,7 +157,7 @@ def normalize_layers(layers, available):
 
 
 def active_layers(layers, segments):
-    """Trim overlays at the end of the cut and follow caption anchors through recuts."""
+    """Keep playhead placements fixed and replay source anchors within each cut."""
     total = sum(segment["end"] - segment["start"] for segment in segments)
     for layer in layers:
         start = layer["start"]
@@ -167,10 +167,11 @@ def active_layers(layers, segments):
             for segment in segments:
                 if segment["start"] <= anchor < segment["end"]:
                     start = offset + anchor - segment["start"]
-                    break
+                    duration = round(min(layer["duration"], segment["end"] - anchor), 3)
+                    if duration >= MIN_LAYER_SECONDS:
+                        yield {**layer, "start": round(start, 3), "duration": duration}
                 offset += segment["end"] - segment["start"]
-            else:
-                continue
+            continue
         duration = round(min(layer["duration"], total - start), 3)
         if duration >= MIN_LAYER_SECONDS:
             yield {**layer, "start": round(start, 3), "duration": duration}

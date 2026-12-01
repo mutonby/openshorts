@@ -191,6 +191,7 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
     overrides = transcript.get('caption_overrides') or []
     cue_starts = [cue['startMs'] for cue in overrides]
     offset = caption_offset_seconds() if apply_offset else 0.0
+    duration = max(0.0, clip_end - clip_start)
     words = []
     for word_info in flat_words:
         if word_info.get('end', 0) > clip_start and word_info.get('start', 0) < clip_end:
@@ -199,9 +200,11 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
                 continue
             word = {
                 'word': cleaned_word,
-                'start': max(0, word_info['start'] - clip_start + offset),
-                'end': max(0, word_info['end'] - clip_start + offset),
+                'start': max(0, min(duration, max(clip_start, word_info['start']) - clip_start + offset)),
+                'end': max(0, min(duration, min(clip_end, word_info['end']) - clip_start + offset)),
             }
+            if word['end'] <= word['start']:
+                continue
             start_ms = round(max(0, word_info['start'] - clip_start) * 1000)
             index = bisect_right(cue_starts, start_ms) - 1
             if index >= 0 and start_ms < overrides[index]['endMs']:
@@ -263,14 +266,9 @@ def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, ma
 
 
 def _format_vtt_time(seconds):
-    seconds = max(0.0, seconds)
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int(round((seconds - int(seconds)) * 1000))
-    if millis >= 1000:  # rounding can tip .9996 to a full second
-        secs += 1
-        millis = 0
+    total_seconds, millis = divmod(round(max(0.0, seconds) * 1000), 1000)
+    hours, remaining = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remaining, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
 

@@ -86,9 +86,13 @@ def build_router(output_dir, apply_settings):
             if name not in fields or (value is not None and (len(value) > 8192 or "\x00" in value or "\n" in value or "\r" in value)):
                 raise HTTPException(400, "Invalid provider setting")
             if name == "base_url" and value:
-                parsed = urlsplit(value)
-                if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-                    raise HTTPException(400, "Enter an HTTP endpoint without embedded credentials or query parameters.")
+                try:
+                    parsed = urlsplit(value.strip())
+                    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                            or parsed.password or parsed.query or parsed.fragment or parsed.port == 0):
+                        raise ValueError
+                except ValueError:
+                    raise HTTPException(400, "Enter an HTTP endpoint with a valid host and port, without embedded credentials or query parameters.") from None
         store = Store(output_dir())
         current = store.get("providers", provider) or {"id": provider, "values": {}}
         current["values"].update({name: value.strip() if value else None for name, value in body.values.items()})

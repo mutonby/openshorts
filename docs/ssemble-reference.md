@@ -1,5 +1,150 @@
 # Ssemble feature reference for OpenShorts
 
+## Current function-by-function comparison — 1 December 2026
+
+This checkpoint compares the creator-workflow branch, starting at `7f6ea6e`
+and including the comparison-driven fixes in the audit report, with primary Ssemble help,
+product, and API pages. It replaces historical Gap/Partial labels below when
+judging the current implementation. It is a function inventory, not an assertion
+that every possible input, network, model, device, or account has been tested.
+The [audit report](creator-workflow-audit.md) records 3,427 passing backend tests,
+33 optional skips, browser checks, real exports and image generation, dependency
+findings and installed-runtime checks at this checkpoint. Later changes must
+update their affected rows with their own regression evidence.
+
+**Local tested** means a local implementation and relevant regression/render
+coverage are identified. **Provider-dependent** means the integration exists and
+has mocked-provider coverage; authorized live delivery or settlement is still
+unverified. **Partial** means a concrete documented Ssemble subfunction is
+missing or behaves differently. **Different product** means OpenShorts offers an
+alternative rather than Ssemble's hosted service or catalog. **Not measured**
+means paired quality evidence is absent. None of these labels means perfect or
+vulnerability-free. A green test count alone is not feature parity.
+
+### Ingest, selection and layouts
+
+| Function | Ssemble reference | Current OpenShorts implementation and evidence | Status / remaining check |
+| --- | --- | --- | --- |
+| Local video upload | [Supported sources][S1] | Upload queue, validation, retained source and project IDs in `app.py`; [handover tests](../tests/test_process_handover.py), [long-name tests](../tests/test_upload_long_name.py). | **Local tested** for fixtures; malformed and unsupported files still need explicit rejection. |
+| Public/authorized video links | [Supported sources][S1], [REST create][S2] | yt-dlp plus public-URL/connect-time guards; [source tests](../tests/test_youtube_non_video_urls.py), [SSRF tests](../tests/test_ssrf_connect_guard.py). | **Provider-dependent**; not a claim that every supported site works today. |
+| Fractional source ranges | [Processing options][S3] | `source_start`/`source_end`, retained source spans, metering and exact offsets; [partial-processing tests](../tests/test_partial_processing.py). | **Local tested** including real short exports. |
+| Process an entire long source in parts | [Processing options][S3] | Channel workflows split configured batches and preserve tails; staged discovery handles long sources; [local workflow tests](../tests/test_local_workflows.py). | **Partial**: channel batching exists; the ordinary source form has no equivalent one-click multi-project toggle. |
+| Exact/original-mode export | [Processing options][S3], [REST create][S2] | `exact_range` through UI/REST/CLI/MCP bypasses moment selection; [generation controls](../tests/test_generation_controls.py), [CLI flags](../tests/test_cli_process_flags.py). | **Local tested**; OpenShorts' bounds differ from Ssemble's Original preset. |
+| Requested clip count and duration | [REST create][S2] | Self-host up to 60 requested clips and 600 seconds, with global ranking/floor logic; [clip selection](../tests/test_clip_selection.py), [clip floor](../tests/test_clip_floor.py). | **Local tested** for limits; requested count and quality-based result count are distinct. |
+| Automatic highlight ranking | [REST create][S2] | Transcript/vision/stream/chat selection, scores and titles; [candidate review](../tests/test_candidate_review.py), [hype tests](../tests/test_hype_engine.py). | **Not measured** against Ssemble on matched sources. |
+| Progress, cancel and candidate approval | [Submission][S4] | Job states, cancellation, staged review, recoverable analysis; [cancellation](../tests/test_cancellation.py), [analysis checkpoints](../tests/test_analysis_checkpoint.py). | **Local tested**; remote provider/model failure behavior depends on configured services. |
+| Choose a YouTube dubbed audio track | [Language controls][S5] | Audio discovery and `source_audio_language` across requests, cache, CLI/MCP and downloads; [source-audio tests](../tests/test_source_audio.py). | **Local tested** for contracts/offset fixtures; live track availability is provider-dependent. |
+| Force uploaded-video transcription language | [Language controls][S5] | ASR auto-detects language, with configured backends and global settings. The source form has no separate uploaded-file transcription-language override. | **Partial**; source-track selection is not an equivalent override. |
+| Translate before initial clipping | [Language controls][S5] | Caption drafts can be translated after generation without changing audio. | **Partial**: no equivalent initial-form caption-translation selector; see caption rows below. |
+| Auto/center/fit framing | [Reframe controls][S6] | Smart motion/detail, speaker, center and fit modes plus scene overrides; [reframe tests](../tests/test_reframe_endpoint.py), [wide-layout tests](../tests/test_wide_layout.py). | **Local tested** on fixtures; tracking coverage and framing quality are not equivalent by assertion. |
+| Export square/landscape/portrait | [REST create][S2] | Three output formats and saved recipe framing; [generation controls](../tests/test_generation_controls.py). | **Local tested**. True square export differs from square footage inside a portrait canvas. |
+| Square-in-portrait, background color, frame | [Reframe controls][S6] | Fit uses blur, and scene cropping is editable. No equivalent user-facing solid background/frame/square-in-portrait styling controls were identified. | **Partial**, a concrete styling difference. |
+| Move the crop horizontally | [Reframe controls][S6] | Per-scene crop overlays in `ReframeEditor.jsx`; [reframe endpoint](../tests/test_reframe_endpoint.py). | **Local tested**, with a different editing interaction. |
+| Gameplay/facecam composition | [Game mode][S7] | Facecam detection, adaptive stacks, gameplay priority, no duplicate presenter and fallbacks; [composition tests](../tests/test_composition.py), [facecam tests](../tests/test_composition.py). | **Local tested**; matched green-screen/cutout equivalence remains unmeasured. |
+| Sports ball/two-athlete framing | [Product examples][S8] | Installed class-aware detectors, bounded gaps and pair/full-picture fallback; [sports tests](../tests/test_sports_framing.py). | **Not measured** on a labelled real-footage comparison. |
+
+### Editing, captions and media
+
+| Function | Ssemble reference | Current OpenShorts implementation and evidence | Status / remaining check |
+| --- | --- | --- | --- |
+| Transcript trim/reorder and undo/redo | [Editor][S9] | Segment timeline, source/program views, editor history and saved layers; [recut tests](../tests/test_recut.py), [rerender tests](../tests/test_rerender_endpoint.py). | **Local tested**; timing follows edited order rather than the original source clock. |
+| Caption presets, colors, size and position | [Caption controls][S10] | Browser/server styles and word-timed captions; [caption presets](../tests/test_caption_presets.py), [subtitles](../tests/test_subtitles.py). | **Local tested**; preset artwork/catalog is OpenShorts' own. |
+| Save and reuse caption styles | [Caption controls][S10] | Named browser/account styles, reapplied to selected clips; [style reapply](../tests/test_caption_style_reapply.py). | **Local tested**; the follow-up browser audit also covers account isolation. |
+| Correct individual words and cue times | [Caption controls][S10] | Word text/start/end editing; [caption controls](../tests/test_caption_controls.py). | **Local tested**, including preservation through recuts/restyling. |
+| Words per caption and punctuation | [Caption controls][S10] | Grouping limits and punctuation controls in browser/server renderers; [caption presets](../tests/test_caption_presets.py). | **Local tested**. |
+| Hide all captions | [Caption controls][S10] | Caption toggles, regeneration/removal and clean editable sources; [caption style reapply](../tests/test_caption_style_reapply.py). | **Local tested**. |
+| Hide/move one caption group | [Caption controls][S10] | Per-group hidden state and vertical override; [caption controls](../tests/test_caption_controls.py). | **Local tested** in browser/ASS and edited timelines. |
+| Download SRT and copy plain text | [Caption export][S11] | Saved words/overrides, edited timeline and intro offsets; [caption export](../tests/test_caption_export.py), [bumper clocks](../tests/test_caption_bumpers.py). | **Local tested**. |
+| Translated captions, original audio | [Language controls][S5] | Translate editable drafts, burn after approval, cancel stale requests; [translation tests](../tests/test_caption_translation.py). | **Local tested** for protocol/audio preservation; translation accuracy is model-dependent. |
+| Voice dubbing | [Product examples][S8] | Existing ElevenLabs route with its own provider and language settings; [translate tests](../tests/test_translate.py). | **Provider-dependent**; local template speech is not general source-video dubbing. |
+| Hook style, timing and CTA | [Custom hooks][S12], [Editor][S9] | Shape, font, colors, case, outline, corners, opening/closing timing; [hook tests](../tests/test_hook_designs.py), [CTA tests](../tests/test_clip_text_cta.py). | **Local tested**. |
+| Saved hook design in generation/automation | [Custom hooks][S12] | Portable validated designs reach generation, recuts and workflow options; [hook tests](../tests/test_hook_designs.py). | **Local tested**; account-change browser checks prevent private style leakage. |
+| Outro text/handle/duration/chime | [End cards][S13] | Separate 1–3 second delivery tail, body-clock editing and one-card retention; [end cards](../tests/test_endcard.py). | **Local tested**, including real exports and later edits. |
+| Uploaded still/animated outro artwork | [End cards][S13] | Editor and reusable generation/automation artwork copied into projects; [generation artwork](../tests/test_generation_artwork.py). | **Local tested**; artwork jobs render locally rather than silently omitting worker inputs. |
+| Automatic language/platform outro wording | [End cards][S13] | Explicit user text/handle; empty text falls back to a fixed message. | **Partial**: no equivalent language-aware default or channel-handle prefill. |
+| Main-picture color looks | [Filters][S14] | Removable original/vivid/warm/cool/cinematic/monochrome before overlays; [look tests](../tests/test_generation_looks.py). | **Local tested**; Cinematic is not a measured recreation of Ssemble's Vintage look. |
+| Upload/place B-roll at a word/playhead | [Editor][S9] | Uploaded/imported clips, in-point, start, duration and source anchors; [B-roll tests](../tests/test_editor_media.py). | **Local tested**, preserving source audio through edits. |
+| Stock B-roll search/import | [Editor][S9] | Explicit CC0 Commons plus optional Pexels, attribution and bounded downloads; [stock-media tests](../tests/test_stock_media.py). | **Provider-dependent** for Pexels; CC0 import was exercised live. |
+| Film/actor/scene search catalog | [Editor][S9] | No equivalent licensed movie/actor/scene catalog is bundled. | **Different product**; uploaded/CC0/Pexels media does not confer those catalog rights. |
+| Loop a secondary bottom video | [Editor][S9] | Uploaded/imported muted lower panel with original upper audio; [bottom-video tests](../tests/test_bottom_video.py). | **Local tested** for geometry, looping, clocks and persistence. |
+| Music upload, volume, in-point and ducking | [Editor][S9] | Loop/mix with source audio; [music tests](../tests/test_editor_media.py). | **Local tested** with real media mixtures. |
+| Original music/intro/loop discovery | [REST catalogs][S15] | Nine original assets, preview and editor import; [media-library tests](../tests/test_media_library.py). | **Different product**: equivalent asset roles, not Ssemble's catalog size/content. |
+| Sound cues and transitions | [Editor][S9] | Built-in/uploaded sounds, word/playhead anchors, dips/wipes/effects; [cue tests](../tests/test_cue_effects.py). | **Local tested**, with OpenShorts' own transition catalog. |
+| Reopen, restore, delete and retention | [Project deletion][S16] | Current server files, saved editor state, project-level deletion and configurable retention; [recovery](../tests/test_local_recovery.py), [deletion](../tests/test_project_deletion.py). | **Local tested**; OpenShorts self-host keeps projects by default instead of copying Ssemble's expiry policy. |
+
+### Publishing, automation, accounts and rewards
+
+| Function | Ssemble reference | Current OpenShorts implementation and evidence | Status / remaining check |
+| --- | --- | --- | --- |
+| Connect/post to social accounts | [Calendar][S17] | Upload-Post profiles, nine platform choices including X; [social-platform tests](../tests/test_social_platforms.py), [tenant isolation](../tests/test_social_tenant_isolation.py). | **Provider-dependent**; external scopes, reauthorization and delivery require test accounts. |
+| Immediate/scheduled/batch posting | [Calendar][S17] | Result actions and weekly scheduling with explicit time zone; [social isolation](../tests/test_social_tenant_isolation.py), [Pinterest](../tests/test_pinterest_publishing.py). | **Provider-dependent**; no real social posts were used for the audit. |
+| Scheduled post calendar, move and cancel | [Calendar][S17] | Calendar lists pending posts, changes time and cancels owner-checked requests; `ContentCalendar.jsx` and social routes. | **Provider-dependent**, with mocked API/browser coverage. |
+| Edit scheduled caption/description/privacy | [Scheduled edits][S18] | `SocialRescheduleRequest` accepts only `scheduled_date`. | **Partial**: scheduled title/caption/YouTube privacy editing is not implemented at this checkpoint. |
+| Update an already scheduled video's media | [Scheduled edits][S18] | Files are uploaded to the provider during scheduling; later local recompiles are separate files. | **Partial**: latest-local-clip delivery is not guaranteed for an existing provider schedule. |
+| Suggested best posting slots | [Suggested slots][S19] | Users choose explicit dates/hours/time zones. | **Partial**: no equivalent ranked best/good/okay calendar suggestions were identified. |
+| Post statuses and analytics | [Calendar][S17], [REST post list][S20] | Provider status, engagement, per-post analytics and explicit uncertain states; [social metrics](../tests/test_social_metrics.py). | **Provider-dependent**; view totals are not certified organic views. |
+| Save source credit in post metadata | [Clip settings][S21] | Explicit project/Autopilot attribution reaches new manual/scheduled posts; social route fixtures. | **Local tested** for payloads; changing a setting does not rewrite all existing provider schedules. |
+| Channel watch, checks and score floor | [Clip settings][S21] | Multiple authorized YouTube/Twitch/Kick workflows, intervals, baselines, batches, manual checks and score gates; [local workflows](../tests/test_local_workflows.py). | **Local tested** for durable scheduling; actual source/provider availability is external. |
+| Weekly multiple time slots and spillover | [Automation schedules][S22] | A daily publish hour, time zone and per-clip day offset are supported. | **Partial**: no weekly slot-set/60-day overflow scheduler at this checkpoint. |
+| Pause/edit/delete automation and deduplicate | [Clip settings][S21] | Transactional claims, revisions, worker lease and handover guards; [local recovery](../tests/test_local_recovery.py). | **Local tested**; uncertain external writes require reconciliation rather than automatic replay. |
+| Text-driven AI template generation | [AI templates][S23] | Five local script/speech/image workflows, preview, edited drafts, scene count/language, approval and real exports; [local generation](../tests/test_local_generation.py). | **Local tested**; no equivalence claim for Ssemble's proprietary templates or models. |
+| Uploaded product/photo input to templates | [Template automation][S24] | Local photo-story generates images from prompts. Existing provider-backed UGC is separate. | **Partial**: local template queues have no uploaded-product-image input equivalent. |
+| Repeated generation and publishing queue | [Template automation][S24] | Exclude prior titles, edit/reorder/approve/cancel, schedule and recover; [local recovery](../tests/test_local_recovery.py). | **Local tested** for queue behavior; social publishing remains provider-dependent. |
+| REST create/status/results/delete/catalogs | [REST API][S15] | Job submission/status/results, project deletion, caption/media catalogs and owner-scoped media; [API access](architecture/agent-access.md). | **Local tested**; schemas/quotas/pagination differ, rather than reproducing Ssemble's API. |
+| MCP transports and workflow callbacks | [MCP][S25] | HTTP/stdio, scoped cloud access, uploads, generation/edit tools and webhooks; [MCP stdio](../tests/test_mcp_stdio.py), [OAuth scopes](../tests/test_oauth_scopes.py). | **Partial**: no dedicated catalog-discovery or project-deletion MCP tools at this checkpoint, although REST paths exist. |
+| Subscription/credits/account removal | [Account controls][S26] | Cloud plans/minutes/invoices/account erasure; self-host has private local settings and its own costs; [account erasure](../tests/test_account_erasure.py). | **Different product**: Ssemble clipping-credit and OpenShorts minute/BYOK models differ intentionally. |
+| Optional email-code second factor | [Two-step sign-in][S27] | Existing cloud/password/OAuth and creator scrypt-cookie auth; no matching configurable second-factor flow identified. | **Partial**, distinct from ordinary login CSRF/session hardening. |
+| Country campaign and expiry email preferences | [Email preferences][S28] | Existing cloud completion/lifecycle mail; local creator portal has no equivalent preference panel/country-alert service. | **Partial**; keeping local projects by default also changes expiry notification needs. |
+| Creator portal and source-bound campaign clips | [Campaign rules][S29] | Isolated creator accounts, funding/source/rights/disclaimer binding, included clip claims and native publishing; [campaign rewards](../tests/test_local_campaign_rewards.py). | **Local tested** with provider mocks; the public network and real campaigns are not supplied by the code. |
+| Organic view eligibility and earning thresholds | [Reward tracking][S30] | Totals observed separately from reviewed organic counts; configurable minima, windows, holds and caps; [reward tests](../tests/test_local_campaign_rewards.py). | **Partial**: owner review is required; current provider totals cannot automatically certify organic eligibility. |
+| Funding, Connect onboarding and transfers | [Reward tracking][S30] | Verified Checkout/charges, account binding, exact quotes, optional auto transfers, disputes/refunds/reversals and reconciliation; [payment tests](../tests/test_public_marketplace.py). | **Provider-dependent**; no real funds or bank settlement were exercised. |
+| Selection/framing/caption/voice quality and speed | [Product claims][S8] | Local models and algorithms operate, but matched blind comparisons have not been completed. | **Not measured**; feature availability and passing regressions do not establish better or equal output quality. |
+
+### Concrete remaining differences at this checkpoint
+
+The main non-equivalences are background/frame/square-in-portrait styling,
+initial uploaded-file language and caption-translation controls, weekly automation
+slot sets, editable/dynamic already-scheduled delivery, suggested best times,
+input photos in local templates, automatic outro copy, dedicated media/deletion
+MCP tools, configurable two-step verification and notification preferences,
+a licensed movie catalog, and automatic organic-view qualification. Provider
+accounts, marketplace reach, bank settlement, every-site ingestion, and paired
+quality results remain external or unverified. These differences cannot be
+honestly collapsed into a zero-gap percentage.
+
+[S1]: https://help.ssemble.com/docs/make-clips/supported-video-sources-for-ai-clipping
+[S2]: https://www.ssemble.com/docs/endpoints/create-short
+[S3]: https://help.ssemble.com/docs/make-clips/custom-options
+[S4]: https://help.ssemble.com/docs/make-clips/how-to-submit-your-video
+[S5]: https://help.ssemble.com/docs/make-clips/supported-languages
+[S6]: https://help.ssemble.com/docs/make-clips/how-to-reframe-a-clip-show-the-whole-video-or-move-the-crop
+[S7]: https://help.ssemble.com/docs/getting-started/game-mode-split-screen-clips-for-gaming-streams
+[S8]: https://www.ssemble.com/
+[S9]: https://help.ssemble.com/docs/make-clips/advanced-editing-features
+[S10]: https://help.ssemble.com/docs/make-clips/how-to-edit-caption
+[S11]: https://help.ssemble.com/docs/make-clips/how-to-download-or-copy-entire-captions
+[S12]: https://help.ssemble.com/docs/make-clips/custom-hook-title-style
+[S13]: https://help.ssemble.com/docs/make-clips/end-screen-outro-please-subscribe-card
+[S14]: https://help.ssemble.com/docs/make-clips/color-filters
+[S15]: https://www.ssemble.com/docs
+[S16]: https://help.ssemble.com/docs/make-clips/how-to-delete-clips
+[S17]: https://help.ssemble.com/docs/publish-clips/calendar
+[S18]: https://help.ssemble.com/docs/publish-clips/how-to-edit-or-cancel-scheduled-posts
+[S19]: https://help.ssemble.com/docs/publish-clips/the-best-times-to-post-on-social-media-with-ssemble
+[S20]: https://www.ssemble.com/docs/endpoints/list-posts
+[S21]: https://help.ssemble.com/docs/automations/choosing-the-right-clip-settings
+[S22]: https://help.ssemble.com/docs/automations/setting-up-your-posting-schedule
+[S23]: https://help.ssemble.com/docs/ai-templates/what-are-ai-templates-in-ssemble
+[S24]: https://help.ssemble.com/docs/ai-templates/ai-templates-automation
+[S25]: https://www.ssemble.com/mcp
+[S26]: https://help.ssemble.com/docs/account/manage-account
+[S27]: https://help.ssemble.com/docs/account/two-step-verification
+[S28]: https://help.ssemble.com/docs/account/how-to-manage-email-notifications
+[S29]: https://help.ssemble.com/docs/monetization/how-clip-rewards-campaigns-work
+[S30]: https://help.ssemble.com/docs/monetization/how-clip-rewards-campaigns-track-and-pay-clips
+
+## Historical baseline — 25 November 2026
+
 Public product snapshot reviewed on 25 November 2026, compared with OpenShorts commit `937d75b` on the framing branch. The baseline includes core clipping, stream composition, publishing, and agent workflows. At that revision, the largest gaps concerned repeatable editor controls, channel-specific scheduling, and the campaign marketplace.
 
 **Present** means an implementation path exists in that commit. **Partial** means a related path exists or needs broader coverage. **Gap** means the equivalent product capability was not identified in the reviewed paths. The verification column describes observable behavior for an OpenShorts implementation or provider integration.
@@ -83,7 +228,7 @@ The tables below preserve the initial baseline. The later local-work sections an
 | Project deletion | The dashboard and `DELETE /api/projects/{job_id}` remove a completed project's local files and, for managed projects, its archived objects and records after an ownership check. A failed managed deletion can be retried. [Deletion dialog](../dashboard/src/components/DeleteProjectDialog.jsx) · [Managed project deletion](../cloud/project_deletion.py) | Tests cover local removal, ownership, active rendering, failed object deletion, and prevention of restore from a stale project record. Verify one complete purge with test storage. [Deletion tests](../tests/test_project_deletion.py) |
 | Campaign export check | The result card checks the loaded video's aspect ratio and duration against campaign requirements, checks the draft caption for required wording and hashtags, and prompts for manual checks of source, logo, and originality. [Campaign checklist](../dashboard/src/components/CampaignChecklist.jsx) | Verify that a matching rendered video and caption unlock the checked download and that a changed export is rechecked. |
 
-Remaining gaps include clip-creation presets for saved hook designs and channel-automation presets for saved hook designs and end cards, per-caption visibility and placement, a stock music and meme-intro catalog, uploaded cue sounds, more transition types, public-channel URL scheduling, generated-template automation, and the funded rewards marketplace. Live provider deliveries and comparative framing and selection quality still need authorized accounts and matched footage.
+Historical note: the gaps in this paragraph described the earlier editor-only checkpoint. Later implementation addressed many of them; use the current matrix above for the present comparison. Live provider deliveries and comparative framing and selection quality remain separate verification work.
 
 ## Dependencies for verification
 

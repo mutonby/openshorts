@@ -304,10 +304,10 @@ export default function LocalMarketplaceTab({ onSettings }) {
                                     {activeSubmissions.length === 0 && <p className="p-4 text-sm text-muted">No submitted posts.</p>}
                                     {activeSubmissions.map((submission) => (
                                         <MarketplaceSubmissionReview key={submission.id} submission={submission} busy={busy}
-                                            canRecordMetrics={capabilities.manual_metrics === true}
-                                            canRecordReceipt={capabilities.manual_settlement === true && !selected.reward_policy}
-                                            canTransfer={capabilities.transfers === true && fundingCurrencyAllowed && !selected.reward_policy}
-                                            nativeReward={Boolean(selected.reward_policy)}
+                                            canRecordMetrics={capabilities.manual_metrics === true && !submission.native && !submission.tracked_post_id}
+                                            canRecordReceipt={capabilities.manual_settlement === true && !submission.native && !submission.tracked_post_id}
+                                            canTransfer={capabilities.transfers === true && fundingCurrencyAllowed && !submission.native && !submission.tracked_post_id}
+                                            nativeReward={Boolean(submission.native || submission.tracked_post_id)}
                                             payout={activePayouts.find((entry) => entry.submission_id === submission.id && entry.method === 'stripe_connect')}
                                             earning={activeEarnings.find((entry) => entry.submission_id === submission.id)}
                                             onUpdate={update} formatMoney={money} />

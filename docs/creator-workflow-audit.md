@@ -103,3 +103,61 @@ penetration test, or establish Ssemble output-quality parity. Live provider
 acceptance, payment settlement, GPU-only checks, and skipped optional tests remain
 outside the verified results. GitHub's fork-workflow approval is controlled by
 the original repository's maintainers.
+
+
+## Current Ssemble function comparison and regressions
+
+The [current function matrix](ssemble-reference.md) separates implemented and
+locally tested operations, provider-dependent integrations, concrete missing
+subfunctions, product/catalog differences, and unmeasured quality. Historical
+baseline labels remain below it for review history. The comparison uses current
+primary Ssemble help and API documentation rather than assuming that similar
+feature names prove identical behavior.
+
+The comparison-driven checks reproduced and corrected these defects:
+
+- Word-anchored B-roll now replays in every repeated source cut and stops at that
+  cut's boundary. Playhead placements retain their output-clock behavior. The
+  browser's placement projection matches the exported picture; real FFmpeg tests
+  check the repeated inserts, intervening footage and unchanged audio.
+- Subtitle word timing is clamped to the selected clip after sync offsets, and
+  WebVTT rounding carries correctly into the next minute/hour.
+- Delayed artwork uploads preserve the newest end-card text, do not re-enable a
+  card the user turned off, and cannot update a closed or different editor.
+- A completed reframe response cannot update or close a later clip's editor.
+- Invalid provider URL syntax/ports and malformed workflow/campaign JSON return
+  client errors without changing saved credentials or workflow state.
+- A hidden manual campaign cannot become a public payment campaign with an
+  unsupported currency through a status-only update.
+- Generic manual metrics cannot diverge from native tracked-post observations.
+  Native submissions use their tracking review controls; manual partner rows
+  keep their own manual settlement and transfer controls.
+
+New JavaScript timeline tests run in CI alongside lint/build. The isolated
+browser regression covers delayed uploads and reframe responses, and the
+marketplace browser scenario checks the native metrics control boundary. These
+checks establish the reproduced fixes, not perfection across every input or
+provider. The product differences and legacy dependency findings remain explicit.
+
+
+The full comparison run also exposed a resume-scan responsiveness regression:
+registering hundreds of interrupted jobs in one event-loop batch could delay
+status and health responses. Registration now shares one environment snapshot
+and yields between bounded batches while retaining per-job duplicate checks,
+queue order and reservation IDs. Dispatch waits for the whole recovery batch and
+respects cancellations made during registration. Slow-registration and atomic
+dispatch tests cover these behaviors.
+The proxy-retry tests now isolate their downloader clock rather than replacing
+the global sleep function used by subprocess timeout polling and other threads.
+
+The final comparison checkpoint passed **3,427 backend tests with 33 optional
+skips**, including disposable PostgreSQL integration checks. The two frontend
+timeline tests, dashboard lint/build, editor asynchronous-response browser checks,
+and public/owner/native marketplace browser regressions passed. Installed-runtime
+checks verified a real FFmpeg export, ranged playback, project restoration and
+Chromium rendering. Fresh audits of all three JavaScript dependency trees reported
+zero known advisories; the legacy Python compatibility findings above remain.
+The 64-function comparison records 36 locally tested functions, eight provider-
+dependent integrations, 14 partial functions, three product differences and three
+unmeasured comparisons. Those counts describe the inspected inventory, not a
+percentage of complete parity or a guarantee against undiscovered defects.

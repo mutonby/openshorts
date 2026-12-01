@@ -175,7 +175,10 @@ def build_router(output_dir):
     @router.patch("/campaigns/{ident}")
     async def campaign_status(ident: str, request: Request):
         require_local_admin(request)
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Campaign settings must be valid JSON.") from None
         if (not isinstance(body, dict) or not body or set(body) - {"status", "public"}
                 or ("status" in body and body["status"] not in ("open", "closed"))
                 or ("public" in body and type(body["public"]) is not bool)):
@@ -184,6 +187,10 @@ def build_router(output_dir):
             value = Store.read(connection, "campaigns", ident)
             if value is None:
                 raise HTTPException(404, "Campaign not found")
+            if body.get("public") is True:
+                from local_marketplace_payments import FUNDING_CURRENCIES
+                if value["currency"] not in FUNDING_CURRENCIES:
+                    raise HTTPException(400, "Public payment campaigns need a supported two-decimal currency.")
             value.update(body)
             Store.write(connection, "campaigns", ident, value)
         return value
@@ -262,6 +269,8 @@ def build_router(output_dir):
             value = Store.read(connection, "submissions", ident)
             if value is None:
                 raise HTTPException(404, "Submission not found")
+            if value.get("native") or value.get("tracked_post_id"):
+                raise HTTPException(409, "Native post metrics must be recorded through their tracked observation workflow.")
             entry = {"id": uuid.uuid4().hex, "submission_id": ident, **body.model_dump(mode="json"),
                      "method": "operator_recorded", "recorded_at": now()}
             Store.write(connection, "view_observations", entry["id"], entry)

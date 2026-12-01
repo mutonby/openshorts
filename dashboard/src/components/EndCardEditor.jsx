@@ -1,29 +1,47 @@
-import { useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
 
 const DEFAULT = { text: 'Follow for more', handle: '', duration: 2, sound: 'chime', asset_id: null };
 
-export default function EndCardEditor({ jobId, clipIndex, value, onChange, assets, setAssets, disabled, preview, hasSavedCard }) {
+export default function EndCardEditor(props) {
+    return <EndCardSession key={`${props.jobId}:${props.clipIndex}`} {...props} />;
+}
+
+function EndCardSession({ jobId, clipIndex, value, onChange, assets, setAssets, disabled, preview, hasSavedCard }) {
     const [uploading, setUploading] = useState(false);
     const [error, setError] = useState('');
     const input = useRef(null);
+    const active = useRef(false);
+    const pending = useRef(false);
+    const latestValue = useRef(value);
+    useLayoutEffect(() => { latestValue.current = value; }, [value]);
+    useEffect(() => {
+        active.current = true;
+        return () => { active.current = false; };
+    }, []);
     const selected = assets.find((item) => item.id === value?.asset_id);
     const upload = async (event) => {
         const file = event.target.files?.[0];
         event.target.value = '';
-        if (!file) return;
+        if (!file || disabled || pending.current) return;
         if (file.size > 10 * 1024 * 1024) { setError('Choose an image up to 10 MB.'); return; }
         setUploading(true);
+        pending.current = true;
         setError('');
         try {
             const form = new FormData();
             form.set('file', file);
             const asset = await apiJson(`/api/clip/${jobId}/${clipIndex}/endcard/assets`, { method: 'POST', body: form });
+            if (!active.current) return;
             setAssets((previous) => [...previous, asset]);
-            onChange({ ...value, asset_id: asset.id });
-        } catch (failure) { setError(failure.detail || 'Could not upload this image.'); }
-        finally { setUploading(false); }
+            if (latestValue.current) onChange({ ...latestValue.current, asset_id: asset.id });
+        } catch (failure) {
+            if (active.current) setError(failure.detail || 'Could not upload this image.');
+        } finally {
+            pending.current = false;
+            if (active.current) setUploading(false);
+        }
     };
     return (
         <section className="border-t border-rule pt-3 space-y-2 text-xs text-ink2" aria-label="End card">
