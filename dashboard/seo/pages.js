@@ -754,81 +754,6 @@ ${faqBlock([
   ],
 })
 
-const openSourceClipper = () => ({
-  path: '/open-source-video-clipper',
-  title: 'Open Source Video Clipper, Self-Hosted (Docker) | OpenShorts',
-  description:
-    'An MIT-licensed open source video clipper you self-host with Docker: AI moment detection, face-tracked 9:16 reframing and word-level subtitles.',
-  h1: 'An open source video clipper you can self-host',
-  breadcrumb: [{ name: 'Open source video clipper' }],
-  updated: REVISED,
-  lede: `OpenShorts is the open source AI clip generator: it makes video clips with AI from long videos, MIT-licensed and free to self-host with Docker (no watermark, no cap), or hosted from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes. It is the open source alternative to Opus Clip, Klap and Vizard.`,
-  tldr: [
-    'OpenShorts is an MIT-licensed video clipper that runs entirely on your own hardware via Docker Compose. Source video never leaves the machine.',
-    'The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe, YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.',
-    'It is the only open source tool in this category. Opus Clip, Klap, Vizard and Submagic are all closed-source cloud services.',
-  ],
-  body: `
-<h2>Why self-host a video clipper at all?</h2>
-<p>Three reasons come up repeatedly. The first is that unreleased footage,
-client work and internal recordings should not be uploaded to a third party
-whose retention policy you have not read. The second is cost at volume: a
-per-minute cloud tool gets expensive quickly if you process long recordings
-every week, whereas self-hosting costs electricity. The third is that the output
-is opinionated, and if you disagree with how it reframes or where it cuts, having
-the source means you can change it rather than file a feature request.</p>
-
-<h2>What is in the pipeline?</h2>
-${PIPELINE_STEPS.map((s) => `<h3>${esc(s.title)}</h3><p>${esc(s.body)}</p>`).join('')}
-
-<h2>What does it run on?</h2>
-<p>Docker Compose brings up the FastAPI backend and the React dashboard together.
-The realistic floor is 8GB of RAM and a modern multi-core CPU; an NVIDIA GPU is
-optional and takes an 8-minute video from roughly 5 to 8 minutes of processing
-down to about 50 seconds. Linux, macOS and Windows via WSL2 are all supported.
-Concurrency is controlled by a semaphore configured with MAX_CONCURRENT_JOBS.</p>
-
-<h2>What is the licence?</h2>
-<p>MIT for the core application, which means you can use it commercially, modify
-it and redistribute it. The <code>cloud/</code> directory, which contains
-billing, managed keys and the hosted-service infrastructure, is carved out under
-a separate commercial licence and is not needed to self-host.</p>
-
-<h2>How does it compare to the closed-source tools?</h2>
-<p>OpenShorts is the only open source option in this category. As of October 2026,
-the cheapest paid plans are Submagic at $12/month and Klap at $14/month (both
-billed yearly), Vizard at $14.50/month yearly or $29 monthly, and Opus Clip at
-$15/month, and none of them can be self-hosted or audited. The
-trade-off is real in both directions: they ship more caption presets and require
-no setup, and you cannot read a line of what they do with your video.</p>
-
-${faqBlock([
-  {
-    q: 'Is there an open source alternative to Opus Clip?',
-    a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, and covers the same core job: AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only, starting at $15/month.',
-  },
-  {
-    q: 'Can I run it without sending video to any third party?',
-    a: 'Transcription, scene detection, reframing and encoding all run locally. Moment scoring calls the Google Gemini API, which receives the transcript rather than the video file. Dubbing and AI UGC generation are optional and call ElevenLabs and fal.ai respectively; leave them off and nothing but transcript text leaves the machine.',
-  },
-  {
-    q: 'What licence is OpenShorts released under?',
-    a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
-  },
-])}
-`,
-  faq: [
-    {
-      q: 'Is there an open source alternative to Opus Clip?',
-      a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, covering AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only.',
-    },
-    {
-      q: 'What licence is OpenShorts released under?',
-      a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
-    },
-  ],
-})
-
 const howItWorks = () => ({
   path: '/how-openshorts-works',
   title: 'OpenShorts: How It Works, From Long Video to 9:16 Clips',
@@ -3318,9 +3243,8 @@ const RELATED = {
   '/opus-ai': ['/opus-clip-pricing', '/alternatives/opus-clip', '/alternatives'],
   '/vizard-ai': ['/alternatives/vizard', '/youtube-transcript-generator', '/alternatives'],
   '/alternativas': ['/alternatives', '/alternatives/opus-clip', '/opus-clip-pricing'],
-  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/open-source-video-clipper', '/alternatives/opus-clip', '/tools'],
-  '/open-source-video-clipper': ['/self-hosted-ai-clip-maker', '/how-openshorts-works', '/open-source-ai-video-generator', '/free-ai-clip-generator'],
-  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/open-source-video-clipper', '/how-openshorts-works', '/free-ai-clip-generator'],
+  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/alternatives/opus-clip', '/tools'],
+  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/self-hosted-ai-clip-maker', '/how-openshorts-works', '/free-ai-clip-generator'],
   '/how-openshorts-works': ['/auto-reframe', '/podcast-to-shorts', '/gta-5-clips', '/youtube-to-shorts-converter'],
   '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works'],
   '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube'],
@@ -3350,7 +3274,6 @@ export function buildPages() {
     vizardAi(),
     alternativasIndex(),
     freeClipGenerator(),
-    openSourceClipper(),
     openSourceVideoGenerator(),
     howItWorks(),
     gtaClips(),
@@ -3395,7 +3318,6 @@ export function relatedFor(page, all) {
     '/alternatives/vizard': 'When to leave Vizard, when to stay, and how to move.',
     '/alternatives/submagic': 'Submagic reviewed: captions-first, Magic Clips, no free plan.',
     '/free-ai-clip-generator': 'What free means, and where no watermark is actually true.',
-    '/open-source-video-clipper': 'Self-hosting with Docker, and the MIT licence carve-out.',
     '/open-source-ai-video-generator': 'Text-to-video or clips from your footage: which you want.',
     '/how-openshorts-works': 'The full pipeline, stage by stage.',
     '/gta-5-clips': 'Stream VODs, webcam inset kept, no per-minute meter.',

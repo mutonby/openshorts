@@ -56,7 +56,6 @@ const LLMS_KEY_PATHS = [
   '/alternatives',
   '/alternatives/opus-clip',
   '/free-ai-clip-generator',
-  '/open-source-video-clipper',
   '/self-hosted-ai-clip-maker',
   '/free-ai-clipping-tools-compared',
   '/opusclip-vs-vizard',
@@ -94,6 +93,7 @@ const LLMS_EXCLUDED_PATHS = new Set([
   '/auto-clip',
   '/vizard-ai-video-to-text',
   '/submagic-reviews',
+  '/open-source-video-clipper',
 ])
 
 /* IndexNow (Bing, Yandex, Seznam, Naver...). The key file is
@@ -109,6 +109,7 @@ const RETIRED_ON = {
   '/auto-clip': '2026-12-01',
   '/vizard-ai-video-to-text': '2026-12-01',
   '/submagic-reviews': '2026-12-01',
+  '/open-source-video-clipper': '2026-12-01',
 }
 
 const indexNowJson = (pages, today = new Date()) => {

@@ -414,7 +414,6 @@ const FOOTER_COLUMNS = [
     ['/how-to/best-time-to-post-youtube-shorts', 'Best time to post YouTube Shorts'],
     ['/how-openshorts-works', 'How it works'],
     ['/self-hosted-ai-clip-maker', 'Self-hosted AI clip maker'],
-    ['/open-source-video-clipper', 'Open source video clipper'],
     ['/mcp', 'MCP server and API'],
     ['/automate-shorts-api', 'Automate shorts with the API'],
     ['/n8n-youtube-shorts-automation', 'n8n YouTube Shorts automation'],

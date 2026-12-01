@@ -128,8 +128,8 @@ const selfHosted = () => {
       'Self-host OpenShorts, the open source Opus Clip alternative: requirements, Docker quick start, your own keys, privacy, and the real cost vs per-minute credits.',
     h1: 'A self-hosted AI clip maker: requirements, setup and what it really costs',
     breadcrumb: [
-      { name: 'Open source video clipper', path: '/open-source-video-clipper' },
-      { name: 'Self-hosting guide' },
+      { name: 'Guides', path: '/how-to' },
+      { name: 'Self-hosted AI clip maker' },
     ],
     published: PUBLISHED,
     updated: '2026-12-01',
@@ -155,8 +155,8 @@ const selfHosted = () => {
     body: `
 <p>This page is the practical half of self-hosting: what you need, the commands,
 what it costs to run and what you give up. For the licence and the case for
-open source clipping in general, see <a href="/open-source-video-clipper">the open
-source video clipper</a>; if you are not sure a clipper is what you want rather
+open source clipping in general, see <a href="#open-source-video-clipper">the open
+source video clipper</a> section below; if you are not sure a clipper is what you want rather
 than a text-to-video model, start with <a href="/open-source-ai-video-generator">the
 open source AI video generator</a> page.</p>
 
@@ -363,7 +363,7 @@ ${sources([
         offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
       },
     ],
-    related: ['/open-source-video-clipper', '/how-to', '/mcp'],
+    related: ['/how-openshorts-works', '/how-to', '/mcp'],
   }
 }
 
