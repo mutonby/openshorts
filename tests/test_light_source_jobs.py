@@ -302,9 +302,11 @@ def test_only_a_free_youtube_link_runs_light(monkeypatch):
     assert not light(url="https://notyoutube.com/watch?v=x")
     assert not light(free=False)
     # A partial job, while the light copy of the whole video is the cheaper
-    # fetch: up to 15 times the minutes read up to the stretch's end.
+    # fetch: up to 5 times the minutes read up to the stretch's end.
+    monkeypatch.setattr(app_module, "LIGHT_PARTIAL_MAX_RATIO", 5.0)
     assert light(partial={"processed_minutes": 20, "total_minutes": 63})
-    assert light(partial={"processed_minutes": 20, "total_minutes": 300})
+    assert light(partial={"processed_minutes": 20, "total_minutes": 100})
+    assert not light(partial={"processed_minutes": 20, "total_minutes": 240})
     assert not light(partial={"processed_minutes": 4, "total_minutes": 585})
     assert light(partial={"processed_minutes": 4, "total_minutes": 585, "chosen": True,
                           "start_seconds": 34800.0, "end_seconds": 35040.0})

@@ -3343,11 +3343,16 @@ def _light_source_link(url) -> bool:
     return host in ("youtube.com", "youtu.be") or host.endswith((".youtube.com",))
 
 
-# A partial job's light copy is the whole video at about a twentieth of the
-# bytes per minute, while the whole download it replaces reads only up to the
-# stretch's end once the video is far longer (main.py's ranged fetch). Past
-# this many times the stretch's reach, that ranged fetch is the cheaper one.
-LIGHT_PARTIAL_MAX_RATIO = 15.0
+# A partial job's light copy is the whole video at a seventh to a fifteenth of
+# the bytes per minute (fast-moving footage is the dear end), while the whole
+# download it replaces reads only up to the stretch's end once the video is
+# far longer (main.py's ranged fetch). Past this many times the stretch's
+# reach, that ranged fetch can be the cheaper one (measured in production: a
+# 4 h video for 20 min cost about the same either way at 12 times).
+try:
+    LIGHT_PARTIAL_MAX_RATIO = float(os.environ.get("LIGHT_PARTIAL_MAX_RATIO", "5") or 5)
+except ValueError:
+    LIGHT_PARTIAL_MAX_RATIO = 5.0
 
 
 def _light_partial_ok(partial) -> bool:

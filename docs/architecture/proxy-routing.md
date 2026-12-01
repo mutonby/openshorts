@@ -326,7 +326,7 @@ never taken for a whole source.
 
 A partial job (the first minutes the balance covers, or a stretch picked in
 the dashboard) runs light too, while the video is at most
-`app.LIGHT_PARTIAL_MAX_RATIO` (15) times the minutes read up to the stretch's
+`LIGHT_PARTIAL_MAX_RATIO` (5) times the minutes read up to the stretch's
 end: past that, the ranged fetch of the whole-quality stretch is cheaper than
 a light copy of the whole video. The light copy is fetched whole (never
 ranged) and cut like any source; a stretch that starts past 0 is cut by
