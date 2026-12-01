@@ -74,7 +74,8 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
     const [size, setSize] = useState(initialHook?.size || prefs.size || 'M');
     const [style, setStyle] = useState(initialHook?.style || prefs.style || 'pill');
     const [design, setDesign] = useState(initialHook ? initialHook.design || null : prefs.design || null);
-    const [savedDesigns, setSavedDesigns] = useState(() => readHookDesigns(accountId));
+    const [designLibrary, setDesignLibrary] = useState(() => ({ accountId, designs: readHookDesigns(accountId) }));
+    const savedDesigns = designLibrary.accountId === accountId ? designLibrary.designs : readHookDesigns(accountId);
     const [designName, setDesignName] = useState('');
     const [designError, setDesignError] = useState('');
     const [artworkPreview, setArtworkPreview] = useState(null);
@@ -138,7 +139,7 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
             setDesignError('Could not save designs in this browser.');
             return false;
         }
-        setSavedDesigns(items);
+        setDesignLibrary({ accountId, designs: items });
         setDesignError('');
         return true;
     }

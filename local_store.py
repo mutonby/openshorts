@@ -26,7 +26,8 @@ def require_local_admin(request):
     try:
         authority = urlsplit("//" + request.headers.get("host", ""))
         trusted_host = authority.hostname or ""
-        if authority.username or authority.password:
+        if (not trusted_host or authority.username or authority.password or authority.path or authority.query
+                or authority.fragment or authority.port == 0):
             raise ValueError
     except ValueError:
         raise HTTPException(403, "Invalid local administration host.") from None
@@ -35,9 +36,16 @@ def require_local_admin(request):
         raise HTTPException(403, "This host cannot administer the local installation.")
     origin = request.headers.get("origin")
     if origin:
-        name = urlsplit(origin).hostname or ""
+        try:
+            parsed = urlsplit(origin)
+            name = parsed.hostname or ""
+            if (parsed.scheme not in ("http", "https") or not name or parsed.username or parsed.password
+                    or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.port == 0):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(403, "Invalid local administration origin.") from None
         trusted = loopback(name)
-        allowed = os.environ.get("LOCAL_ADMIN_ORIGINS", "").split(",")
+        allowed = {value.strip() for value in os.environ.get("LOCAL_ADMIN_ORIGINS", "").split(",") if value.strip()}
         if not trusted and origin not in allowed:
             raise HTTPException(403, "This origin cannot administer the local installation.")
 

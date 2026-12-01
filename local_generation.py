@@ -155,10 +155,18 @@ def _image_from_service(target, prompt):
     if not endpoint:
         return False
     with httpx.Client(timeout=600, trust_env=False) as client:
-        response = client.post(endpoint + "/images/generations", json={"model": os.environ.get("LOCAL_IMAGE_MODEL", "local"),
-            "prompt": prompt[:2000], "size": "512x768", "n": 1, "response_format": "b64_json"})
-        response.raise_for_status()
-        payload = response.json()["data"][0]["b64_json"]
+        with client.stream("POST", endpoint + "/images/generations", json={"model": os.environ.get("LOCAL_IMAGE_MODEL", "local"),
+                "prompt": prompt[:2000], "size": "512x768", "n": 1, "response_format": "b64_json"}) as response:
+            response.raise_for_status()
+            chunks, size = [], 0
+            for chunk in response.iter_bytes(1024 * 1024):
+                size += len(chunk)
+                if size > 32 * 1024 * 1024:
+                    raise ValueError("Image response too large")
+                chunks.append(chunk)
+            payload = json.loads(b"".join(chunks))["data"][0]["b64_json"]
+        if not isinstance(payload, str):
+            raise ValueError("Invalid image response")
         if len(payload) > 24 * 1024 * 1024:
             raise ValueError("Image response too large")
         raw = base64.b64decode(payload, validate=True)
@@ -169,12 +177,53 @@ def _image_from_service(target, prompt):
     return True
 
 
+def _request_fingerprint(idea, settings):
+    selected = {"template_id": settings["template_id"], "scenes": settings.get("scenes", 4),
+                "language": settings.get("language", "en"), "voice": settings.get("voice")}
+    return hashlib.sha256(json.dumps({"idea": idea, "settings": selected},
+        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _media_digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def _completed_result(directory, job_id, fingerprint):
+    try:
+        metadata = directory / "generated_metadata.json"
+        if metadata.is_symlink():
+            return None
+        saved = json.loads(metadata.read_text())
+        if saved.get("generation", {}).get("request_sha256") != fingerprint:
+            return None
+        current = saved["shorts"][0]["video_url"]
+        prefix = f"/videos/{job_id}/"
+        if not isinstance(current, str) or not current.startswith(prefix):
+            return None
+        name = current.removeprefix(prefix)
+        if not name or name.startswith(".") or "/" in name or "\\" in name:
+            return None
+        committed = saved.get("generation", {}).get("media_sha256")
+        if not isinstance(committed, dict):
+            return None
+        for filename in {name, "generated_clip_1.mp4", "generated-source.mp4"}:
+            candidate = directory / filename
+            if candidate.is_symlink() or not candidate.is_file() or not candidate.stat().st_size:
+                return None
+            if committed.get(filename) != _media_digest(candidate):
+                return None
+        return {"video_url": current}
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
 def render(output_dir, job_id, idea, settings, *, on_progress=None):
     report = on_progress or (lambda message: None)
-    binary = speech_binary()
-    model = neural_voice()
-    if not binary and not model:
-        raise RuntimeError("Install espeak-ng for local speech generation")
+    idea = Idea.model_validate(idea).model_dump()
     template_id = settings["template_id"]
     if template_id not in TEMPLATES:
         raise ValueError("Unknown template")
@@ -183,12 +232,15 @@ def render(output_dir, job_id, idea, settings, *, on_progress=None):
     destination = directory / "generated_clip_1.mp4"
     metadata = directory / "generated_metadata.json"
     # A recovered queue item reuses its durable job identifier.
-    if destination.is_file() and metadata.is_file():
-        saved = json.loads(metadata.read_text())
-        current = saved["shorts"][0]["video_url"]
-        if (directory / current.rsplit("/", 1)[-1]).is_file():
-            return {"video_url": current}
-    script = Idea.model_validate(idea).script
+    fingerprint = _request_fingerprint(idea, settings)
+    completed = _completed_result(directory, job_id, fingerprint)
+    if completed:
+        return completed
+    binary = speech_binary()
+    model = neural_voice()
+    if not binary and not model:
+        raise RuntimeError("Install espeak-ng for local speech generation")
+    script = idea["script"]
     words = script.split()
     count = min(settings.get("scenes", 4), max(1, len(words)//5))
     voice = settings.get("voice") or os.environ.get("LOCAL_TTS_VOICE") or settings.get("language", "en")
@@ -274,8 +326,13 @@ def render(output_dir, job_id, idea, settings, *, on_progress=None):
     source = directory / "generated-source.mp4"
     shutil.copyfile(destination, source)
     report("Saving the editable project")
+    # Video/source replacement and metadata publication are separate filesystem
+    # operations. Recovery must not pair an old request's metadata with files
+    # written by a later render interrupted before publishing its metadata.
+    media_sha256 = {path.name: _media_digest(path) for path in {source, destination, published}}
     write_json_atomic(metadata, {"title": idea["title"], "source_video": source.name, "transcript": transcript,
         "generation": {"template": template_id, "caption_timing": timing_method,
+        "request_sha256": fingerprint, "media_sha256": media_sha256,
         "voice": Path(model).stem if model and not settings.get("voice") and settings.get("language", "en") == "en" else voice,
         "script_sha256": hashlib.sha256(script.encode()).hexdigest(), "visuals": "local_model" if os.environ.get("LOCAL_IMAGE_BASE_URL") else "text_cards"},
         "shorts": [{"title": idea["title"], "start": 0, "end": clock, "duration": clock,

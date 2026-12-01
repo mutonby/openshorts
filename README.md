@@ -229,6 +229,12 @@ docker compose up --build
 ### 4. Open Dashboard
 Navigate to **`http://localhost:5175`**
 
+Compose publishes the dashboard, API, and renderer on loopback by default.
+Set `OPENSHORTS_BIND_IP` explicitly only when a trusted network or an
+authenticated reverse proxy needs to reach them. The self-hosted owner API and
+renderer are private services; expose the separate creator storefront for
+public campaigns.
+
 1. Go to **Settings** and enter your API keys (Gemini, fal.ai, ElevenLabs, Upload-Post)
 2. **Clip Generator**: Upload a long-form video to generate viral shorts
 3. **AI Shorts**: Describe your product or paste a URL to generate UGC marketing videos

@@ -1,7 +1,7 @@
 # The creator storefront has its own API process and public static surface.
 # Never publish the owner app.py service as the marketplace origin.
 ARG BASE_IMAGE=openshorts-backend
-ARG DASHBOARD_IMAGE=node:20-alpine
+ARG DASHBOARD_IMAGE=node:22-alpine
 FROM ${DASHBOARD_IMAGE} AS dashboard-build
 WORKDIR /website
 COPY dashboard/package.json dashboard/package-lock.json ./

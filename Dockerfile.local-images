@@ -1,10 +1,12 @@
 # Build the normal CPU image first, then use its tag as BASE_IMAGE.
 ARG BASE_IMAGE=openshorts-backend
 FROM ${BASE_IMAGE}
+USER root
 ENV TORCHINDUCTOR_CACHE_DIR=/tmp/openshorts-torch
 COPY requirements-local-images.txt /tmp/requirements-local-images.txt
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/requirements-local-images.txt \
     && /opt/venv/bin/pip check
+USER appuser
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:11437/health || exit 1
 CMD ["/opt/venv/bin/python", "-m", "uvicorn", "local_image_service:app", "--host", "127.0.0.1", "--port", "11437"]

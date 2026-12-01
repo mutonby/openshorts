@@ -98,6 +98,44 @@ def test_editing_and_reapproving_next_item_renders_current_approved_script(tmp_p
     assert rendered[-1] == ("second", "New approved words")
 
 
+def test_handover_during_generated_render_keeps_result_without_publishing(tmp_path):
+    active = True
+    posted = []
+    async def render(*args):
+        nonlocal active
+        active = False
+        return {"video_url": "/videos/example/clip.mp4"}
+    async def publish(*args):
+        posted.append(args)
+        return {"request_id": "unexpected"}
+    worker = runner(tmp_path, render_generated=render, publish=publish, is_active=lambda: active)
+    workflow = channel_workflow(worker)
+    workflow.update(autopublish=True, platforms=["youtube"])
+    worker.store.put("workflows", workflow["id"], workflow)
+    entry = queued("item", 0)
+    entry["workflow_id"] = workflow["id"]
+    worker.store.put("queue", entry["id"], entry)
+    asyncio.run(worker.process_queue())
+    assert posted == []
+    assert worker.store.get("queue", entry["id"])["status"] == "completed"
+
+
+def test_handover_during_generated_preview_does_not_enqueue(tmp_path):
+    active = True
+    async def preview(*args):
+        nonlocal active
+        active = False
+        return {"ideas": [{"title": "Fresh storyboard", "script": "Approved script", "visual_prompt": "Scene"}]}
+    worker = runner(tmp_path, preview=preview, is_active=lambda: active)
+    workflow = automation.Workflow(name="Generated", kind="generated", enabled=True,
+        prompt="A supplied script", require_approval=False).model_dump()
+    workflow.update(id="generated", revision=1)
+    worker.store.put("workflows", workflow["id"], workflow)
+    result = asyncio.run(worker.check(workflow["id"]))
+    assert result["queue"] == []
+    assert worker.store.all("queue") == []
+
+
 def test_old_pending_item_is_not_starved_by_a_full_completed_history(tmp_path):
     rendered = []
     async def render(job_id, idea, settings):
@@ -212,3 +250,79 @@ def test_foreign_browser_origin_cannot_delete_a_local_project(tmp_path, monkeypa
     response = asyncio.run(request())
     assert response.status_code == 403
     assert (directory / "base_metadata.json").is_file()
+
+
+def test_malformed_project_media_url_does_not_break_the_library(tmp_path):
+    directory = tmp_path / str(uuid4())
+    directory.mkdir()
+    (directory / "clip.mp4").write_bytes(b"video")
+    (directory / "good_metadata.json").write_text(json.dumps({"shorts": [{"title": "Recovered", "video_url": "http://[invalid"}]}))
+    row = local_projects.read_project(directory, lambda *args: "clip.mp4")
+    assert row["videos"][0]["filename"] == "clip.mp4"
+
+
+def test_saving_project_state_respects_a_deletion_lease(tmp_path):
+    import project_files
+    directory = tmp_path / str(uuid4())
+    directory.mkdir()
+    (directory / "clip.mp4").write_bytes(b"video")
+    (directory / "good_metadata.json").write_text(json.dumps({"shorts": [{"title": "Saved", "video_url": "clip.mp4"}]}))
+    app = FastAPI()
+    app.include_router(local_projects.build_router(lambda: tmp_path, lambda *args: "clip.mp4", lambda ident: asyncio.Lock()))
+    async def save():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            return await client.put(f"/api/projects/{directory.name}/state", json={"clips": [{"index": 0, "active_layers": {}}]})
+    with project_files.lock(tmp_path, directory.name, exclusive=True):
+        response = asyncio.run(save())
+    assert response.status_code == 409
+    assert not (directory / ".editor-state.json").exists()
+    assert asyncio.run(save()).status_code == 200
+
+
+def test_second_worker_cannot_recover_an_owned_live_render(tmp_path):
+    first, second = runner(tmp_path), runner(tmp_path)
+    entry = queued("live", 0)
+    entry["status"] = "rendering"
+    first.store.put("queue", "live", entry)
+    async def check():
+        lease = first._worker_lease()
+        assert lease is not None
+        task = asyncio.create_task(second.run())
+        await asyncio.sleep(0.05)
+        assert first.store.get("queue", "live")["status"] == "rendering"
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        lease.close()
+        replacement = second._worker_lease()
+        assert replacement is not None
+        replacement.close()
+    asyncio.run(check())
+
+
+def test_inactive_worker_does_not_recover_queue_claims(tmp_path):
+    worker = runner(tmp_path, is_active=lambda: False)
+    entry = queued("live", 0)
+    entry["status"] = "publishing"
+    worker.store.put("queue", "live", entry)
+    async def check():
+        task = asyncio.create_task(worker.run())
+        await asyncio.sleep(0.05)
+        assert worker.store.get("queue", "live")["status"] == "publishing"
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(check())
+
+
+def test_queue_edits_reject_blank_script_and_voice_options():
+    import pytest
+    for field in ("script", "title"):
+        with pytest.raises(ValueError):
+            automation.QueueEdit.model_validate({field: "  \n "})
+    with pytest.raises(ValueError):
+        automation.PreviewRequest(prompt="A script", voice="voice --extra-option")

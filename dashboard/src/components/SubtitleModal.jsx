@@ -119,15 +119,18 @@ const swatchClass = (selected) =>
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
         : 'ring-1 ring-[color:var(--color-rule-2)] hover:ring-[color:var(--color-accent)]'}`;
 
+function readSavedStyles(storageKey) {
+    try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        return Array.isArray(saved) ? saved.filter((item) => typeof item?.name === 'string' && item.style) : [];
+    } catch { return []; }
+}
+
 export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, mediaInfo, jobId, clipIndex, existingHook, existingStyle, bulkCount = 0, bulkProgress }) {
     const { user } = useAuth();
     const storageKey = `os_caption_styles:${user?.id || 'local'}`;
-    const [savedStyles, setSavedStyles] = useState(() => {
-        try {
-            const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
-            return Array.isArray(saved) ? saved.filter((item) => typeof item?.name === 'string' && item.style) : [];
-        } catch { return []; }
-    });
+    const [styleLibrary, setStyleLibrary] = useState(() => ({ key: storageKey, styles: readSavedStyles(storageKey) }));
+    const savedStyles = styleLibrary.key === storageKey ? styleLibrary.styles : readSavedStyles(storageKey);
     const [styleName, setStyleName] = useState('');
     const [styleError, setStyleError] = useState('');
     const current = { ...CAPTION_PRESETS[0], ...captionStyleOptions(existingStyle) };
@@ -195,7 +198,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const writeStyles = (next) => {
         try {
             localStorage.setItem(storageKey, JSON.stringify(next));
-            setSavedStyles(next);
+            setStyleLibrary({ key: storageKey, styles: next });
             setStyleError('');
             return true;
         } catch {

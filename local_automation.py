@@ -1,7 +1,9 @@
 """Durable local channel and generated-video automation, without a Cloud plan."""
 import asyncio
 import hashlib
+import fcntl
 import json
+import os
 import re
 import time
 import uuid
@@ -143,7 +145,7 @@ class PreviewRequest(BaseModel):
     count: int = Field(default=3, ge=1, le=10, strict=True)
     scenes: int = Field(default=4, ge=1, le=8, strict=True)
     language: str = Field(default="en", pattern=r"^[a-z]{2,3}$")
-    voice: str | None = Field(default=None, max_length=80)
+    voice: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_+.-]{1,80}$")
 
     @field_validator("prompt", mode="before")
     @classmethod
@@ -171,6 +173,11 @@ class QueueEdit(BaseModel):
     script: str | None = Field(default=None, min_length=1, max_length=3000)
     visual_prompt: str | None = Field(default=None, max_length=2000)
     scheduled_date: str | None = None
+
+    @field_validator("title", "script", "visual_prompt", mode="before")
+    @classmethod
+    def strip_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class QueueOrder(BaseModel):
@@ -272,6 +279,8 @@ class Runner:
 
     async def check(self, ident, *, manual=False):
         async with self.lock:
+            if not self.is_active():
+                raise HTTPException(503, "This automation worker is handing over. Try again shortly.")
             workflow = self.store.get("workflows", ident)
             if workflow is None:
                 raise HTTPException(404, "Automation not found")
@@ -281,7 +290,7 @@ class Runner:
                 request = PreviewRequest(workflow_id=ident, template_id=workflow["template_id"], prompt=workflow["prompt"], count=1)
                 preview = await self.make_preview(request)
                 current = self.store.get("workflows", ident)
-                if not self._unchanged(current, workflow):
+                if not self._unchanged(current, workflow) or not self.is_active():
                     return {"queue": [], "message": "Automation settings changed; review the storyboard before queuing it"}
                 result = self.enqueue(QueueRequest(preview_id=preview["preview_id"],
                     idea_ids=[idea["id"] for idea in preview["ideas"]], workflow_id=ident,
@@ -439,14 +448,17 @@ class Runner:
                 qualified = [clip for clip in clips if minimum is None or
                     (type(clip.get("predicted_score")) in (int, float) and clip["predicted_score"] >= minimum)]
                 try:
+                    stopped = False
                     for offset, clip in enumerate(qualified):
                         if not self._unchanged(self.store.get("workflows", workflow["id"]), workflow) or not self.is_active():
+                            stopped = True
                             break
                         response = await self.publish(run["job_id"], clip.get("clip_index", clips.index(clip)), workflow, offset,
                                                       f"{run['id']}:{clip.get('clip_index', offset)}")
                         run["posted"].append(response)
                         self.store.put("runs", run["id"], run)
-                    run.update(status="completed", message="Clips scheduled" if qualified else "No clips met the publishing score; review them manually")
+                    run.update(status="completed", message=("Automation changed or stopped; review the remaining clips" if stopped else
+                        "Clips scheduled" if qualified else "No clips met the publishing score; review them manually"))
                 except Exception as error:
                     run.update(status="publish_unconfirmed", message=f"Publishing needs review ({type(error).__name__}); no automatic duplicate retry")
             self.store.put("runs", run["id"], run)
@@ -474,7 +486,7 @@ class Runner:
                 latest.update(status="completed", message="Video ready", video_url=result["video_url"])
                 self.store.put("queue", entry["id"], latest)
                 workflow = self.store.get("workflows", entry.get("workflow_id") or "")
-                if workflow and workflow["enabled"] and workflow["autopublish"]:
+                if workflow and workflow["enabled"] and workflow["autopublish"] and self.is_active():
                     if workflow.get("min_publish_score") is not None:
                         latest["message"] = "Video ready for review; generated templates have no predicted score"
                     else:
@@ -492,9 +504,25 @@ class Runner:
                     latest.update(status="failed", message=f"Generation failed: {type(error).__name__}")
                     self.store.put("queue", entry["id"], latest)
 
-    async def run(self):
-        # Rendering is idempotent by preallocated job ID. Posting is not
-        # replayed when its external response was interrupted.
+    def _worker_lease(self):
+        # Keep startup recovery from reclaiming a render still owned by another
+        # process. Project leases alone only reject the duplicate encoder after
+        # its durable queue state has already been changed.
+        with self.store.transaction():
+            pass
+        descriptor = os.open(self.store.directory / "automation-worker.lock",
+                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(descriptor, "ab")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        return handle
+
+    def _recover_queue(self):
+        # Only the process holding the worker lease may recover these claims.
+        # Rendering is idempotent by job ID; external posting is not replayed.
         for entry in self.store.all("queue", None):
             if entry["status"] == "rendering":
                 entry.update(status="approved", message="Resuming the interrupted local render")
@@ -502,24 +530,37 @@ class Runner:
             elif entry["status"] == "publishing":
                 entry.update(status="publish_unconfirmed", message="Publishing was interrupted. Check the social calendar.")
                 self.store.put("queue", entry["id"], entry)
+
+    async def run(self):
         while True:
+            if not self.is_active():
+                await asyncio.sleep(5)
+                continue
+            lease = self._worker_lease()
+            if lease is None:
+                await asyncio.sleep(5)
+                continue
             try:
                 if not self.is_active():
-                    await asyncio.sleep(5)
                     continue
-                await self.reconcile()
-                for workflow in self.store.all("workflows", None):
-                    if workflow["enabled"] and workflow.get("next_run_at", 0) <= time.time():
-                        try:
-                            await self.check(workflow["id"])
-                        except Exception as error:
-                            self._runtime_update(workflow, last_error=type(error).__name__, next_run_at=time.time()+300)
-                await self.process_queue()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
-            await asyncio.sleep(15)
+                self._recover_queue()
+                while self.is_active():
+                    try:
+                        await self.reconcile()
+                        for workflow in self.store.all("workflows", None):
+                            if workflow["enabled"] and workflow.get("next_run_at", 0) <= time.time():
+                                try:
+                                    await self.check(workflow["id"])
+                                except Exception as error:
+                                    self._runtime_update(workflow, last_error=type(error).__name__, next_run_at=time.time()+300)
+                        await self.process_queue()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    await asyncio.sleep(15)
+            finally:
+                lease.close()
 
 
 def build_router(runner):

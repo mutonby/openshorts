@@ -71,3 +71,57 @@ def test_cancelled_local_render_stops_before_the_next_scene(tmp_path, monkeypatc
             on_progress=cancel)
     assert not list((tmp_path / ident).glob("*.mp4"))
     assert not list((tmp_path / ident).glob(".generate-*"))
+
+
+def test_recovery_reuses_only_the_current_approved_content_and_retained_source(tmp_path, monkeypatch):
+    ident = str(uuid4())
+    directory = tmp_path / ident
+    directory.mkdir()
+    idea = local_generation.Idea(title="Saved story", script="The approved original script.").model_dump()
+    settings = {"template_id": "facts", "scenes": 1, "language": "en"}
+    url = f"/videos/{ident}/generated_clip_1.mp4"
+    for name in ("generated_clip_1.mp4", "generated-source.mp4"):
+        (directory / name).write_bytes(b"committed media")
+    metadata = {"shorts": [{"video_url": url}], "generation": {
+        "request_sha256": local_generation._request_fingerprint(idea, settings),
+        "media_sha256": {name: local_generation._media_digest(directory / name)
+                         for name in ("generated_clip_1.mp4", "generated-source.mp4")}}}
+    (directory / "generated_metadata.json").write_text(json.dumps(metadata))
+    monkeypatch.setattr(local_generation, "speech_binary", lambda: None)
+    monkeypatch.setattr(local_generation, "neural_voice", lambda: None)
+    # Recovery of a committed output does not require reinstalling its voice.
+    assert local_generation.render(tmp_path, ident, idea, settings) == {"video_url": url}
+    for changed_idea, changed_settings in (({**idea, "script": "A newly approved script."}, settings),
+            ({**idea, "title": "New title"}, settings), (idea, {**settings, "scenes": 2})):
+        with pytest.raises(RuntimeError, match="speech generation"):
+            local_generation.render(tmp_path, ident, changed_idea, changed_settings)
+    # A later render can replace media before a crash preserves the old
+    # metadata. The old fingerprint alone must not certify the new bytes.
+    (directory / "generated_clip_1.mp4").write_bytes(b"different interrupted render")
+    with pytest.raises(RuntimeError, match="speech generation"):
+        local_generation.render(tmp_path, ident, idea, settings)
+    (directory / "generated_clip_1.mp4").write_bytes(b"committed media")
+    assert local_generation.render(tmp_path, ident, idea, settings) == {"video_url": url}
+    (directory / "generated-source.mp4").unlink()
+    with pytest.raises(RuntimeError, match="speech generation"):
+        local_generation.render(tmp_path, ident, idea, settings)
+    (directory / "generated_metadata.json").write_text("broken JSON")
+    with pytest.raises(RuntimeError, match="speech generation"):
+        local_generation.render(tmp_path, ident, idea, settings)
+
+
+def test_image_provider_payload_is_bounded_before_parsing_or_decoding(tmp_path, monkeypatch):
+    original = httpx.Client
+    read_chunks = []
+    class Oversized(httpx.SyncByteStream):
+        def __iter__(self):
+            for index in range(40):
+                read_chunks.append(index)
+                yield b"x" * (1024 * 1024)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Oversized()))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original(transport=transport, **kwargs))
+    monkeypatch.setenv("LOCAL_IMAGE_BASE_URL", "http://localhost:11437")
+    with pytest.raises(ValueError, match="response too large"):
+        local_generation._image_from_service(tmp_path / "image.png", "A small scene")
+    assert len(read_chunks) == 33
+    assert not (tmp_path / "image.png").exists()

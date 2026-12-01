@@ -48,7 +48,7 @@ function QueueItem({ item, busy, onAction, onOpenProject, canMoveUp, canMoveDown
     const scheduled = formatDate(item.scheduled_date);
     const url = item.video_url || item.preview_url;
     const description = [STATUSES[item.status] || item.status, scheduled].filter(Boolean).join(' · ');
-    const canCancel = ['draft', 'approved'].includes(item.status);
+    const canCancel = ['draft', 'approved', 'rendering', 'failed'].includes(item.status);
     const canApprove = ['draft', 'failed'].includes(item.status);
     const canEdit = canApprove || item.status === 'approved';
 
@@ -71,7 +71,7 @@ function QueueItem({ item, busy, onAction, onOpenProject, canMoveUp, canMoveDown
                     )}
                     {canApprove && !draft && !approving && !cancelling && (
                         <button type="button" className="btn-quiet text-xs" disabled={busy}
-                            onClick={() => { setApproving(true); setCancelling(false); }}>
+                            onClick={() => { setTime(futureLocalTime(item.scheduled_date)); setApproving(true); setCancelling(false); }}>
                             {item.status === 'failed' ? 'Retry' : 'Approve'}
                         </button>
                     )}
@@ -166,7 +166,9 @@ function QueueItem({ item, busy, onAction, onOpenProject, canMoveUp, canMoveDown
                 </form>
             )}
             {cancelling && canCancel && (
-                <div className="flex gap-2">
+                <div className="space-y-2">
+                    {item.status === 'rendering' && <p className="text-xs text-muted">A render already in progress may finish in your project library.</p>}
+                    <div className="flex gap-2">
                     <button type="button" className="btn-danger text-xs" disabled={busy}
                         onClick={async () => {
                             const saved = await onAction(() => jsonPost(`${ROOT}/queue/${encodeURIComponent(item.id)}/cancel`, {}));
@@ -175,6 +177,7 @@ function QueueItem({ item, busy, onAction, onOpenProject, canMoveUp, canMoveDown
                         Confirm cancellation
                     </button>
                     <button type="button" className="btn-quiet text-xs" disabled={busy} onClick={() => setCancelling(false)}>Keep queued</button>
+                    </div>
                 </div>
             )}
         </article>

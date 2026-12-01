@@ -52,8 +52,54 @@ This audit covers the creator, publishing, stream-discovery, and persistence cha
 
 ## Verification and limits
 
-The final upstream-integrated backend run passed **3,378 tests with 33 skips**, including the full synthetic viral render and the PostgreSQL tests. Dashboard lint and the production build also passed. The skipped tests require optional environment capabilities. Validation details are also recorded in the PR description. Database tests exercise concurrent project creation, monotonic revision publication, preservation of browser state, owner isolation, and retryable deletion while retaining Autopilot deduplication. Storage tests also inject missing files and download/upload failures; no production object store is mutated.
+The final upstream-integrated backend run passed **3,407 tests with 33 skips**, including the full synthetic viral render and the PostgreSQL tests. Dashboard lint and the production build also passed. The skipped tests require optional environment capabilities. Validation details are also recorded in the PR description. Database tests exercise concurrent project creation, monotonic revision publication, preservation of browser state, owner isolation, and retryable deletion while retaining Autopilot deduplication. Storage tests also inject missing files and download/upload failures; no production object store is mutated.
 
 Synthetic media checks inspect stream timing and decoded pixels/audio, including offset tracks, short voice tracks, free-plan clean recipes, canonical teaser ordering, and a single appended end card. Browser checks cover manual and weekly publishing payloads, delayed settings responses, filtered IDs, and caption-linked cues with the source monitor hidden. Completed-session checks also delay authentication and server responses, verify end-card layer normalization, and preserve a new edit or reset against an older response. Provider responses are mocked; no social posts are sent.
 
 Live keyless CC0 Commons imports and original offline media were exercised. Optional Pexels imports and live social delivery require authorized provider accounts. The installed local script, neural speech, and image models produced real output. GPU equivalence and full model-quality comparisons require suitable hardware and matched footage. The manual campaign ledger remains available. Optional isolated creator accounts, verified funding, source-bound clipping/publishing, tracked rewards and Connect transfer paths now have provider-mocked coverage. Organic eligibility still requires owner review, and live social delivery, real funds and bank settlement have not been exercised. The feature comparison in `ssemble-reference.md` records these limits.
+
+
+## Interruption and security re-audit
+
+The follow-up audit reproduced and fixed native publishing enum disagreement,
+all public HTML entry-point isolation, malformed Host/Origin and CSRF handling,
+stale generation reuse after approval changes, partially committed media reuse,
+worker handover/recovery races, project-state deletion races, bounded image
+responses, stale retry schedules, missing queue cancellation, account-specific
+saved styles, and cached cloud-project data surviving an account switch.
+New tests exercise the complete provider-to-worker-to-reward contract, rather
+than only its components. Generated output now records both request identity
+and committed media hashes before recovery can reuse it.
+
+The final backend suite passed **3,407 tests with 33 skips**. The frontend,
+renderer, and composition builds and type checks passed. Four renderer tests
+include real Chromium metadata and local-project URL/resource bounds. Browser
+checks cover marketplace flows, delayed authentication, real logout/login,
+account switching/reload, style isolation, cancellation, and refreshed schedules.
+The installed runtime completed a real export, restored the project, and rendered
+it in Chromium. MediaPipe detection and segmentation also ran successfully with
+network access disabled. A real image was also generated on the patched local model service; speech
+and changed-script/cache recovery were verified with networking disabled. No live social posts or financial transactions were created.
+
+Frontend, renderer, and composition lockfiles have zero known npm advisories at
+the audit date. Remotion packages use the same exact version; the renderer uses
+Node's UUID generator, restricts rendering to the requested local project, and
+bounds frame sizes, durations, active work, and status history. Local Compose
+ports default to loopback. Remote access requires deliberate configuration.
+
+Three legacy dependency findings remain explicitly disclosed:
+
+| Dependency | Treatment and remaining limitation |
+| --- | --- |
+| protobuf 4.25.9 | MediaPipe's legacy APIs require protobuf below 5. The Docker build applies the exact-source-hash-verified upstream Any JSON recursion fix using `scripts/patch_legacy_protobuf.py`. A real malicious nested-Any regression fails before the fix and is rejected afterward. Version metadata is preserved, so scanners still report [CVE-2026-0994](https://github.com/advisories/GHSA-7gcm-g887-7qv7). No application endpoint accepting protobuf JSON was identified. |
+| setuptools 79.0.1 | Torch requires setuptools below 82; forcing the patched 84 release fails dependency consistency checks. Disclosed advisories concern source-distribution packaging on macOS ([PYSEC-2026-3447](https://osv.dev/vulnerability/PYSEC-2026-3447)) and legacy wheel installation on Windows ([GHSA-xmj3-9gf7-h52w](https://github.com/pypa/setuptools/security/advisories/GHSA-xmj3-9gf7-h52w)). The Linux serving application performs neither operation. Publishing tools use a separate environment. |
+| Torch 2.11 | [GHSA-rrmf-rvhw-rf47](https://github.com/advisories/GHSA-rrmf-rvhw-rf47) affects local TorchScript compilation. No application endpoint accepting Python code or calling `torch.jit.script` was identified. The model stack remains pinned and compatible; upgrading it requires separate GPU and model coverage. |
+
+Patched DNS and multipart dependencies and the protobuf backport are installed
+in the backend and local image-service runtimes. Their real `pip check` passes.
+The known legacy findings are not suppressed in advisory reports. This audit
+does not certify the absence of unknown vulnerabilities, replace an independent
+penetration test, or establish Ssemble output-quality parity. Live provider
+acceptance, payment settlement, GPU-only checks, and skipped optional tests remain
+outside the verified results. GitHub's fork-workflow approval is controlled by
+the original repository's maintainers.

@@ -21,7 +21,7 @@ SESSION_SECONDS = 14 * 86400
 def origin(value):
     parsed = urlsplit(value)
     if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.port == 0):
         raise ValueError("Expected a site origin")
     host = parsed.hostname or ""
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -37,7 +37,7 @@ def public_request(output_dir, request):
         authority = urlsplit("//" + request.headers.get("host", ""))
         port = authority.port or (443 if target.scheme == "https" else 80)
         expected = origin(config["public_base_url"])
-        if (authority.username or authority.password or authority.path or authority.query or authority.fragment
+        if (authority.username or authority.password or authority.path or authority.query or authority.fragment or authority.port == 0
                 or (authority.hostname or "").lower() != expected[1] or port != expected[2]):
             raise ValueError
         incoming = request.headers.get("origin")
@@ -87,7 +87,7 @@ def session(store, request, *, write=False):
     creator = store.get("creators", value["creator_id"])
     if not creator or creator.get("disabled"):
         raise HTTPException(401, "Sign in to the creator marketplace")
-    if write and not hmac.compare_digest(request.headers.get("x-marketplace-csrf", ""), value["csrf_token"]):
+    if write and not hmac.compare_digest(request.headers.get("x-marketplace-csrf", "").encode("utf-8"), value["csrf_token"].encode("utf-8")):
         raise HTTPException(403, "Refresh the creator page before submitting this request")
     return creator, value, ident
 

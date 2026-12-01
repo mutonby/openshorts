@@ -105,6 +105,7 @@ function DeletedView() {
 }
 
 function Root() {
+  const { billingEnabled, loading: authLoading, user } = useAuth();
   const resolveView = () => {
     if (publicMarketplaceOnly) return 'marketplace';
     const hash = window.location.hash || '';
@@ -149,7 +150,10 @@ function Root() {
   if (view === 'auth') {
     return <div className="min-h-screen flex items-center justify-center bg-background text-zinc-400">Signing you in…</div>;
   }
-  if (view === 'app') return <App />;
+  if (view === 'app') {
+    if (authLoading) return <div className="min-h-screen flex items-center justify-center text-muted">Loading your workspace…</div>;
+    return <App key={billingEnabled ? user?.id || 'signed-out' : 'local'} />;
+  }
   return <Landing onLaunchApp={handleLaunchApp} />;
 }
 

@@ -262,7 +262,7 @@ class Adapter:
             return {"status": "pending"}
         return {"status": "completed", "post_id": ident, "post_url": url,
                 "published_at": published, "baseline_views": _views(metrics),
-                "publication_time_method": "provider_timestamp" if timestamp else "first_public_confirmation"}
+                "publication_time_method": "provider_reported" if timestamp else "first_public_confirmation"}
 
     async def metrics(self, entry):
         try:

@@ -37,7 +37,10 @@ def test_provider_keys_are_private_write_only_and_removable(tmp_path, monkeypatc
     assert "PEXELS_API_KEY" not in os.environ
 
 
-@pytest.mark.parametrize("origin,host", [("https://foreign.example", "127.0.0.1"), (None, "192.0.2.10"), ("null", "127.0.0.1")])
+@pytest.mark.parametrize("origin,host", [("https://foreign.example", "127.0.0.1"), (None, "192.0.2.10"), ("null", "127.0.0.1"),
+    ("http://[invalid", "127.0.0.1"), ("ftp://localhost", "127.0.0.1"),
+    ("https://user@localhost", "127.0.0.1"), ("http://localhost:invalid", "127.0.0.1"),
+    ("http://localhost:0", "127.0.0.1"), ("http://localhost/foreign-path", "127.0.0.1")])
 def test_local_admin_rejects_cross_origin_and_remote_writes(tmp_path, origin, host):
     app = FastAPI()
     app.include_router(local_settings.build_router(lambda: tmp_path, lambda value: None))
@@ -60,6 +63,17 @@ def test_local_admin_rejects_rebound_host_without_origin(tmp_path):
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://rebound.example") as client:
             assert (await client.get("/api/local/providers")).status_code == 403
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("authority", ["localhost:invalid", "localhost:0", "localhost/foreign-path", "localhost?query", "user@localhost"])
+def test_local_admin_rejects_malformed_host_authorities(tmp_path, authority):
+    app = FastAPI()
+    app.include_router(local_settings.build_router(lambda: tmp_path, lambda value: None))
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            response = await client.get("/api/local/providers", headers={"Host": authority})
+            assert response.status_code == 403
     asyncio.run(run())
 
 

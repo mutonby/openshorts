@@ -82,6 +82,10 @@ def test_probe_never_reaches_paid_for_non_youtube(monkeypatch):
 
 
 def test_probe_reaches_paid_only_for_ip_specific_failures(monkeypatch):
+    import security_utils
+    # All provider responses below are synthetic; public DNS is not part of
+    # the routing decision under test.
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda value: value)
     monkeypatch.setenv("PROXY_URL", "http://paid")
     monkeypatch.setenv("STATIC_PROXY_URLS", "http://s1")
     monkeypatch.delenv("DIRECT_FIRST", raising=False)

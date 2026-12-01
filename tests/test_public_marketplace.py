@@ -171,6 +171,17 @@ def test_password_rotation_revokes_other_sessions_and_csrf(setup):
     asyncio.run(run())
 
 
+def test_non_ascii_csrf_header_is_rejected_without_server_error(setup):
+    async def run():
+        owner, client = await clients(setup)
+        async with owner, client:
+            await register(client)
+            response = await client.patch("/api/marketplace/profile", json={"display_name": "Changed"},
+                headers=[(b"X-Marketplace-CSRF", b"\xff")])
+            assert response.status_code == 403
+    asyncio.run(run())
+
+
 def test_verified_funding_only_and_creator_submission_isolation(setup):
     path, gateway, _, _ = setup
     async def run():
@@ -557,8 +568,11 @@ def test_gateway_does_not_follow_redirects_with_payment_credentials(monkeypatch)
     {"Origin": "https://creators.example/foreign-path"},
     {"Origin": "https://foreign@creators.example"},
     {"Origin": "https://creators.example:invalid"},
+    {"Origin": "https://creators.example:0"},
+    {"Origin": "http://[invalid"},
     {"Host": "creators.example/foreign-path"},
     {"Host": "foreign@creators.example"},
+    {"Host": "creators.example:0"},
 ])
 def test_public_origin_guards_reject_malformed_authorities(setup, headers):
     async def run():

@@ -42,7 +42,11 @@ def read_project(path, canonical):
             continue
         if isinstance(item.get("quality"), dict) and item["quality"].get("valid") is False:
             continue
-        filename = os.path.basename(urlsplit(str(item.get("video_url") or "")).path) or canonical(str(path), base, index)
+        try:
+            filename = os.path.basename(urlsplit(str(item.get("video_url") or "")).path)
+        except ValueError:
+            filename = ""
+        filename = filename or canonical(str(path), base, index)
         video = path / filename
         try:
             size = video.stat().st_size
@@ -116,20 +120,29 @@ def build_router(output_dir, canonical, job_lock):
             raise HTTPException(400, "Invalid project state") from None
         async with job_lock(job_id):
             path = directory(output_dir(), job_id)
-            row = read_project(path, canonical)
-            if row is None:
-                raise HTTPException(404, "Project not found")
-            previous = {entry["index"]: entry for entry in row["project_state"].get("clips", [])}
-            actual = {clip["clip_index"]: clip for clip in row["result"]["clips"]}
-            for entry in entries:
-                index = entry.get("index") if isinstance(entry, dict) else None
-                if type(index) is not int or index not in actual:
-                    continue
-                filename = actual[index]["video_url"].rsplit("/", 1)[-1]
-                old = previous.get(index) or {}
-                previous[index] = {"index": index, "original_file": old.get("original_file") or filename,
-                    "server_file": filename, "active_layers": entry.get("active_layers")}
-            write_json_atomic(path / ".editor-state.json", {"v": 1, "clips": list(previous.values())})
+            try:
+                lease = project_files.lock(output_dir(), job_id)
+            except project_files.Busy:
+                raise HTTPException(409, "This project is busy. Try again when it finishes.") from None
+            try:
+                path = directory(output_dir(), job_id)
+                row = read_project(path, canonical)
+                if row is None:
+                    raise HTTPException(404, "Project not found")
+                previous = {entry["index"]: entry for entry in row["project_state"].get("clips", [])}
+                actual = {clip["clip_index"]: clip for clip in row["result"]["clips"]}
+                for entry in entries:
+                    index = entry.get("index") if isinstance(entry, dict) else None
+                    if type(index) is not int or index not in actual:
+                        continue
+                    filename = actual[index]["video_url"].rsplit("/", 1)[-1]
+                    old = previous.get(index) or {}
+                    previous[index] = {"index": index, "original_file": old.get("original_file") or filename,
+                        "server_file": filename, "active_layers": entry.get("active_layers")}
+                write_json_atomic(path / ".editor-state.json", {"v": 1, "clips": list(previous.values())})
+            finally:
+                if lease:
+                    lease.close()
         return {"success": True}
 
     return router

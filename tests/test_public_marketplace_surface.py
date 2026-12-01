@@ -14,6 +14,13 @@ def test_public_service_exposes_static_storefront_but_never_owner_routes(tmp_pat
     (dashboard / "index.html").write_text('<html><head></head><body><div id="root"></div></body></html>')
     (dashboard / "assets").mkdir()
     (dashboard / "assets" / "app.js").write_text("/* public compiled code */")
+    (dashboard / "alternative.html").write_text('<html><HEAD lang="en"></HEAD><body>SEO entry</body></html>')
+    (dashboard / "nested").mkdir()
+    (dashboard / "nested" / "index.html").write_text('<html><head></head><body>Nested entry</body></html>')
+    (dashboard / "404.html").write_text('<html><head></head><body>Missing page</body></html>')
+    marker = '<meta name="openshorts-public-marketplace" content="true">'
+    (dashboard / "example.html").write_text('<html><head></head><body><!-- ' + marker + ' --></body></html>')
+    (dashboard / "broken.html").write_text('<body>Missing head: ' + marker + '</body>')
     # Even a mistakenly copied static file cannot reopen an owner API path.
     (dashboard / "api" / "local").mkdir(parents=True)
     (dashboard / "api" / "local" / "settings").write_text("private-looking static data")
@@ -25,6 +32,13 @@ def test_public_service_exposes_static_storefront_but_never_owner_routes(tmp_pat
             assert response.status_code == 200
             assert '<meta name="openshorts-public-marketplace" content="true">' in response.text
             assert (await client.get("/assets/app.js")).status_code == 200
+            for path, expected in (("/alternative.html", 200), ("/nested/", 200), ("/missing.html", 404), ("/example.html", 200)):
+                response = await client.get(path, headers={"If-None-Match": "*", "If-Modified-Since": "Wed, 01 Jan 2100 00:00:00 GMT"})
+                assert response.status_code == expected
+                assert '<meta name="openshorts-public-marketplace" content="true">' in response.text
+                assert response.headers["cache-control"] == "no-store"
+            assert ('<head>' + marker) in (await client.get('/example.html')).text
+            assert (await client.get('/broken.html')).status_code == 503
             for path in ("/api/config", "/api/jobs", "/api/local/settings", "/api/local/providers", "/api/social/user",
                          "/videos/example/clip.mp4", "/thumbnails/image.png", "/internal/worker/claim", "/render", "/mcp"):
                 response = await client.get(path)

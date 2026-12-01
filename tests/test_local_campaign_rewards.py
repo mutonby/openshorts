@@ -61,6 +61,53 @@ def make_post(setup, baseline=0, time_method="provider_reported"):
         "published_at": native.iso(now), "baseline_views": baseline, "publication_time_method": time_method}, now=now)
 
 
+def test_provider_adapter_publication_completes_native_worker_request(setup, tmp_path):
+    """Exercise the actual adapter/worker contract, rather than matching stubs."""
+    from local_campaign_provider import Adapter
+    rewards, store, creator, _, now = setup
+    clip = make_clip(setup)
+    request = rewards.request_post(creator["id"], native.PostRequest(request_id=uuid4(),
+        clip_id=clip["id"], platform="youtube", organic_rules_acknowledged=True), now=now)
+    profile = "creator_" + creator["id"]
+    store.put("providers", "upload_post", {"values": {"api_key": "test-publishing-key"}})
+    store.put("campaign_social_profiles", native.digest("profile", profile),
+              {"creator_id": creator["id"], "profile_id": profile})
+    uploads = []
+    def provider_call(call):
+        if "/users/" in call.url.path:
+            return httpx.Response(200, json={"profile": {"username": profile,
+                "social_accounts": {"youtube": {"username": "test-channel"}}}})
+        if call.url.path.endswith("/upload"):
+            uploads.append(call)
+            return httpx.Response(200, json={"request_id": "provider_request"})
+        if call.url.path.endswith("/status"):
+            return httpx.Response(200, json={"status": "completed",
+                "external_id": "campaign_" + request["id"],
+                "results": [{"platform": "youtube", "success": True}]})
+        return httpx.Response(200, json={"success": True, "post": {"profile_username": profile},
+            "platforms": {"youtube": {"success": True, "platform_post_id": "lmnopqrstuv",
+                "post_url": "https://youtube.com/shorts/lmnopqrstuv", "published_at": native.iso(now),
+                "post_metrics_source": "platform_api", "post_metrics": {"views": 42}}}})
+    adapter = Adapter(lambda: tmp_path, transport=httpx.MockTransport(provider_call))
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"synthetic provider upload fixture")
+    async def publish(record, queued):
+        return await adapter.publish(record, queued, path)
+    runner = native.Runner(rewards, publish=publish, post_status=adapter.post_status,
+        enabled=lambda: True, capabilities=lambda: {"clipping_configured": False,
+            "publishing_configured": True, "metrics_configured": False})
+    async def run():
+        await runner.tick()
+        await runner.tick()
+    asyncio.run(run())
+    completed = store.get("campaign_post_requests", request["id"])
+    assert completed["status"] == "completed"
+    post = store.get("campaign_native_posts", completed["tracked_post_id"])
+    assert post["publication_time_method"] == "provider_reported"
+    assert post["baseline_views"] == 42
+    assert len(uploads) == 1
+
+
 def observation(setup, views, *, method="owner_reviewed", event_id=None, **kwargs):
     now = setup[-1]
     return native.Observation(event_id=event_id or uuid4().hex, observed_at=now+timedelta(minutes=1), total_views=views,

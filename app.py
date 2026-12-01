@@ -13972,7 +13972,7 @@ if not BILLING_ENABLED:
         submit=lambda body: _local_api_post("/api/process", body), job_status=_local_job_status,
         publish=_local_publish, render_generated=_local_render_generated,
         preview=local_generation.preview, templates=local_generation.templates, probe=_local_probe_duration,
-        is_active=lambda: not _draining)
+        is_active=lambda: not _draining and _read_instance_marker() in (None, INSTANCE_ID))
     _campaign_provider = local_campaign_provider.Adapter(lambda: OUTPUT_DIR)
     _marketplace_payments = local_marketplace_payments.Payments(lambda: OUTPUT_DIR)
     _campaign_rewards = local_campaign_rewards.Rewards(lambda: OUTPUT_DIR)

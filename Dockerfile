@@ -137,6 +137,7 @@ RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" bgu
 
 # Copy application code
 COPY . .
+RUN python scripts/patch_legacy_protobuf.py
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
 # and filter threads (docs/architecture/jobs-and-deploys.md). Uncapped, each

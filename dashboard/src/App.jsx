@@ -301,6 +301,7 @@ function clipIndexAt(clip, position) {
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
   const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const sessionKey = billingEnabled ? `${SESSION_KEY}:${me?.user?.id || 'signed-out'}` : SESSION_KEY;
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -799,11 +800,14 @@ function App() {
   // Session Recovery: Restore on mount
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(SESSION_KEY);
+      // Older cloud sessions have no owner identity. Never restore those
+      // into another account on a shared browser.
+      if (billingEnabled) localStorage.removeItem(SESSION_KEY);
+      const saved = localStorage.getItem(sessionKey);
       if (!saved) return;
       const session = JSON.parse(saved);
       if (Date.now() - session.timestamp > SESSION_MAX_AGE) {
-        localStorage.removeItem(SESSION_KEY);
+        localStorage.removeItem(sessionKey);
         return;
       }
       if (session.jobId && session.status && session.status !== 'idle') {
@@ -828,8 +832,10 @@ function App() {
         setTimeout(() => setSessionRecovered(false), 5000);
       }
     } catch (e) {
-      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(sessionKey);
     }
+    // The parent remounts this component when its authenticated owner changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Show the saved results immediately and check once for newer server edits.
@@ -854,7 +860,7 @@ function App() {
   // Session Recovery: Save state changes
   useEffect(() => {
     if (status === 'idle') {
-      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(sessionKey);
       return;
     }
     try {
@@ -874,12 +880,12 @@ function App() {
         projectState,
         timestamp: Date.now()
       };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(sessionData));
+      localStorage.setItem(sessionKey, JSON.stringify(sessionData));
     } catch (e) {
       // localStorage full or serialization error - ignore
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, status, results, activeTab, noSource, projectState]);
+  }, [jobId, status, results, activeTab, noSource, projectState, sessionKey]);
 
   useEffect(() => {
     // Encrypt Gemini Key too for consistency if desired, but user asked specifically about Social integration not saving well.
@@ -1572,7 +1578,7 @@ function App() {
     setFirstVideoJob(false);
     setQueueInfo(null);
     setJobError('');
-    localStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(sessionKey);
   };
   useEffect(() => {
     handleResetRef.current = handleReset;
