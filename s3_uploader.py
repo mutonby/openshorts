@@ -267,6 +267,8 @@ def upload_actor_to_s3(file_path, description="", owner_tag=None):
                 ContentType='application/json',
             )
 
+        if not owner_tag:
+            _invalidate_actor_gallery_cache()
         logger.info(f"Uploaded actor to S3: {s3_key}")
         return url
     except Exception as e:
@@ -328,27 +330,59 @@ def list_actor_gallery(owner_tag=None):
                                     if 'meta_key' in data else ""),
                     "mine": True,
                 })
-        shared = []
-        for base, data in _list_actor_prefix(s3_client, bucket_name, 'avatars/').items():
-            if 'image' not in data:
-                continue
-            obj = data['image']
-            key = obj['Key']
-            shared.append({
-                "url": f"https://{bucket_name}.s3.{region}.amazonaws.com/{key}",
-                "key": key,
-                "created_at": obj['LastModified'].isoformat(),
-                "description": (public_actor_description(
-                    _read_description(s3_client, bucket_name, data['meta_key']))
-                    if 'meta_key' in data else ""),
-            })
         own.sort(key=lambda x: x['created_at'], reverse=True)
-        shared.sort(key=lambda x: x['created_at'], reverse=True)
-        return own + shared
+        shared = _shared_actor_gallery(s3_client, bucket_name, region)
+        return own + [dict(item) for item in shared]
 
     except Exception as e:
         logger.error(f"Failed to list actor gallery: {e}")
         return []
+
+
+# The shared gallery is the same for every caller, and building it costs one
+# LIST plus one GET per actor (its caption), so rebuilding it on every page
+# view does not scale with traffic. It is kept for CACHE_TTL_SECONDS and
+# dropped when a new shared actor is uploaded.
+# The caller's own private actors are not cached: they are per user and few.
+_actor_gallery_cache = {
+    "data": None,
+    "timestamp": 0,
+    "bucket": None,
+}
+
+
+def _invalidate_actor_gallery_cache():
+    _actor_gallery_cache["data"] = None
+    _actor_gallery_cache["timestamp"] = 0
+
+
+def _shared_actor_gallery(s3_client, bucket_name, region):
+    now = time_module.time()
+    cached = _actor_gallery_cache["data"]
+    if (cached is not None and _actor_gallery_cache["bucket"] == bucket_name
+            and now - _actor_gallery_cache["timestamp"] < CACHE_TTL_SECONDS):
+        return cached
+
+    shared = []
+    for base, data in _list_actor_prefix(s3_client, bucket_name, 'avatars/').items():
+        if 'image' not in data:
+            continue
+        obj = data['image']
+        key = obj['Key']
+        shared.append({
+            "url": f"https://{bucket_name}.s3.{region}.amazonaws.com/{key}",
+            "key": key,
+            "created_at": obj['LastModified'].isoformat(),
+            "description": (public_actor_description(
+                _read_description(s3_client, bucket_name, data['meta_key']))
+                if 'meta_key' in data else ""),
+        })
+    shared.sort(key=lambda x: x['created_at'], reverse=True)
+
+    _actor_gallery_cache["data"] = shared
+    _actor_gallery_cache["timestamp"] = now
+    _actor_gallery_cache["bucket"] = bucket_name
+    return shared
 
 
 # ── SaaS Video Gallery (public S3) ──────────────────────────────────

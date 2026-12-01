@@ -57,6 +57,8 @@ class _FakeS3:
     def __init__(self, objects=None):
         self.objects = dict(objects or {})
         self.presigned = []
+        self.gets = 0
+        self.lists = 0
 
     def upload_file(self, path, bucket, key, ExtraArgs=None):
         self.objects[key] = open(path, "rb").read()
@@ -73,12 +75,14 @@ class _FakeS3:
 
         class _P:
             def paginate(self, Bucket, Prefix):
+                fake.lists += 1
                 when = datetime(2026, 10, 1, tzinfo=timezone.utc)
                 yield {"Contents": [{"Key": k, "LastModified": when}
                                     for k in sorted(fake.objects) if k.startswith(Prefix)]}
         return _P()
 
     def get_object(self, Bucket, Key):
+        self.gets += 1
         return {"Body": io.BytesIO(self.objects[Key])}
 
 
@@ -93,7 +97,9 @@ class TestActorStorage:
         })
         monkeypatch.setattr(s3_uploader, "get_s3_client", lambda: fake)
         monkeypatch.setenv("AWS_S3_PUBLIC_BUCKET", "bucket")
-        return s3_uploader, fake
+        s3_uploader._invalidate_actor_gallery_cache()
+        yield s3_uploader, fake
+        s3_uploader._invalidate_actor_gallery_cache()
 
     def test_owned_actor_goes_private_and_comes_back_presigned(self, s3, tmp_path):
         mod, fake = s3
@@ -131,3 +137,51 @@ class TestActorStorage:
         assert mine[0]["mine"] and mine[0]["description"] == "mine (holding Acme)"
         assert mine[0]["url"].startswith("https://signed.example/private/actors/me/")
         assert not any("/them/" in i["url"] for i in mine)
+
+    def test_shared_gallery_is_read_from_s3_once_per_ttl(self, s3, monkeypatch):
+        mod, fake = s3
+        clock = [1000.0]
+        monkeypatch.setattr(mod.time_module, "time", lambda: clock[0])
+        first = mod.list_actor_gallery()
+        gets, lists = fake.gets, fake.lists
+        assert (gets, lists) == (1, 1)
+        for _ in range(5):
+            assert mod.list_actor_gallery() == first
+        assert (fake.gets, fake.lists) == (gets, lists)
+        clock[0] += mod.CACHE_TTL_SECONDS + 1
+        mod.list_actor_gallery()
+        assert (fake.gets, fake.lists) == (gets + 1, lists + 1)
+
+    def test_new_shared_actor_shows_up_at_once(self, s3, tmp_path):
+        mod, _ = s3
+        assert len(mod.list_actor_gallery()) == 1
+        img = tmp_path / "actor_4.png"
+        img.write_bytes(b"x" * 2000)
+        mod.upload_actor_to_s3(str(img), description="new face")
+        assert len(mod.list_actor_gallery()) == 2
+
+    def test_own_actors_are_never_served_from_the_cache(self, s3, tmp_path):
+        mod, _ = s3
+        assert not any(i.get("mine") for i in mod.list_actor_gallery("me"))
+        img = tmp_path / "actor_5.png"
+        img.write_bytes(b"x" * 2000)
+        mod.upload_actor_to_s3(str(img), description="mine", owner_tag="me")
+        mine = mod.list_actor_gallery("me")
+        assert mine[0]["mine"] and mine[0]["description"] == "mine"
+        assert not any(i.get("mine") for i in mod.list_actor_gallery("them"))
+
+    def test_callers_cannot_change_the_cached_gallery(self, s3):
+        mod, _ = s3
+        mod.list_actor_gallery()[0]["description"] = "edited"
+        assert mod.list_actor_gallery()[0]["description"] == "young woman smiling"
+
+    def test_a_failed_listing_is_not_cached(self, s3, monkeypatch):
+        mod, fake = s3
+        real = fake.get_paginator
+
+        def broken(name):
+            raise RuntimeError("s3 down")
+        monkeypatch.setattr(fake, "get_paginator", broken)
+        assert mod.list_actor_gallery() == []
+        monkeypatch.setattr(fake, "get_paginator", real)
+        assert len(mod.list_actor_gallery()) == 1
