@@ -1168,6 +1168,12 @@ def _download_light(url, output_dir, allow_paid, route_out, use_cache, light_out
         return download_youtube_video(url, output_dir, allow_paid=allow_paid,
                                       route_out=route_out, use_cache=True)
     route = route_out if isinstance(route_out, dict) else {}
+    # A cached light copy brings no extraction with it: the windows are then
+    # fetched with the one this video's probe left (_window_route). With none
+    # left, a fresh light copy (and its extraction) costs a fraction of the
+    # whole download the windows would otherwise fall back to.
+    if cacheable and _window_route(url, None) is None:
+        cacheable = False
     if cacheable:
         hit = source_cache.fetch_light(url, output_dir)
         if hit is None:
@@ -1240,6 +1246,7 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
     fetched, total = [], 0
     ok = False
     err = None
+    hls = False
     try:
         with ssrf_guard.guarded():
             opts = {"quiet": True, "no_warnings": True, "proxy": proxy or "",
@@ -1251,18 +1258,34 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                     raise light_source.WindowFetchError("no full-quality stream link")
                 from yt_dlp.networking import Request
                 headers = dict(fmt.get("http_headers") or {})
+                # No DASH stream for this video: the HLS one (light_source).
+                hls = str(fmt.get("protocol") or "").startswith("m3u8")
 
                 def _get(first, last):
                     req = Request(fmt["url"], headers={**headers, "Range": f"bytes={first}-{last}"})
                     with ydl.urlopen(req) as resp:
                         return resp.read()
 
+                def _get_whole(link):
+                    with ydl.urlopen(Request(link, headers=headers)) as resp:
+                        return resp.read()
+
+                segments = None
+                if hls:
+                    playlist = _get_whole(fmt["url"])
+                    total += len(playlist)
+                    segments = light_source.parse_m3u8(
+                        playlist.decode("utf-8", "replace"), fmt["url"])
                 for k, (s, e) in enumerate(spans):
-                    part = os.path.join(output_dir, f".light-part-{k}.mp4")
+                    part = os.path.join(output_dir, f".light-part-{k}.{'ts' if hls else 'mp4'}")
                     out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
                     try:
-                        s0, s1, n = light_source.fetch_window_video(
-                            _get, s + offset, e + offset, part)
+                        if hls:
+                            s0, s1, n = light_source.fetch_window_hls(
+                                _get_whole, segments, s + offset, e + offset, part)
+                        else:
+                            s0, s1, n = light_source.fetch_window_video(
+                                _get, s + offset, e + offset, part)
                         total += n
                         s0, s1 = s0 - offset, s1 - offset
                         light_source.mux_window(part, light_copy, s0, s1, out)
@@ -1289,7 +1312,7 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
         route["bytes_total"] = int(route.get("bytes_total") or 0) + total
         route["light"] = {"windows": len(fetched), "window_s": round(secs, 1),
                           "window_bytes": total, "source_s": round(float(duration or 0), 1),
-                          "wall_s": round(time.time() - started, 1), "ok": ok}
+                          "wall_s": round(time.time() - started, 1), "ok": ok, "hls": hls}
         print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
         if route.get("paid_bytes"):
             print(f"PROXY_BYTES={int(route['paid_bytes'])}")

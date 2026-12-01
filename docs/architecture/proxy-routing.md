@@ -310,7 +310,12 @@ source at up to 1080p to deliver a few clips of under a minute. With
    quality: byte ranges of the DASH video stream located with its own segment
    index (`sidx`), through the same exit and from the same extraction as the
    light copy (or the probe's kept extraction for a cached light copy), so no
-   account request is spent. The per-GB proxy stays at 720p;
+   account request is spent. A video answered with no DASH stream over plain
+   HTTP (only the 360p progressive one and HLS) gets its windows from the HLS
+   media playlist instead: the whole MPEG-TS segments covering each window,
+   placed on the source timeline by the playlist's durations and checked for
+   length and frame count (`parse_m3u8`, `fetch_window_hls`). The per-GB
+   proxy stays at 720p;
 3. muxes each window with its stretch of the light copy's audio and cuts every
    clip from its window. The layout choice and the burned-subtitle check
    sample their frames from the windows (12 at 1024px), not from the light
@@ -320,7 +325,9 @@ The windows' bytes are a `light-windows` attempt in `PROXY_ROUTE` (with
 `static`, so the statics' budget counts them). Whatever fails (no index, a
 dead link, a short read) falls back to the whole download: a job never fails
 because of this. A whole copy already in the download cache wins over a light
-one. Light copies live in their own subdirectory of the cache
+one; a cached light copy is taken only while the probe's extraction is there
+to fetch its windows with (else a fresh light copy is cheaper than the whole
+download the windows would fall back to). Light copies live in their own subdirectory of the cache
 (`source_cache.fetch_light`/`store_light`, a quarter of the size cap) and are
 never taken for a whole source.
 
