@@ -128,9 +128,14 @@ answers whatever it does not. Without these variables nothing changes.
   log prints one `[llm_route] clips job=xai|mixed|gemini` line.
 - **Spending guard** (before every xAI call; any "no" means Gemini):
   - `XAI_BALANCE_FLOOR_USD`: keep the team's prepaid credit above this. The
-    balance comes from the Management API
-    (`GET management-api.x.ai/v1/billing/teams/{XAI_TEAM_ID}/prepaid/balance`,
-    `XAI_MANAGEMENT_KEY`; `total.val` is cents and credit is negative). The API
+    balance comes from the Management API (`XAI_MANAGEMENT_KEY`, billing
+    read-only is enough), under `management-api.x.ai/v1/billing/teams/{XAI_TEAM_ID}`:
+    `postpaid/invoice/preview` gives `prepaidCredits` (credit at the start of
+    the month) minus `prepaidCreditsUsed` (this month's use so far), which is
+    the console's figure. `prepaid/balance` (`total.val`) only books spend once
+    a month is settled, so it runs high; it is read too and only ever lowers
+    the result (the lower of the two wins). All amounts are cents and credit is
+    negative. The API
     process refreshes it every `LLM_ROUTE_WATCH_SECONDS` (120 s, at most once per
     `XAI_BALANCE_REFRESH_SECONDS`, 300 s) into the shared state; a job process
     refreshes it inline only if it is older than that, API threads never do. At

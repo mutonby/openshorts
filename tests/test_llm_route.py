@@ -218,13 +218,20 @@ def balance(routed, monkeypatch):
     monkeypatch.setenv("XAI_TEAM_ID", "team-1")
     monkeypatch.setenv("XAI_BALANCE_FLOOR_USD", "100")
     monkeypatch.setenv("XAI_BALANCE_RESUME_MARGIN_USD", "20")
-    box = {"cents": -50_000, "status": 200, "hits": []}
+    # "cents": credit at the start of the month (negative, as xAI books it);
+    # "used": what this month has used so far; "ledger": the settled ledger.
+    box = {"cents": -50_000, "used": 0, "ledger": None, "status": 200, "hits": []}
 
     def handler(request):
         box["hits"].append(str(request.url))
         if box["status"] != 200:
             return httpx.Response(box["status"])
-        return httpx.Response(200, json={"changes": [], "total": {"val": str(box["cents"])}})
+        if request.url.path.endswith("/postpaid/invoice/preview"):
+            return httpx.Response(200, json={"coreInvoice": {
+                "prepaidCredits": {"val": str(box["cents"])},
+                "prepaidCreditsUsed": {"val": str(-box["used"])}}})
+        ledger = box["cents"] if box["ledger"] is None else box["ledger"]
+        return httpx.Response(200, json={"changes": [], "total": {"val": str(ledger)}})
 
     monkeypatch.setattr(llm_route, "_management_client",
                         lambda **kw: httpx.Client(transport=httpx.MockTransport(handler)))
@@ -235,10 +242,35 @@ def test_balance_parse_sign():
     assert llm_route._parse_balance({"total": {"val": "-123456"}}) == pytest.approx(1234.56)
 
 
+def test_preview_subtracts_this_months_use():
+    # Shape and signs as xAI sends them: credit and use both negative cents.
+    doc = {"coreInvoice": {"prepaidCredits": {"val": "-70000"},
+                           "prepaidCreditsUsed": {"val": "-1234"},
+                           "totalWithCorr": {"val": "1234"}}}
+    assert llm_route._parse_preview(doc) == pytest.approx(687.66)
+    doc["coreInvoice"]["prepaidCreditsUsed"] = {"val": "1234"}
+    assert llm_route._parse_preview(doc) == pytest.approx(687.66)
+    doc["coreInvoice"].pop("prepaidCreditsUsed")
+    assert llm_route._parse_preview(doc) == pytest.approx(700.0)
+
+
+def test_balance_is_preview_net_of_unsettled_spend(balance):
+    # The settled ledger still shows credit that last month and this one used.
+    balance["ledger"], balance["cents"], balance["used"] = -80_000, -70_000, 1_234
+    assert llm_route.refresh_balance(force=True) == pytest.approx(687.66)
+    assert any(h.endswith("/v1/billing/teams/team-1/postpaid/invoice/preview")
+               for h in balance["hits"])
+
+
+def test_balance_takes_the_lower_of_preview_and_ledger(balance):
+    balance["cents"], balance["used"], balance["ledger"] = -50_000, 0, -30_000
+    assert llm_route.refresh_balance(force=True) == pytest.approx(300.0)
+
+
 def test_floor_pause_hysteresis_and_resume(balance):
     t = time.time()
     ok, _ = llm_route.allowed("clips", now=t)
-    assert ok and balance["hits"][0].endswith("/v1/billing/teams/team-1/prepaid/balance")
+    assert ok and balance["hits"][0].endswith("/v1/billing/teams/team-1/postpaid/invoice/preview")
 
     balance["cents"] = -9_000  # $90: under the floor
     llm_route.refresh_balance(force=True, now=t + 1)
@@ -264,7 +296,7 @@ def test_balance_cached_between_calls(balance):
     t = time.time()
     for i in range(5):
         llm_route.allowed("clips", now=t + i)
-    assert len(balance["hits"]) == 1
+    assert len(balance["hits"]) == 2  # one refresh: invoice preview + ledger
 
 
 def test_unreadable_balance_means_gemini(balance):
@@ -292,7 +324,7 @@ def test_no_refresh_on_api_threads(balance):
 def test_watch_tick_refreshes_and_reports(balance):
     balance["cents"] = -5_000
     texts = llm_route.watch_tick()
-    assert len(balance["hits"]) == 1
+    assert len(balance["hits"]) == 2  # one refresh: invoice preview + ledger
     assert len(texts) == 1 and "under the floor" in texts[0]
 
 

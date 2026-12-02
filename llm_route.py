@@ -24,8 +24,10 @@ a small ledger shared by every process of the host.
 Spending guard (``allowed``), checked before every xAI call:
 - ``XAI_BALANCE_FLOOR_USD``: keep the team's prepaid credit balance above
   this. The balance is read from xAI's Management API (needs
-  ``XAI_MANAGEMENT_KEY`` + ``XAI_TEAM_ID``), cached in the shared state file
-  and refreshed at most every ``XAI_BALANCE_REFRESH_SECONDS``. At or under the
+  ``XAI_MANAGEMENT_KEY`` + ``XAI_TEAM_ID``): the month's invoice preview, net
+  of what the month has used, never above the settled ledger. It is cached in
+  the shared state file and refreshed at most every
+  ``XAI_BALANCE_REFRESH_SECONDS``. At or under the
   floor every routed call goes to Gemini; calls come back to xAI once the
   balance is ``XAI_BALANCE_RESUME_MARGIN_USD`` above the floor (hysteresis).
   A balance older than ``XAI_BALANCE_MAX_AGE_SECONDS`` counts as unknown, and
@@ -250,13 +252,28 @@ def spent_usd(period: str, now: Optional[float] = None) -> float:
 
 # ------------------------------------------------------------------- balance
 def _parse_balance(payload: dict) -> float:
-    """USD of prepaid credit from the Management API's balance document.
+    """USD of prepaid credit from the Management API's balance ledger.
 
     ``total.val`` is in US cents, as a string, and credit is NEGATIVE (a
     purchase is booked as a negative amount, spend as a positive one), so
-    the usable balance is ``-total / 100``."""
+    the ledger's credit is ``-total / 100``. Spend only reaches this ledger
+    once a month is settled, so this figure overstates what is left by
+    everything used since: see ``_parse_preview``."""
     total = (payload or {}).get("total") or {}
     return -float(total["val"]) / 100.0
+
+
+def _parse_preview(payload: dict) -> float:
+    """USD of prepaid credit left, from the current month's invoice preview.
+
+    ``coreInvoice.prepaidCredits`` is the credit at the start of the billing
+    month (negative cents, like the ledger) and ``prepaidCreditsUsed`` what
+    this month has used of it so far (cents; xAI sends it negative). Their
+    difference is the balance the console shows."""
+    inv = (payload or {}).get("coreInvoice") or {}
+    credits = -float((inv.get("prepaidCredits") or {})["val"])
+    used = abs(float((inv.get("prepaidCreditsUsed") or {}).get("val") or 0))
+    return (credits - used) / 100.0
 
 
 def _management_client(**kwargs) -> httpx.Client:
@@ -284,17 +301,25 @@ def refresh_balance(force: bool = False, now: Optional[float] = None) -> Optiona
         st["refreshing_until"] = now + 15
     usd, error = None, None
     try:
-        url = (f"{(_env('XAI_MANAGEMENT_URL') or DEFAULT_MANAGEMENT_URL).rstrip('/')}"
-               f"/v1/billing/teams/{_env('XAI_TEAM_ID')}/prepaid/balance")
+        base = (f"{(_env('XAI_MANAGEMENT_URL') or DEFAULT_MANAGEMENT_URL).rstrip('/')}"
+                f"/v1/billing/teams/{_env('XAI_TEAM_ID')}")
+        headers = {"Authorization": f"Bearer {_env('XAI_MANAGEMENT_KEY')}"}
         with _management_client() as client:
-            resp = client.get(url, headers={
-                "Authorization": f"Bearer {_env('XAI_MANAGEMENT_KEY')}"})
-        if resp.status_code >= 400:
-            error = f"HTTP {resp.status_code}"
-        else:
-            usd = _parse_balance(resp.json())
+            # The preview is the source of truth (it includes this month's
+            # unsettled spend); the ledger only ever lowers it, as a cross-check.
+            resp = client.get(f"{base}/postpaid/invoice/preview", headers=headers)
+            if resp.status_code >= 400:
+                error = f"HTTP {resp.status_code}"
+            else:
+                usd = _parse_preview(resp.json())
+                ledger = client.get(f"{base}/prepaid/balance", headers=headers)
+                if ledger.status_code < 400:
+                    try:
+                        usd = min(usd, _parse_balance(ledger.json()))
+                    except Exception:
+                        pass
     except Exception as e:  # network, JSON, missing field
-        error = type(e).__name__
+        usd, error = None, type(e).__name__
     with _locked(_STATE) as st:
         if st is None:
             return usd
