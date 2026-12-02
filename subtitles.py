@@ -146,7 +146,8 @@ def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=
 
     if style == "karaoke":
         return generate_ass(transcript, 0, duration, output_path, max_chars, max_duration, **style_opts)
-    return generate_srt(transcript, 0, duration, output_path, max_chars, max_duration)
+    return generate_srt(transcript, 0, duration, output_path, max_chars, max_duration,
+                        max_words=style_opts.get("max_words"))
 
 
 def caption_offset_seconds():
@@ -166,7 +167,7 @@ def caption_offset_seconds():
 
 
 def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
-                         fits=None):
+                         fits=None, max_words=None, *, apply_offset=True):
     """
     Flatten transcript words for a clip range and group them into short blocks
     suitable for vertical video. Returns a list of blocks; each block is a list
@@ -185,24 +186,41 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
         flat_words.extend(segment.get('words', []))
     flat_words = merge_continuation_words(flat_words)
 
-    offset = caption_offset_seconds()
+    from bisect import bisect_right
+
+    overrides = transcript.get('caption_overrides') or []
+    cue_starts = [cue['startMs'] for cue in overrides]
+    offset = caption_offset_seconds() if apply_offset else 0.0
+    duration = max(0.0, clip_end - clip_start)
     words = []
     for word_info in flat_words:
         if word_info.get('end', 0) > clip_start and word_info.get('start', 0) < clip_end:
             cleaned_word = _normalize_subtitle_word(word_info.get('word', ''))
             if not cleaned_word:
                 continue
-            words.append({
+            word = {
                 'word': cleaned_word,
-                'start': max(0, word_info['start'] - clip_start + offset),
-                'end': max(0, word_info['end'] - clip_start + offset),
-            })
+                'start': max(0, min(duration, max(clip_start, word_info['start']) - clip_start + offset)),
+                'end': max(0, min(duration, min(clip_end, word_info['end']) - clip_start + offset)),
+            }
+            if word['end'] <= word['start']:
+                continue
+            start_ms = round(max(0, word_info['start'] - clip_start) * 1000)
+            index = bisect_right(cue_starts, start_ms) - 1
+            if index >= 0 and start_ms < overrides[index]['endMs']:
+                word['cue'] = overrides[index]
+            words.append(word)
 
     blocks = []
     current_block = []
     block_start = None
 
     for word in words:
+        if current_block and word.get('cue') != current_block[0].get('cue'):
+            blocks.append(current_block)
+            current_block = []
+        if (word.get('cue') or {}).get('hidden'):
+            continue
         if not current_block:
             current_block = [word]
             block_start = word['start']
@@ -213,7 +231,8 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
 
         too_wide = fits is not None and not fits(
             [w['word'] for w in current_block] + [word['word']])
-        if current_text_len + len(word['word']) > max_chars or duration > max_duration or too_wide:
+        word_limit = max_words is not None and len(current_block) >= max_words
+        if current_text_len + len(word['word']) > max_chars or duration > max_duration or too_wide or word_limit:
             blocks.append(current_block)
             current_block = [word]
             block_start = word['start']
@@ -225,12 +244,12 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
     return blocks
 
 
-def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, max_duration=2.0):
+def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, max_duration=2.0, max_words=None):
     """
     Generates an SRT file from the transcript for a specific time range.
     Groups words into short lines suitable for vertical video.
     """
-    blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration)
+    blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration, max_words=max_words)
     if not blocks:
         return False
 
@@ -247,14 +266,9 @@ def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, ma
 
 
 def _format_vtt_time(seconds):
-    seconds = max(0.0, seconds)
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int(round((seconds - int(seconds)) * 1000))
-    if millis >= 1000:  # rounding can tip .9996 to a full second
-        secs += 1
-        millis = 0
+    total_seconds, millis = divmod(round(max(0.0, seconds) * 1000), 1000)
+    hours, remaining = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remaining, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
@@ -310,6 +324,43 @@ AUTO_CAPTION_STYLE = {
     "uppercase": True,
     "max_chars": 18,
     "max_duration": 1.4,
+}
+
+# Stream highlights with the viral edit (viral_edit.py): the bold default
+# look plus emphasis, the words that carry a reaction ("no", "wait", "insane",
+# numbers, anything shouted with "!") in their own colour while not active.
+STREAM_CAPTION_STYLE = {
+    **AUTO_CAPTION_STYLE,
+    "font_size": 38,
+    "effect": "pop",
+    "highlight_color": "#FFE500",
+    "emphasis_color": "#FF4D4D",
+    "uppercase": True,
+    "max_chars": 16,
+    "max_duration": 1.2,
+}
+
+EMPHASIS_WORDS = frozenset({
+    "no", "nope", "nah", "what", "wait", "why", "bro", "insane", "crazy", "never", "omg", "wow",
+    "run", "stop", "help", "dead", "huge", "impossible", "clutch", "yes", "yo", "dude", "wtf",
+})
+
+
+def is_emphasis(word):
+    """A caption word that gets STREAM_CAPTION_STYLE's emphasis colour."""
+    raw = str(word or "").strip()
+    bare = re.sub(r"[^\w']", "", raw.casefold())
+    return bool(bare) and (bare in EMPHASIS_WORDS or "!" in raw or any(c.isdigit() for c in bare))
+
+
+GAMEPLAY_CAPTION_STYLE = {
+    **AUTO_CAPTION_STYLE,
+    "font_size": 29,
+    "effect": "none",
+    "highlight_color": "#FFFFFF",
+    "uppercase": False,
+    "max_chars": 24,
+    "max_duration": 2.2,
 }
 
 
@@ -502,7 +553,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                  highlight_color="#FFD700", bg_color="#000000", bg_opacity=0.0,
                  effect="none", base_opacity=1.0, uppercase=False,
                  margin_v=SAFE_MARGIN_V, split_ranges=None,
-                 reveal=False, shadow=0):
+                 reveal=False, shadow=0, emphasis_color=None, max_words=None, karaoke=True):
     """
     Generates a karaoke-style ASS file: each block is shown like the SRT path,
     but the currently spoken word is rendered in highlight_color (modern
@@ -521,6 +572,8 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     shadow: drop shadow depth in PlayRes units (0 = none). With border_width
     0 it is the soft "clean" look; a hard outline does not need it.
     max_chars=1 puts one word on screen at a time.
+    emphasis_color: words is_emphasis() picks out are drawn in it while not
+    the active word (None: off, every existing look unchanged).
     """
     # Match the SRT burn path: PlayResY 288 keeps font sizes consistent.
     final_fontsize = int(_clamp_number(fontsize, 10, 200, 16) * 0.85)
@@ -538,10 +591,32 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     # (start, end) in clip seconds (layout_ranges.split_ranges); the style's
     # own alignment still rules everywhere else. Only the ASS path can do
     # this: SRT burns carry one alignment for the whole file.
-    seam_ranges = [(float(a), float(b)) for a, b in (split_ranges or [])]
+    # A streamer stack's captions sit wherever composition.py put them (its
+    # seam, or the blurred fill under the game): those ranges carry a third
+    # value, the centre as a share of the height, and are placed with a
+    # bottom-anchored per-event MarginV (PlayResY units), which needs no
+    # knowledge of the frame width.
+    seam_ranges = []
+    for r in split_ranges or []:
+        try:
+            a, b = float(r[0]), float(r[1])
+            y = float(r[2]) if len(r) > 2 else 0.5
+        except (TypeError, ValueError, IndexError):
+            continue
+        seam_ranges.append((a, b, y))
 
-    def seam_prefix(t):
-        return "{\\an5}" if any(a <= t < b for a, b in seam_ranges) else ""
+    def seam_at(t):
+        return next((y for a, b, y in seam_ranges if a <= t < b), None)
+
+    def cue_prefix(y):
+        if y is None:
+            return ""
+        return "{\\an5}" if abs(y - 0.5) < 1e-3 else "{\\an2}"
+
+    def cue_margin(y):
+        if y is None or abs(y - 0.5) < 1e-3:
+            return 0
+        return max(4, int(round(288 * (1.0 - y) - 0.5 * final_fontsize)))
 
     safe_font = _sanitize_font_name(font_name)
     base_opacity = _clamp_number(base_opacity, 0.05, 1.0, 1.0)
@@ -566,6 +641,8 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
     back_colour = hex_to_ass_color("#000000", 0.55 if shadow else 0.0)
     highlight_inline = _hex_to_ass_inline_color(highlight_color, fallback="FFD700")
+    emphasis_inline = (_hex_to_ass_inline_color(emphasis_color, fallback="FF4D4D")
+                       if emphasis_color else None)
 
     # One line per block (see line_fitter). The widest thing drawn around the
     # text is the active word's own border: glow and box thicken it.
@@ -575,8 +652,8 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         font_name, final_fontsize, uppercase=uppercase,
         grow=0.08 if effect == "pop" else 0.0, padding=edge + shadow)
     blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration,
-                                  fits=fits)
-    if not blocks:
+                                  fits=fits, max_words=max_words)
+    if not blocks and not transcript.get('caption_overrides'):
         return False
 
     # Inline override tags for the active word; {\r} after it resets to the
@@ -641,6 +718,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
     events = []
     for block in blocks:
+        cue_y = (block[0].get('cue') or {}).get('y')
         # A single word wider than the frame (a URL, a German compound) cannot
         # be split and no longer wraps: it is narrowed to fit instead.
         squeeze = ""
@@ -650,6 +728,16 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             if wide > fits.budget:
                 pct = max(40, int(100 * fits.budget / wide))
                 squeeze = f"{{\\c{highlight_inline}\\fscx{pct}\\fscy{pct}}}"
+        if not karaoke:
+            ev_start, ev_end = block[0]['start'], block[-1]['end']
+            y = seam_at(ev_start) if cue_y is None else cue_y
+            text = ' '.join(_escape_ass_text(word['word']) for word in block)
+            if ev_end > ev_start:
+                events.append(
+                    f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
+                    f"{cue_margin(y)},,{cue_prefix(y)}{text}"
+                )
+            continue
         for i, word in enumerate(block):
             # Event runs until the next word starts (no flicker in gaps);
             # the last word holds until the block ends.
@@ -667,15 +755,18 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                     parts.append(f"{squeeze or active_prefix}{text}{{\\r}}")
                 elif reveal and j > i:
                     parts.append(f"{{\\alpha&HFF&}}{text}{{\\r}}")
+                elif emphasis_inline and is_emphasis(other['word']):
+                    parts.append(f"{{\\c{emphasis_inline}}}{text}{{\\r}}")
                 else:
                     parts.append(text)
 
+            y = seam_at(ev_start) if cue_y is None else cue_y
             events.append(
-                f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,0,,"
-                f"{seam_prefix(ev_start)}{' '.join(parts)}"
+                f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
+                f"{cue_margin(y)},,{cue_prefix(y)}{' '.join(parts)}"
             )
 
-    if not events:
+    if not events and not transcript.get('caption_overrides'):
         return False
 
     with open(output_path, 'w', encoding='utf-8-sig') as f:
@@ -685,10 +776,9 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
 def format_srt_block(index, start, end, text):
     def format_time(seconds):
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        millis = int((seconds - int(seconds)) * 1000)
+        total_seconds, millis = divmod(round(seconds * 1000), 1000)
+        hours, remaining_seconds = divmod(total_seconds, 3600)
+        minutes, secs = divmod(remaining_seconds, 60)
         return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
         
     return f"{index}\n{format_time(start)} --> {format_time(end)}\n{text}\n\n"

@@ -26,6 +26,7 @@ test(
     const composition = await selectComposition({
       serveUrl: getBundleLocation(),
       id: "ShortVideo",
+      browserExecutable: process.env.PUPPETEER_EXECUTABLE_PATH,
       inputProps: {
         videoUrl: "",
         durationInFrames: 300,
@@ -50,6 +51,7 @@ test(
     const composition = await selectComposition({
       serveUrl: getBundleLocation(),
       id: "ShortVideo",
+      browserExecutable: process.env.PUPPETEER_EXECUTABLE_PATH,
       inputProps: { videoUrl: "" },
       logLevel: "error",
     });

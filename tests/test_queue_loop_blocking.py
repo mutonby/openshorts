@@ -23,6 +23,48 @@ READ_COST = 0.001        # seconds per manifest read -> ~0.8 s per full scan
 MAX_STALL = 0.15         # what the loop may be held, in seconds
 
 
+def test_resume_registration_yields_during_large_batches(monkeypatch):
+    picked = [(f"job-{index}", {}) for index in range(48)]
+    registered = []
+
+    def register(batch, **_options):
+        for ident, _ in batch:
+            time.sleep(0.006)  # record preparation or old worker cleanup
+            registered.append(ident)
+        return len(batch)
+
+    monkeypatch.setattr(app_module, "_resume_candidates", lambda *_: ({"reservation"}, picked))
+    monkeypatch.setattr(app_module, "_register_resumed", register)
+    monkeypatch.setattr(app_module, "_start_pending_deliveries", lambda: None)
+    worst, _, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
+    assert keep == {"reservation"}
+    assert registered == [ident for ident, _ in picked]
+    assert worst < MAX_STALL, f"registration held the loop {worst * 1000:.0f} ms"
+
+
+def test_resume_publishes_the_whole_batch_before_dispatch(monkeypatch, tmp_path):
+    picked = [(f"recovered-{index}", {"cmd": ["python"], "submitted_at": float(48-index)}) for index in range(48)]
+    queue = asyncio.PriorityQueue()
+    monkeypatch.setattr(app_module, "jobs", {})
+    monkeypatch.setattr(app_module, "job_queue", queue)
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(app_module, "_resume_candidates", lambda *_: (set(), picked))
+    monkeypatch.setattr(app_module.remote_worker, "clear", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_start_pending_deliveries", lambda: None)
+
+    async def run():
+        async def observe():
+            while len(app_module.jobs) < len(picked):
+                assert queue.empty(), "dispatch saw an incompletely ranked recovery batch"
+                if app_module.jobs:
+                    app_module.jobs[picked[0][0]]["status"] = "cancelled"
+                await asyncio.sleep(0)
+        await asyncio.gather(app_module._resume_interrupted_jobs_async(), observe())
+    asyncio.run(run())
+    assert queue.qsize() == len(picked) - 1
+    assert {entry[2] for entry in queue._queue} == {ident for ident, _ in picked[1:]}
+
+
 @pytest.fixture
 def busy_disk(tmp_path, monkeypatch):
     root = tmp_path / "output"

@@ -48,6 +48,7 @@ export async function executeRender(params: RenderParams): Promise<void> {
       serveUrl: bundleLocation,
       id: "ShortVideo",
       inputProps: props,
+      browserExecutable: process.env.PUPPETEER_EXECUTABLE_PATH,
     });
 
     // Determine output directory and file path
@@ -70,6 +71,8 @@ export async function executeRender(params: RenderParams): Promise<void> {
       serveUrl: bundleLocation,
       codec: "h264",
       crf: 22,
+      inputProps: props,
+      browserExecutable: process.env.PUPPETEER_EXECUTABLE_PATH,
       outputLocation,
       onProgress: ({ progress }) => {
         const percent = Math.round(progress * 100);

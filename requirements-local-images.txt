@@ -1,0 +1,14 @@
+# Optional local image service. Install over the pinned CPU runtime.
+diffusers==0.43.0
+transformers==5.24.1
+accelerate==1.16.0
+safetensors==0.8.0
+importlib-metadata==8.7.0
+zipp==3.23.0
+regex==2026.11.25
+typer==0.29.3
+shellingham==1.5.4
+rich==15.0.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pygments==2.21.0

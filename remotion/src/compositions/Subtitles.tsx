@@ -28,11 +28,13 @@ const POSITION_MAP: Record<string, React.CSSProperties> = {
 
 export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
   const { fps } = useVideoConfig();
-  const blocks = groupCaptionsIntoBlocks(config.captions);
+  const blocks = groupCaptionsIntoBlocks(config.captions, config.maxChars,
+    config.maxDurationMs, config.maxWords, config.overrides);
 
   return (
     <AbsoluteFill>
       {blocks.map((block, i) => {
+        if (block.override?.hidden) return null;
         const startFrame = Math.round((block.startMs / 1000) * fps);
         const durationFrames = Math.max(
           1,
@@ -77,7 +79,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const currentTimeMs = blockStartMs + (frame / fps) * 1000;
   const activeIndex = getActiveWordIndex(block.words, currentTimeMs);
 
-  const positionStyle = POSITION_MAP[position] ?? POSITION_MAP.bottom;
+  const positionStyle = block.override?.y != null
+    ? { top: `${block.override.y * 100}%`, bottom: "auto", transform: "translateY(-50%)" }
+    : POSITION_MAP[position] ?? POSITION_MAP.bottom;
   const fontStack = getFontStack(style.fontFamily);
 
   // Background box style

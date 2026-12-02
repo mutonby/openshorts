@@ -1,10 +1,11 @@
-import type { CaptionWord } from "./types";
+import type { CaptionOverride, CaptionWord } from "./types";
 
 export interface CaptionBlock {
   words: CaptionWord[];
   startMs: number;
   endMs: number;
   text: string;
+  override?: CaptionOverride;
 }
 
 /**
@@ -14,55 +15,46 @@ export interface CaptionBlock {
 export function groupCaptionsIntoBlocks(
   captions: CaptionWord[],
   maxChars = 20,
-  maxDurationMs = 2000
+  maxDurationMs = 2000,
+  maxWords?: number,
+  overrides: CaptionOverride[] = []
 ): CaptionBlock[] {
   const blocks: CaptionBlock[] = [];
   let currentWords: CaptionWord[] = [];
-  let blockStartMs = 0;
+  let currentOverride: CaptionOverride | undefined;
+
+  const finish = () => {
+    if (!currentWords.length) return;
+    blocks.push({
+      words: currentWords,
+      startMs: currentWords[0].startMs,
+      endMs: Math.max(...currentWords.map((word) => word.endMs)),
+      text: currentWords.map((word) => word.text).join(" "),
+      override: currentOverride,
+    });
+    currentWords = [];
+  };
 
   for (const word of captions) {
-    if (currentWords.length === 0) {
-      currentWords.push(word);
-      blockStartMs = word.startMs;
-      continue;
-    }
-
+    const selected = overrides.find((cue) => cue.startMs <= word.startMs && word.startMs < cue.endMs);
     const currentTextLen = currentWords.reduce(
       (sum, w) => sum + w.text.length + 1,
       0
     );
-    const duration = word.endMs - blockStartMs;
-
     if (
+      currentWords.length > 0 && (
+      currentOverride !== selected ||
       currentTextLen + word.text.length > maxChars ||
-      duration > maxDurationMs
+      word.endMs - currentWords[0].startMs > maxDurationMs ||
+      (maxWords != null && currentWords.length >= maxWords))
     ) {
-      // Finalize current block
-      const lastWord = currentWords[currentWords.length - 1];
-      blocks.push({
-        words: [...currentWords],
-        startMs: blockStartMs,
-        endMs: lastWord.endMs,
-        text: currentWords.map((w) => w.text).join(" "),
-      });
-
-      currentWords = [word];
-      blockStartMs = word.startMs;
-    } else {
-      currentWords.push(word);
+      finish();
     }
+    currentOverride = selected;
+    currentWords.push(word);
   }
 
-  // Final block
-  if (currentWords.length > 0) {
-    const lastWord = currentWords[currentWords.length - 1];
-    blocks.push({
-      words: [...currentWords],
-      startMs: blockStartMs,
-      endMs: lastWord.endMs,
-      text: currentWords.map((w) => w.text).join(" "),
-    });
-  }
+  finish();
 
   return blocks;
 }

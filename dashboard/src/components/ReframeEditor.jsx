@@ -23,16 +23,22 @@ const fmt = (s) => {
     return `${m}:${String(r).padStart(2, '0')}`;
 };
 
-export default function ReframeEditor({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
+export default function ReframeEditor(props) {
+    return <ReframeSession key={`${props.jobId}:${props.clipIndex}`} {...props} />;
+}
+
+function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [data, setData] = useState(null);
     const [overrides, setOverrides] = useState({});   // idx -> number | {top,bottom}
     const [playing, setPlaying] = useState(null);     // scene index being played
     const [saving, setSaving] = useState(false);
+    const active = useRef(false);
 
     useEffect(() => {
         let alive = true;
+        active.current = true;
         (async () => {
             try {
                 const res = await apiJson(`/api/clip/${jobId}/${clipIndex}/scenes`);
@@ -52,7 +58,7 @@ export default function ReframeEditor({ jobId, clipIndex, clipTitle, onClose, on
                 if (alive) setLoading(false);
             }
         })();
-        return () => { alive = false; };
+        return () => { alive = false; active.current = false; };
     }, [jobId, clipIndex]);
 
     const half = (data?.crop_width_fraction ?? 0.5) / 2;
@@ -127,12 +133,13 @@ export default function ReframeEditor({ jobId, clipIndex, clipTitle, onClose, on
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ job_id: jobId, clip_index: clipIndex, crop_overrides: payload }),
             });
+            if (!active.current) return;
             if (onReframed) onReframed(clipIndex, res);
             onClose();
         } catch (e) {
-            setError(e?.message || 'The re-render failed.');
+            if (active.current) setError(e?.message || 'The re-render failed.');
         } finally {
-            setSaving(false);
+            if (active.current) setSaving(false);
         }
     };
 

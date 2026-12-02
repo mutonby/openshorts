@@ -26,8 +26,9 @@ MESSAGES = [
 
 
 @pytest.fixture(scope="module")
-def responses():
+def responses(tmp_path_factory):
     env = dict(os.environ, BILLING_ENABLED="0", PYTHONPATH=REPO)
+    env["LOCAL_STATE_DIR"] = str(tmp_path_factory.mktemp("mcp-state"))
     env.pop("PROXY_URL", None)
     proc = subprocess.run(
         [sys.executable, "-u", os.path.join(REPO, "mcp_stdio.py")],

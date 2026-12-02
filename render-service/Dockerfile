@@ -10,6 +10,7 @@ RUN apt-get update && \
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV REMOTION_BUNDLE_PATH=/app/remotion
 ENV OUTPUT_DIR=/output
+ENV HOST=0.0.0.0
 
 WORKDIR /app
 
