@@ -92,3 +92,66 @@ silently). Self-host `/api/process` then accepts a request without
 `X-Gemini-Key` and `/api/config.localLlm` tells the dashboard not to demand one.
 Frame-based stages (`layout_picker`, `screencast_layout`, `get_visual_clips`)
 stay on Gemini. Never wired in cloud mode: `BILLING_ENABLED` ignores it.
+
+## xAI for the text passes, Gemini as fallback (`llm_route.py`)
+
+A second, opt-in provider for the text-only calls, chosen per stage. Unlike the
+local backend above it never replaces Gemini: it is tried first and Gemini
+answers whatever it does not. Without these variables nothing changes.
+
+- **Stages**: `LLM_ROUTE_CLIPS` (score, detail and detail-floor passes of
+  `get_viral_clips`), `LLM_ROUTE_TITLES` (pro-mode keyword titles,
+  `pro_mode._ask_model`), `LLM_ROUTE_TEXT` (other text-only JSON calls:
+  SaaS-shorts analysis, free-tool metadata, the thumbnail title/critic/concept
+  passes, the editor's filter repair). Each is `gemini` (default) or `xai`, and
+  needs `XAI_API_KEY`. Calls that carry frames, images or video, and calls that
+  use Google Search grounding, are never routed.
+- **Call**: OpenAI-compatible `POST {XAI_BASE_URL}/chat/completions`, model
+  `XAI_MODEL` (default `grok-4.20-0309-non-reasoning`: keep a dated id, an alias
+  can move to another release and price), the stage's pydantic schema as
+  `json_schema` (a schemaless call asks for `json_object`), temperature 0.2,
+  `XAI_TIMEOUT` (60 s). `x-grok-conv-id` is set per stage so calls sharing a
+  prompt prefix hit xAI's prompt cache. The score batch stays at 8 windows
+  (`score_batch_size` only shrinks it for the local backend).
+- **Fallback**: an HTTP error, a timeout, a connection error, a credit or rate
+  refusal (402/429), a body that is not a JSON object, JSON that fails the
+  schema or a truncated answer sends the same prompt to the existing Gemini
+  code (with its retries and policy-block handling) in the same call. Auth,
+  credit, rate, timeout, connection and 5xx failures also open a short breaker
+  (2-15 min) so the next calls skip xAI instead of failing one by one; an
+  auth or credit refusal queues one admin alert.
+- **Cost**: xAI returns the billed cost of each call (`usage.cost_in_usd_ticks`,
+  1e-10 USD) and its cached prompt tokens; the call's cost record carries them
+  with `provider: "xai"`, or `provider: "gemini"` plus `fallback_reason` /
+  `gated_reason`. A clip job's `cost_analysis` adds `by_provider`
+  (calls, tokens, cached tokens, USD, models) and `gemini_because`, and the job
+  log prints one `[llm_route] clips job=xai|mixed|gemini` line.
+- **Spending guard** (before every xAI call; any "no" means Gemini):
+  - `XAI_BALANCE_FLOOR_USD`: keep the team's prepaid credit above this. The
+    balance comes from the Management API
+    (`GET management-api.x.ai/v1/billing/teams/{XAI_TEAM_ID}/prepaid/balance`,
+    `XAI_MANAGEMENT_KEY`; `total.val` is cents and credit is negative). The API
+    process refreshes it every `LLM_ROUTE_WATCH_SECONDS` (120 s, at most once per
+    `XAI_BALANCE_REFRESH_SECONDS`, 300 s) into the shared state; a job process
+    refreshes it inline only if it is older than that, API threads never do. At
+    or under the floor everything pauses; it resumes once the balance is
+    `XAI_BALANCE_RESUME_MARGIN_USD` (default 10 % of the floor) above it. A
+    balance older than `XAI_BALANCE_MAX_AGE_SECONDS` (1800 s) is unknown, and
+    unknown means Gemini.
+  - `XAI_MONTHLY_BUDGET_USD` / `XAI_DAILY_BUDGET_USD`: cap on this deployment's
+    own xAI spend per UTC month / day, summed from the billed costs in the
+    ledger. Without a management key these are the only bound: a floor with no
+    balance source and no budget routes everything to Gemini. The budget cannot
+    see what other users of the same xAI team spend.
+  - A file `off` in the state dir switches every stage to Gemini at once,
+    without a deploy (`touch output/.llm_route/off`; delete it to switch back).
+- **State**: `LLM_ROUTE_STATE_DIR` (default `output/.llm_route`, a dot entry no
+  sweep touches). `state.json` holds the cached balance, the pause and breaker,
+  and pending alerts; `ledger.json` holds per-day, per-stage xAI calls, tokens,
+  cached tokens, USD and seconds, Gemini answers by reason (`fallbacks`,
+  `gated`) and clip jobs by `jobs_xai` / `jobs_mixed` / `jobs_gemini` (70 days).
+  Both are small JSON files updated under `flock`, shared by the API and job
+  processes of one host. A remote worker without the variables stays on Gemini.
+- **Alerts**: the API's `_llm_route_watch` sends the pause, resume and
+  account-refusal messages through `alerts.notify` (daily digest unless
+  per-event alerts are on).

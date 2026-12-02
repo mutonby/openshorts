@@ -452,6 +452,7 @@ lives in [`examples/n8n/`](examples/n8n/).
 | `LLM_MODEL` | Model name on that server (default `llama3.1:8b`) |
 | `LLM_API_KEY` | Bearer token for that server, if it checks one |
 | `LLM_SCORE_BATCH` | Transcript windows per scoring call (default 3 local, 8 Gemini) |
+| `LLM_ROUTE_CLIPS` / `LLM_ROUTE_TITLES` / `LLM_ROUTE_TEXT` | `xai` tries xAI (`XAI_API_KEY`, `XAI_MODEL`) first for that stage's text calls, with Gemini answering anything it does not; default `gemini`. Spending guard: `XAI_BALANCE_FLOOR_USD` (+ `XAI_MANAGEMENT_KEY`, `XAI_TEAM_ID`), `XAI_MONTHLY_BUDGET_USD`, `XAI_DAILY_BUDGET_USD` |
 
 **Client-side (encrypted in localStorage):**
 | Key | Description |

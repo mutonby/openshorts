@@ -39,6 +39,7 @@ import gemini_worker
 import hook_grounding
 import layout_picker
 import llm_backend
+import llm_route
 import yt_account
 import twitch_signals
 from clip_selection import (build_transcript_windows, clip_count_targets,
@@ -2956,8 +2957,18 @@ def _run_gemini_stage(client, model_name, prompt, schema):
     """One schema-enforced model call with transient-error backoff.
     Returns (parsed_dict, cost_analysis).
 
-    With an OpenAI-compatible server configured (``llm_backend.active()``)
-    the call goes there instead of Gemini and ``client`` is unused; the
+    With ``LLM_ROUTE_CLIPS=xai`` (``llm_route``) the call is tried once on
+    xAI and, if that gives no valid answer or the spending guard says no,
+    answered by the Gemini code below with the same prompt and schema."""
+    if not llm_backend.active() and llm_route.wants("clips"):
+        return llm_route.run("clips", prompt, schema,
+                             lambda: _model_stage_call(client, model_name, prompt, schema))
+    return _model_stage_call(client, model_name, prompt, schema)
+
+
+def _model_stage_call(client, model_name, prompt, schema):
+    """Gemini (or, with ``llm_backend.active()``, the OpenAI-compatible
+    server; ``client`` is then unused) with the transient-error retries. The
     retry policy is shared because a local server has the same failure
     shapes (connection refused while the model loads, a truncated body,
     a 5xx from a busy vLLM)."""
@@ -3075,6 +3086,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             return None
         client = genai.Client(api_key=api_key)
         model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+        if llm_route.wants("clips"):
+            print(f"\U0001f916  Text passes routed to xAI ({llm_route.model_name()}), "
+                  f"{model_name} answering any call xAI does not.")
     print(f"\U0001f916  Model: {model_name} | language: {language}")
 
     # Full word list — ground truth for snapping cut points.
@@ -3228,10 +3242,20 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         if costs:
             cost_analysis = {
                 "input_tokens": sum(c.get("input_tokens", 0) for c in costs),
+                "cached_tokens": sum(c.get("cached_tokens", 0) or 0 for c in costs),
                 "output_tokens": sum(c.get("output_tokens", 0) for c in costs),
                 "total_cost": sum(c.get("total_cost", 0) for c in costs),
                 "model": model_name,
             }
+            if llm_route.wants("clips"):
+                # Who answered each call, at what real cost, and why Gemini
+                # answered the ones it did: the before/after of the routing.
+                cost_analysis.update(llm_route.summarize(costs))
+                kind = llm_route.record_job("clips", costs)
+                print(f"\U0001f9fe [llm_route] clips job={kind} "
+                      + json.dumps(cost_analysis.get("by_provider"), separators=(",", ":"))
+                      + (f" gemini_because={json.dumps(cost_analysis['gemini_because'])}"
+                         if cost_analysis.get("gemini_because") else ""))
             print(f"\U0001f4b0 Total cost ({model_name}, 2-pass, {len(costs)} calls): ${cost_analysis['total_cost']:.6f}")
 
         if not shorts:

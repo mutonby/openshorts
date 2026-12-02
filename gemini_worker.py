@@ -519,17 +519,23 @@ def _calculate_cost_analysis(response, model_name: str) -> Optional[dict]:
     output_tokens = usage.candidates_token_count or 0
     # Thinking tokens bill at the output rate even though they are invisible.
     thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+    # Implicit-cache hits, reported for comparison only: priced as above.
+    cached_tokens = getattr(usage, "cached_content_token_count", 0) or 0
+    if not isinstance(cached_tokens, int):
+        cached_tokens = 0
     input_cost = (prompt_tokens / 1_000_000) * input_price_per_million
     output_cost = ((output_tokens + thinking_tokens) / 1_000_000) * output_price_per_million
     total_cost = input_cost + output_cost
     return {
         "input_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "output_tokens": output_tokens,
         "thinking_tokens": thinking_tokens,
         "input_cost": input_cost,
         "output_cost": output_cost,
         "total_cost": total_cost,
         "model": model_name,
+        "provider": "gemini",
         "price_estimated": price_estimated,
     }
 

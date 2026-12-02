@@ -151,15 +151,25 @@ def generate_json(prompt: str, schema: Type[BaseModel], model: Optional[str] = N
     validated = schema.model_validate(parsed).model_dump()
 
     usage = data.get("usage") or {}
+    # A hosted endpoint may report what the call cost: xAI as
+    # ``cost_in_usd_ticks`` (1e-10 USD), OpenRouter as ``cost`` (USD). A local
+    # server reports nothing and costs nothing.
+    billed = None
+    if usage.get("cost_in_usd_ticks") is not None:
+        billed = float(usage["cost_in_usd_ticks"]) * 1e-10
+    elif isinstance(usage.get("cost"), (int, float)):
+        billed = float(usage["cost"])
     cost = {
         "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
         "output_tokens": int(usage.get("completion_tokens") or 0),
         "thinking_tokens": 0,
         "input_cost": 0.0,
         "output_cost": 0.0,
-        "total_cost": 0.0,
+        "total_cost": billed or 0.0,
         "model": model,
+        "provider": "openai",
         "price_estimated": False,
-        "local": True,
+        "local": billed is None,
     }
     return validated, cost

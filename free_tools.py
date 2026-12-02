@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import os
 import random
 import re
@@ -866,20 +867,22 @@ def _generate(prompt: str) -> dict:
     from google import genai
     from google.genai import types
     client = genai.Client(api_key=_gemini_key())
-    resp = client.models.generate_content(
-        model=METADATA_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            # Thinking tokens count against max_output_tokens on the 3.x
-            # models; at 2048 with default thinking the description came back
-            # cut mid-string. Low thinking + a roomier cap keeps it whole and
-            # the cost per call at a few thousand tokens.
-            max_output_tokens=6000,
-            temperature=0.9,
-            thinking_config=_thinking_config(types),
-        ),
-    )
+    resp = llm_route.respond(
+        "text", prompt,
+        lambda: client.models.generate_content(
+            model=METADATA_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                # Thinking tokens count against max_output_tokens on the 3.x
+                # models; at 2048 with default thinking the description came back
+                # cut mid-string. Low thinking + a roomier cap keeps it whole and
+                # the cost per call at a few thousand tokens.
+                max_output_tokens=6000,
+                temperature=0.9,
+                thinking_config=_thinking_config(types),
+            ),
+        ))
     text = (resp.text or "").strip()
     text = re.sub(r"^```(?:json)?|```$", "", text).strip()
     return json.loads(text)

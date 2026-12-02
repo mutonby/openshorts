@@ -91,6 +91,11 @@ _AI_ACCOUNT_HINTS = (
     "prepayment credits",
     "credits are depleted",
     "spending cap",
+    # OpenAI-compatible providers (xAI and the like) behind LLM_BASE_URL.
+    "used all available credits",
+    "doesn't have any credits",
+    "monthly spending limit",
+    "insufficient credits",
 )
 
 

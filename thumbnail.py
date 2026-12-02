@@ -2,6 +2,7 @@ import io
 import os
 import uuid
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 from concurrent.futures import ThreadPoolExecutor
 
 from google import genai
@@ -163,11 +164,13 @@ OUTPUT JSON:
 }}"""
 
     print("🧐 [Thumbnail] Scoring titles...")
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[critic_prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
+    response = llm_route.respond(
+        "text", critic_prompt,
+        lambda: client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=[critic_prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        ))
     try:
         picked = _parse_json(response.text)
         titles = [t for t in picked.get("titles", []) if isinstance(t, str) and t.strip()]
@@ -231,13 +234,15 @@ OUTPUT JSON:
     "language": "ISO 639-1 code of the language the titles are written in"
 }}"""
 
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json"
-        )
-    )
+    response = llm_route.respond(
+        "text", prompt,
+        lambda: client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json"
+            )
+        ))
 
     try:
         result = _parse_json(response.text)
@@ -403,11 +408,13 @@ Per concept give:
 OUTPUT JSON:
 {{"concepts": [{{"text": "...", "text_position": "left", "text_color": "yellow", "scene": "...", "why": "..."}}, ...]}}"""
 
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
+    response = llm_route.respond(
+        "text", prompt,
+        lambda: client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        ))
     try:
         concepts = _parse_json(response.text).get("concepts", [])
     except (json.JSONDecodeError, AttributeError):
