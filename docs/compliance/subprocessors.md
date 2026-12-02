@@ -20,6 +20,7 @@ puede pedirlo en info@openshorts.app.
 | Proveedor | Entidad y país | Qué recibe | Garantía de transferencia | DPA |
 |---|---|---|---|---|
 | **Google (Gemini API)** | Google LLC / Google Ireland Ltd. — EE. UU. | Transcripción, fotogramas muestreados (pueden incluir caras), foto de referencia del presentador para miniaturas, y el **archivo de vídeo completo** solo en la comprobación de encuadre "screencast" (se borra del File API en cuanto responde) | EU-US Data Privacy Framework (Google LLC certificado) + CCT | Google Cloud / AI Studio paid data terms — **verificar que la clave gestionada pertenece a un proyecto de pago**: los términos gratuitos permiten entrenamiento |
+| **xAI (API de Grok)** | SpaceX Super Intelligence LLC (antes X.AI LLC) — EE. UU. | Solo texto: la transcripción para seleccionar momentos y los títulos del modo pro (Gemini responde lo que xAI no). Nunca fotogramas, imágenes, audio ni vídeo | **Sin certificación DPF** (no figura en la lista oficial a 2-dic-2026) → CCT (Módulo 2), incorporadas en su DPA | DPA de xAI, incorporado automáticamente a sus Terms of Service — Enterprise. No entrena con las entradas ni salidas de la API sin permiso explícito; las conserva cifradas 30 días y luego las borra |
 | **ElevenLabs** | ElevenLabs Inc. — EE. UU. | Audio del clip para doblaje (voz de personas reales), texto para TTS | DPF (certificado) + CCT | Pendiente de firma/archivo |
 | **fal.ai** | Features & Labels, Inc. — EE. UU. | Foto del actor (puede ser de una persona real), audio a sincronizar, vídeo generado. Modelos: Flux 2 Pro, Kling AI-Avatar, Hailuo | **Sin certificación DPF conocida → CCT obligatorias** | Pendiente de firma/archivo |
 
@@ -88,3 +89,4 @@ Nada de esto se puede hacer desde el repositorio; queda para el responsable:
 | Fecha | Cambio |
 |---|---|
 | 2026-09-04 | Primera versión publicada. Altas documentadas (ya en uso, no listadas antes): fal.ai, Cloudflare CDN/DNS, Aikount, OpenPanel, proxies de descarga, Google OAuth. Bajas: Google Fonts, script de openpanel.dev y datos personales hacia Telegram. |
+| 2026-12-02 | Alta: xAI (API de Grok) para las llamadas de IA solo de texto (selección de momentos y títulos), con Gemini como respaldo. |

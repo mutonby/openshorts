@@ -720,6 +720,10 @@ thumbnail, and — only when the "screencast" layout check runs — the source
 video file itself, which we delete from Google's file store as soon as the
 answer comes back rather than letting it expire there. Google's paid API terms
 prohibit using customer data to train models. USA.</li>
+<li><strong>xAI (Grok API)</strong> — text-only AI analysis to select
+moments and write titles, with Google Gemini answering any request it does
+not. It receives your video's transcript (text only: never frames, images,
+audio or the video file). USA.</li>
 <li><strong>ElevenLabs</strong> — AI dubbing and AI voices, only when you ask
 for it. Receives the clip's audio, which means the voice of whoever is
 speaking in it. USA.</li>
@@ -989,6 +993,10 @@ encuadre "screencast" — el propio archivo de vídeo de origen, que borramos de
 almacén de archivos de Google en cuanto llega la respuesta en lugar de dejar
 que caduque allí. Las condiciones de la API de pago de Google prohíben usar
 los datos de clientes para entrenar modelos. EE. UU.</li>
+<li><strong>xAI (API de Grok)</strong> — análisis con IA, solo de texto,
+para seleccionar momentos y escribir títulos; Google Gemini responde cualquier
+petición que xAI no responda. Recibe la transcripción de tu vídeo (solo texto:
+nunca fotogramas, imágenes, audio ni el archivo de vídeo). EE. UU.</li>
 <li><strong>ElevenLabs</strong> — doblaje y voces con IA, solo cuando lo
 solicitas. Recibe el audio del clip, es decir la voz de quien habla en él.
 EE. UU.</li>
