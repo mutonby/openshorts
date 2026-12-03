@@ -15,6 +15,7 @@ import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
+import BillingNotice from './components/BillingNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import StarBanner from './components/StarBanner';
@@ -1756,6 +1757,9 @@ function App() {
             )}
           </div>
         </header>
+
+        {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
+        {billingEnabled && isSignedIn && <BillingNotice />}
 
         {/* Persistent Missing Keys Banner — visible on every screen */}
         {keysMissing && activeTab !== 'settings' && (

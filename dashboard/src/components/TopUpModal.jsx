@@ -97,6 +97,30 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
       return new Date(me.period_end).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
     } catch (_) { return null; }
   })();
+  // A monthly subscriber who keeps running out is offered the next plan up.
+  // The switch happens in the Stripe portal (a second plan cannot be bought
+  // through checkout): the new period starts that day, with credit for what
+  // is left of the current one.
+  const PLAN_ORDER = ['starter', 'creator', 'pro'];
+  const nextPlanName = PLAN_ORDER[PLAN_ORDER.indexOf(accountPlan) + 1] || null;
+  const nextPlan = packsFirst && me?.interval === 'month' && me?.status === 'active'
+    && !me?.cancel_at_period_end && PLAN_ORDER.includes(accountPlan)
+    ? plans.find((p) => p.plan === nextPlanName) || null
+    : null;
+  const switchPlan = async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    setBusyPrice('switch');
+    track('PlanSwitchClicked', { props: { from: accountPlan || null, to: nextPlanName, source } });
+    try {
+      const { url } = await apiJson('/api/billing/portal', { method: 'POST' });
+      window.location.href = url;
+    } catch (_) {
+      inFlightRef.current = false;
+      setBusyPrice(null);
+      alert('Could not open billing portal.');
+    }
+  };
 
   useEffect(() => {
     track(seenEvent,
@@ -262,6 +286,23 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
               <Loader2 className="animate-spin text-brass" />
             </div>
           )}
+        </div>
+      )}
+
+      {nextPlan && (
+        <div className="mt-3 card p-4 flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="flex-1 text-sm text-ink2">
+            <b className="text-ink font-medium">Running out every month?</b>{' '}
+            <span className="capitalize">{nextPlan.plan}</span> gives you{' '}
+            <b className="text-ink font-medium">{nextPlan.minutes} min</b> a month for{' '}
+            {fmt(nextPlan.amount, nextPlan.currency)}. Switch now and the new minutes start today;
+            what is left of your current plan is credited.
+          </div>
+          <button onClick={switchPlan} disabled={busyPrice !== null} className="btn-ghost whitespace-nowrap">
+            {busyPrice === 'switch'
+              ? <Loader2 size={16} className="animate-spin" />
+              : <>Switch to <span className="capitalize">{nextPlan.plan}</span></>}
+          </button>
         </div>
       )}
 
