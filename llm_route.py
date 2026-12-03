@@ -12,7 +12,11 @@ by environment and never required:
 Each is ``gemini`` (default) or ``xai``, and ``xai`` only takes effect with
 ``XAI_API_KEY`` set. With none of them set nothing here runs: the callers go
 straight to their Gemini code, as before. Nothing that sends an image, a frame
-or a video goes through this module.
+or a video goes through the xAI path.
+
+A second, separate opt-in at the end of this module routes two stages that
+send static frames (the 9:16 layout picker and Thumbnail Studio) to
+OpenRouter: ``LLM_ROUTE_LAYOUT`` and ``LLM_ROUTE_THUMBNAIL``.
 
 When a call is routed to xAI and xAI does not give a usable answer (HTTP
 error, timeout, credit or rate limit, a body that is not JSON, JSON that does
@@ -49,13 +53,14 @@ does on the hot path, besides the xAI request itself.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime as _dt
 import fcntl
 import json
 import os
 import time
-from typing import Callable, Iterable, List, Optional, Tuple, Type
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Type
 
 import httpx
 
@@ -720,3 +725,323 @@ def summarize(costs: Iterable[dict]) -> dict:
     if fallbacks:
         result["gemini_because"] = fallbacks
     return result
+
+
+# ----------------------------------------------------------------- openrouter
+# Opt-in OpenRouter routing for static-frame vision (layout picker) and
+# Thumbnail Studio (titles, concepts, description, image generation).
+# Whole-video Gemini stages (silent-video clip selection, screencast
+# detection, AI editor) stay on Google's Gemini SDK.
+OPENROUTER_STAGES = ("layout", "thumbnail")
+OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_DEFAULT_LAYOUT_MODEL = "google/gemini-3.1-flash-lite"
+OPENROUTER_DEFAULT_THUMBNAIL_MODEL = "google/gemini-3.7-flash"
+OPENROUTER_DEFAULT_IMAGE_MODEL = "google/gemini-3.1-flash-image"
+OPENROUTER_DEFAULT_TIMEOUT = 120.0
+
+
+class OpenRouterError(Exception):
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def openrouter_api_key() -> str:
+    key = _env("OPENROUTER_API_KEY")
+    if key:
+        return key
+    import llm_backend
+    if llm_backend.is_openrouter_url(llm_backend.base_url()):
+        return _env("LLM_API_KEY")
+    return ""
+
+
+def openrouter_base_url() -> str:
+    return (_env("OPENROUTER_BASE_URL") or OPENROUTER_DEFAULT_BASE_URL).rstrip("/")
+
+
+def openrouter_timeout() -> float:
+    return max(5.0, _num("OPENROUTER_TIMEOUT", OPENROUTER_DEFAULT_TIMEOUT))
+
+
+def openrouter_model(stage: str) -> str:
+    if stage == "layout":
+        return _env("OPENROUTER_LAYOUT_MODEL") or _env("OPENROUTER_MODEL") or OPENROUTER_DEFAULT_LAYOUT_MODEL
+    if stage == "image":
+        return _env("OPENROUTER_IMAGE_MODEL") or OPENROUTER_DEFAULT_IMAGE_MODEL
+    return _env("OPENROUTER_THUMBNAIL_MODEL") or _env("OPENROUTER_MODEL") or OPENROUTER_DEFAULT_THUMBNAIL_MODEL
+
+
+def configured_openrouter_route(stage: str) -> str:
+    raw = _env(f"LLM_ROUTE_{stage.upper()}").lower()
+    return "openrouter" if raw == "openrouter" else "gemini"
+
+
+def wants_openrouter(stage: str) -> bool:
+    """True when ``stage`` (``layout`` or ``thumbnail``) is opted in to
+    OpenRouter and an API key is configured."""
+    return configured_openrouter_route(stage) == "openrouter" and bool(openrouter_api_key())
+
+
+def _openrouter_client(**kwargs) -> httpx.Client:
+    """Factory so tests can swap in ``httpx.MockTransport``."""
+    t = openrouter_timeout()
+    return httpx.Client(timeout=httpx.Timeout(t, connect=min(10.0, t)), **kwargs)
+
+
+def _openrouter_headers(url: Optional[str] = None) -> dict:
+    import llm_backend
+    headers = {
+        "Authorization": f"Bearer {openrouter_api_key()}",
+        "Content-Type": "application/json",
+    }
+    target = url if url is not None else openrouter_base_url()
+    if llm_backend.is_openrouter_url(target):
+        headers.update(llm_backend.openrouter_headers())
+    return headers
+
+
+def _image_data_url(data: bytes, mime_type: str = "image/jpeg") -> str:
+    return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _extract_message_text(message: dict) -> str:
+    content = (message or {}).get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content
+            if isinstance(part, dict) and part.get("type") in (None, "text", "output_text")
+        )
+    return ""
+
+
+def openrouter_chat(
+    prompt: str,
+    *,
+    images: Optional[Sequence[bytes]] = None,
+    schema: Optional[Type] = None,
+    json_mode: bool = False,
+    model: Optional[str] = None,
+    stage: str = "thumbnail",
+    temperature: float = 0.2,
+) -> Tuple[str, dict]:
+    """One OpenRouter ``/chat/completions`` call (text or static JPEG frames).
+
+    Returns ``(content_text, usage_dict)``. Raises ``OpenRouterError``.
+    """
+    url = f"{openrouter_base_url()}/chat/completions"
+    chosen_model = model or openrouter_model(stage)
+    headers = _openrouter_headers(url)
+
+    if images:
+        user_content: object = [
+            {"type": "image_url", "image_url": {"url": _image_data_url(b)}}
+            for b in images
+        ] + [{"type": "text", "text": prompt}]
+    else:
+        user_content = prompt
+
+    messages = []
+    if schema is not None or json_mode:
+        messages.append({"role": "system", "content": "You answer with a single JSON object and nothing else."})
+    messages.append({"role": "user", "content": user_content})
+
+    formats: List[Optional[dict]] = []
+    if schema is not None:
+        formats.append({
+            "type": "json_schema",
+            "json_schema": {
+                "name": getattr(schema, "__name__", "response").lower(),
+                "schema": schema.model_json_schema(),
+            },
+        })
+        formats.append({"type": "json_object"})
+        formats.append(None)
+    elif json_mode:
+        formats.append({"type": "json_object"})
+        formats.append(None)
+    else:
+        formats.append(None)
+
+    last_rejection = ""
+    try:
+        with _openrouter_client() as client:
+            for fmt in formats:
+                body = {
+                    "model": chosen_model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "stream": False,
+                }
+                if fmt is not None:
+                    body["response_format"] = fmt
+                resp = client.post(url, json=body, headers=headers)
+                if fmt is not None and resp.status_code in (400, 422):
+                    low = resp.text.lower()
+                    if any(k in low for k in ("response_format", "json_schema", "json_object", "format")):
+                        last_rejection = resp.text[:200]
+                        continue
+                if resp.status_code >= 400:
+                    raise OpenRouterError(
+                        _classify_http(resp.status_code, resp.text),
+                        f"HTTP {resp.status_code}: {resp.text[:200]}",
+                    )
+                data = resp.json()
+                break
+            else:
+                raise OpenRouterError("http_400", f"response_format rejected: {last_rejection}")
+    except OpenRouterError:
+        raise
+    except httpx.TimeoutException as e:
+        raise OpenRouterError("timeout", type(e).__name__)
+    except httpx.HTTPError as e:
+        raise OpenRouterError("connect", f"{type(e).__name__}: {e}")
+    except Exception as e:
+        raise OpenRouterError("invalid_body", type(e).__name__)
+
+    try:
+        choice = (data.get("choices") or [{}])[0]
+        text = _extract_message_text(choice.get("message") or {})
+    except Exception as e:
+        raise OpenRouterError("invalid_body", type(e).__name__)
+    if choice.get("finish_reason") == "length":
+        raise OpenRouterError("truncated", "finish_reason=length")
+    return text, data.get("usage") or {}
+
+
+def openrouter_json(
+    prompt: str,
+    *,
+    images: Optional[Sequence[bytes]] = None,
+    schema: Optional[Type] = None,
+    model: Optional[str] = None,
+    stage: str = "thumbnail",
+) -> dict:
+    """One OpenRouter JSON completion (optional static JPEG frames + optional
+    pydantic schema validation). Raises ``OpenRouterError``."""
+    text, _ = openrouter_chat(
+        prompt, images=images, schema=schema, json_mode=True, model=model, stage=stage,
+    )
+    import gemini_worker  # local: keeps this module importable without the google SDK
+    try:
+        parsed = gemini_worker._parse_json_response_text(text)
+    except Exception as e:
+        raise OpenRouterError("invalid_json", str(e)[:200])
+    if not isinstance(parsed, dict):
+        raise OpenRouterError("invalid_json", "not a JSON object")
+    if schema is not None:
+        try:
+            parsed = schema.model_validate(parsed).model_dump()
+        except Exception as e:
+            raise OpenRouterError("schema", str(e)[:200])
+    return parsed
+
+
+def _decode_data_url_image(url: str) -> Optional[bytes]:
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return None
+    head, sep, payload = url.partition(",")
+    if not sep or ";base64" not in head:
+        return None
+    try:
+        return base64.b64decode(payload)
+    except Exception:
+        return None
+
+
+def _extract_image_bytes(message: dict) -> Optional[bytes]:
+    """Extract the first generated image's bytes from an OpenRouter message."""
+    if not isinstance(message, dict):
+        return None
+    for item in message.get("images") or []:
+        if isinstance(item, str):
+            raw = _decode_data_url_image(item)
+            if raw:
+                return raw
+            continue
+        if not isinstance(item, dict):
+            continue
+        img_url = item.get("image_url")
+        url = img_url.get("url") if isinstance(img_url, dict) else item.get("url")
+        raw = _decode_data_url_image(url or "")
+        if raw:
+            return raw
+        if isinstance(item.get("b64_json"), str):
+            try:
+                return base64.b64decode(item["b64_json"])
+            except Exception:
+                pass
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            img_url = part.get("image_url")
+            url = img_url.get("url") if isinstance(img_url, dict) else part.get("url")
+            raw = _decode_data_url_image(url or "")
+            if raw:
+                return raw
+            inline = part.get("inline_data")
+            if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+                try:
+                    return base64.b64decode(inline["data"])
+                except Exception:
+                    pass
+    return None
+
+
+def openrouter_generate_image(
+    prompt: str,
+    *,
+    reference_images: Optional[Sequence[bytes]] = None,
+    aspect_ratio: str = "16:9",
+    model: Optional[str] = None,
+) -> bytes:
+    """Generate one image via OpenRouter ``/chat/completions`` with
+    ``modalities=["image", "text"]``. Returns raw image bytes or raises
+    ``OpenRouterError``."""
+    url = f"{openrouter_base_url()}/chat/completions"
+    chosen_model = model or openrouter_model("image")
+    headers = _openrouter_headers(url)
+
+    if reference_images:
+        user_content: object = [
+            {"type": "image_url", "image_url": {"url": _image_data_url(b)}}
+            for b in reference_images
+        ] + [{"type": "text", "text": prompt}]
+    else:
+        user_content = prompt
+
+    body = {
+        "model": chosen_model,
+        "messages": [{"role": "user", "content": user_content}],
+        "modalities": ["image", "text"],
+        "image_config": {"aspect_ratio": aspect_ratio},
+        "stream": False,
+    }
+    try:
+        with _openrouter_client() as client:
+            resp = client.post(url, json=body, headers=headers)
+    except httpx.TimeoutException as e:
+        raise OpenRouterError("timeout", type(e).__name__)
+    except httpx.HTTPError as e:
+        raise OpenRouterError("connect", f"{type(e).__name__}: {e}")
+    if resp.status_code >= 400:
+        raise OpenRouterError(
+            _classify_http(resp.status_code, resp.text),
+            f"HTTP {resp.status_code}: {resp.text[:200]}",
+        )
+    try:
+        data = resp.json()
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+    except Exception as e:
+        raise OpenRouterError("invalid_body", type(e).__name__)
+    raw = _extract_image_bytes(message)
+    if not raw:
+        reason = choice.get("finish_reason")
+        raise OpenRouterError("no_image", f"OpenRouter returned no image (finish_reason={reason})")
+    return raw
