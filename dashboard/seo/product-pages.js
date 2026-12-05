@@ -708,7 +708,7 @@ const arcadsFaq = [
 const arcadsAlternative = () => ({
   path: ARCADS_PATH,
   published: '2026-10-30',
-  updated: '2026-10-30',
+  updated: '2026-12-01',
   title: 'Arcads Alternative: AI UGC Ads From ~$0.65 a Video',
   description: `An open source alternative to Arcads: product URL in, 20-25 s UGC ad with a lip-synced AI actor out, about ${UGC.lowCost} a video on your own keys.`,
   h1: 'A pay-per-video alternative to Arcads for AI UGC ads',
@@ -735,6 +735,7 @@ const arcadsAlternative = () => ({
   ],
   body: `
 <h2>Arcads vs OpenShorts AI Shorts</h2>
+<p class="checked">Arcads terms checked ${esc(longDate(ARCADS.checked))} on arcads.ai and its help centre; OpenShorts figures are our current plans.</p>
 <table>
 <thead><tr><th></th><th>OpenShorts AI Shorts</th><th>Arcads</th></tr></thead>
 <tbody>

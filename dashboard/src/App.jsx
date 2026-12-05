@@ -23,6 +23,7 @@ import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
+import BillingNotice from './components/BillingNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import PlanChoiceModal from './components/PlanChoiceModal';
@@ -1901,6 +1902,9 @@ function App() {
             )}
           </div>
         </header>
+
+        {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
+        {billingEnabled && isSignedIn && <BillingNotice />}
 
         {keysMissing && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">

@@ -202,7 +202,7 @@ send every clip straight to all of them, or schedule it, without downloading a
 file. Posting runs on Upload-Post and is already set up.</li>
 <li><strong>Autopilot.</strong> Connect your YouTube channel and every new video
 is clipped on its own; the best clips are scheduled to your socials, one a day,
-at the hour you choose. <a href="/auto-clip">How Autopilot works</a>.</li>
+at the hour you choose. <a href="/platforms/youtube#autopilot">How Autopilot works</a>.</li>
 </ul>
 <p>The free plan is download only. Self-hosted, you can post with your own
 Upload-Post account; Autopilot is Cloud only.</p>

@@ -15,6 +15,7 @@ Pipeline:
 import os
 import re
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import time
 import subprocess
 
@@ -363,11 +364,13 @@ Return a JSON object:
 IMPORTANT: Use REAL pain points from user reviews when available. Real frustrations make the best UGC content.
 Include 5-8 pain points, 4-6 emotional hooks, and 4+ viral angles."""
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
+    response = llm_route.respond(
+        "text", prompt,
+        lambda: client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        ))
 
     raw = response.text
     if not raw:

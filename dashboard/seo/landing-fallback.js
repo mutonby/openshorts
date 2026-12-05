@@ -195,6 +195,7 @@ ${NAV_SCRIPT}
 
 <section id="pricing" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">Free plan vs paid: what you actually get</h2>
+  <p style="${S.muted};max-width:48rem">Your first video is free, up to 60 minutes. Then 20 free minutes a month, no credit card. Cancel anytime. Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.</p>
   <div style="${S.grid};max-width:56rem">
     ${card('OpenShorts self-hosted &middot; $0', EDITIONS.selfHosted.summary)}
     ${card('OpenShorts Cloud &middot; free tier, then from $12/month', EDITIONS.cloud.summary)}
@@ -202,7 +203,7 @@ ${NAV_SCRIPT}
 </div></section>
 
 <section id="features" style="${S.section}"><div style="${S.wrap}">
-  <h2 style="${S.h2}">AI clipping that finds the moments worth posting</h2>
+  <h2 style="${S.h2}">AI clip generator that finds the moments worth posting</h2>
   <div style="${S.grid}">${FEATURES.map(([t, b]) => card(t, b)).join('')}</div>
 </div></section>
 
@@ -215,8 +216,9 @@ ${NAV_SCRIPT}
 
 <section id="comparison" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">OpenShorts vs Opus Clip, Klap and Vizard</h2>
-  <p style="${S.muted};max-width:48rem">Entry pricing checked 5 October 2026. OpenShorts is $0 self-hosted or $12/month hosted without a watermark, billed monthly. 2short.ai starts at $9.90/month, Submagic at $12, Klap at $14 and Vizard at $14.50 a month on yearly billing, Opus Clip at $15/month and Quso (formerly Vidyo.ai) at $19/month yearly. OpenShorts is the only open source and self-hostable option.</p>
+  <p style="${S.muted};max-width:48rem">Entry pricing checked 5 October 2026. OpenShorts is $0 self-hosted or $12/month hosted without a watermark, billed monthly. 2short.ai starts at $9.90/month, Submagic at $12, Klap at $14.50 and Vizard at $14.50 a month on yearly billing, Opus Clip at $15/month and Quso (formerly Vidyo.ai) at $19/month yearly. OpenShorts is the only open source and self-hostable option.</p>
   <h3 style="${S.h3};margin-top:1.5rem">Switching from another tool?</h3>
+  <p style="${S.muted};max-width:48rem">Leaving Opus Clip? The <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.</p>
   <p style="${S.muted}">${SWITCHING.map(link).join(' &middot; ')}</p>
   <p style="${S.muted}">
     <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> &middot;
@@ -228,7 +230,7 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/youtube-transcript-generator">YouTube transcript generator</a> &middot;
     <a style="${S.a}" href="/youtube-tag-generator">YouTube tag generator</a> &middot;
     <a style="${S.a}" href="/video-aspect-ratio-converter">Video to 9:16 converter</a> &middot;
-    <a style="${S.a}" href="/auto-clip">Auto clip</a> &middot;
+    <a style="${S.a}" href="/platforms/youtube#autopilot">Auto clip</a> &middot;
     <a style="${S.a}" href="/youtube-automation">YouTube automation</a> &middot;
     <a style="${S.a}" href="/platforms">All platforms</a> &middot;
     <a style="${S.a}" href="/use-cases">Use cases</a> &middot;
@@ -243,7 +245,7 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/use-cases/sermons">Sermon clip maker</a> &middot;
     <a style="${S.a}" href="/how-to/clip-a-youtube-video">How to clip a YouTube video</a> &middot;
     <a style="${S.a}" href="/pricing">Pricing</a> &middot;
-    <a style="${S.a}" href="/open-source-video-clipper">Open source video clipper</a> &middot;
+    <a style="${S.a}" href="/self-hosted-ai-clip-maker#open-source-video-clipper">Open source video clipper</a> &middot;
     <a style="${S.a}" href="/self-hosted-ai-clip-maker">Self-hosted AI clip maker</a> &middot;
     <a style="${S.a}" href="/open-source-ai-video-generator">Open source AI video generator</a> &middot;
     <a style="${S.a}" href="/podcast-to-shorts">Podcast clips</a> &middot;
@@ -255,11 +257,9 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/opus-clip-pricing">Opus Clip pricing</a> &middot;
     <a style="${S.a}" href="/opus-ai">Opus AI</a> &middot;
     <a style="${S.a}" href="/vizard-ai">Vizard AI</a> &middot;
-    <a style="${S.a}" href="/vizard-ai-video-to-text">Vizard AI video to text</a> &middot;
     <a style="${S.a}" href="/alternatives/vidyo-ai">Vidyo.ai (Quso) alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/2short">2short AI alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/sendshort">SendShort alternative</a> &middot;
-    <a style="${S.a}" href="/submagic-reviews">Submagic review</a> &middot;
     <a style="${S.a}" href="/mcp">MCP server &amp; API</a> &middot;
     <a style="${S.a}" href="/automate-shorts-api">Automate shorts via API</a> &middot;
     <a style="${S.a}" href="/n8n-youtube-shorts-automation">n8n template: channel on autopilot</a>

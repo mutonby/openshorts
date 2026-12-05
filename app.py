@@ -2526,6 +2526,22 @@ def _check_instance_marker():
     return False
 
 
+async def _llm_route_watch():
+    """Every LLM_ROUTE_WATCH_SECONDS: refresh the xAI balance in the shared
+    state (in a thread: it is an HTTP call) and send the spending guard's
+    pause/resume and account alerts. Stops when this instance drains; the
+    alerts wait in the state file for the next instance."""
+    import llm_route
+    interval = max(30.0, float(os.environ.get("LLM_ROUTE_WATCH_SECONDS", "120") or 120))
+    while not _draining:
+        try:
+            for text in await asyncio.to_thread(llm_route.watch_tick):
+                await _alerts.notify(f"🧮 {text}")
+        except Exception as e:
+            print(f"⚠️  LLM route watch error: {type(e).__name__}: {e}")
+        await asyncio.sleep(interval)
+
+
 async def _handover_watch():
     while not _draining:
         await asyncio.sleep(HANDOVER_CHECK_INTERVAL)
@@ -4849,6 +4865,10 @@ async def lifespan(app: FastAPI):
         # a single job-failure alert is easy to miss and ingest stays broken
         # until someone tops the balance up.
         asyncio.create_task(_alerts.proxy_watch_loop())
+        # Text model calls routed to xAI (llm_route): keep the cached credit
+        # balance fresh for the job processes and say when the spending guard
+        # pauses or resumes them. Idle unless a stage is routed.
+        asyncio.create_task(_llm_route_watch())
         # One Telegram message a day with the figures and every alert that was
         # not urgent (cloud/alerts.hold); only the active instance sends it.
         _alerts.configure_digest(OUTPUT_DIR)
@@ -4928,6 +4948,10 @@ def _lease_project_request(request, job_id):
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(_ProjectLeaseMiddleware)
 
+# Swagger UI, ReDoc and the OpenAPI schema stay out of search results
+# (X-Robots-Tag: noindex). Outermost, so every response on those paths has it.
+import robots_headers
+
 
 class _QuietAccessLog(__import__("logging").Filter):
     """Drop the access-log line of a successful status poll, config read or
@@ -4980,6 +5004,7 @@ app.add_middleware(
 if BILLING_ENABLED:
     # Outside CORS: the support-ops routes never answer a browser.
     app.add_middleware(cloud.support_ops.CorsGuard)
+app.add_middleware(robots_headers.NoindexDocs)
 
 # --- Who may read /videos and /thumbnails ------------------------------------
 # A job id used to be the whole lock on a job's clips and on the untouched

@@ -12,6 +12,7 @@ prefix per user and come back as presigned URLs.
 import base64
 import hashlib
 import io
+import json
 import secrets
 from datetime import datetime, timezone
 
@@ -57,6 +58,8 @@ class _FakeS3:
     def __init__(self, objects=None):
         self.objects = dict(objects or {})
         self.presigned = []
+        self.gets = 0
+        self.lists = 0
 
     def upload_file(self, path, bucket, key, ExtraArgs=None):
         self.objects[key] = open(path, "rb").read()
@@ -73,12 +76,14 @@ class _FakeS3:
 
         class _P:
             def paginate(self, Bucket, Prefix):
+                fake.lists += 1
                 when = datetime(2026, 10, 1, tzinfo=timezone.utc)
                 yield {"Contents": [{"Key": k, "LastModified": when}
                                     for k in sorted(fake.objects) if k.startswith(Prefix)]}
         return _P()
 
     def get_object(self, Bucket, Key):
+        self.gets += 1
         return {"Body": io.BytesIO(self.objects[Key])}
 
 
@@ -93,7 +98,13 @@ class TestActorStorage:
         })
         monkeypatch.setattr(s3_uploader, "get_s3_client", lambda: fake)
         monkeypatch.setenv("AWS_S3_PUBLIC_BUCKET", "bucket")
-        return s3_uploader, fake
+        for name in s3_uploader._R2_ENV:
+            monkeypatch.delenv(name, raising=False)
+        s3_uploader._invalidate_actor_gallery_cache()
+        s3_uploader._video_gallery_cache["data"] = None
+        yield s3_uploader, fake
+        s3_uploader._invalidate_actor_gallery_cache()
+        s3_uploader._video_gallery_cache["data"] = None
 
     def test_owned_actor_goes_private_and_comes_back_presigned(self, s3, tmp_path):
         mod, fake = s3
@@ -131,3 +142,142 @@ class TestActorStorage:
         assert mine[0]["mine"] and mine[0]["description"] == "mine (holding Acme)"
         assert mine[0]["url"].startswith("https://signed.example/private/actors/me/")
         assert not any("/them/" in i["url"] for i in mine)
+
+    def test_shared_gallery_is_read_from_s3_once_per_ttl(self, s3, monkeypatch):
+        mod, fake = s3
+        clock = [1000.0]
+        monkeypatch.setattr(mod.time_module, "time", lambda: clock[0])
+        first = mod.list_actor_gallery()
+        gets, lists = fake.gets, fake.lists
+        assert (gets, lists) == (1, 1)
+        for _ in range(5):
+            assert mod.list_actor_gallery() == first
+        assert (fake.gets, fake.lists) == (gets, lists)
+        clock[0] += mod.CACHE_TTL_SECONDS + 1
+        mod.list_actor_gallery()
+        assert (fake.gets, fake.lists) == (gets + 1, lists + 1)
+
+    def test_new_shared_actor_shows_up_at_once(self, s3, tmp_path):
+        mod, _ = s3
+        assert len(mod.list_actor_gallery()) == 1
+        img = tmp_path / "actor_4.png"
+        img.write_bytes(b"x" * 2000)
+        mod.upload_actor_to_s3(str(img), description="new face")
+        assert len(mod.list_actor_gallery()) == 2
+
+    def test_own_actors_are_never_served_from_the_cache(self, s3, tmp_path):
+        mod, _ = s3
+        assert not any(i.get("mine") for i in mod.list_actor_gallery("me"))
+        img = tmp_path / "actor_5.png"
+        img.write_bytes(b"x" * 2000)
+        mod.upload_actor_to_s3(str(img), description="mine", owner_tag="me")
+        mine = mod.list_actor_gallery("me")
+        assert mine[0]["mine"] and mine[0]["description"] == "mine"
+        assert not any(i.get("mine") for i in mod.list_actor_gallery("them"))
+
+    def test_callers_cannot_change_the_cached_gallery(self, s3):
+        mod, _ = s3
+        mod.list_actor_gallery()[0]["description"] = "edited"
+        assert mod.list_actor_gallery()[0]["description"] == "young woman smiling"
+
+    def test_a_failed_listing_is_not_cached(self, s3, monkeypatch):
+        mod, fake = s3
+        real = fake.get_paginator
+
+        def broken(name):
+            raise RuntimeError("s3 down")
+        monkeypatch.setattr(fake, "get_paginator", broken)
+        assert mod.list_actor_gallery() == []
+        monkeypatch.setattr(fake, "get_paginator", real)
+        assert len(mod.list_actor_gallery()) == 1
+
+
+class TestGalleryOnR2:
+    """With the R2 media bucket and its custom domain configured, the galleries
+    live in R2 under gallery/ and are served from that domain."""
+
+    BASE = "https://cdn.example.test"
+
+    @pytest.fixture()
+    def r2(self, monkeypatch):
+        s3_uploader = pytest.importorskip("s3_uploader")
+        old = "https://old-bucket.s3.eu-west-3.amazonaws.com"
+        fake = _FakeS3({
+            "gallery/avatars/actor_1_ab12cd34.png": b"png",
+            "gallery/avatars/actor_1_ab12cd34.json":
+                b'{"description": "young woman smiling (holding Acme invoicing app)"}',
+            "gallery/videos/abc12345/video.mp4": b"mp4",
+            "gallery/videos/abc12345/actor.png": b"png",
+            "gallery/videos/abc12345/metadata.json": json.dumps({
+                "video_id": "abc12345",
+                "video_url": f"{old}/videos/abc12345/video.mp4",
+                "actor_url": f"{old}/videos/abc12345/actor.png",
+            }).encode(),
+            "users/u1/job/clip.mp4": b"not gallery",
+        })
+        s3_called = []
+        monkeypatch.setattr(s3_uploader, "get_s3_client", lambda: s3_called.append(1))
+        monkeypatch.setattr(s3_uploader, "_r2_client", lambda env: fake)
+        for name, value in (("R2_ENDPOINT", "https://r2.example.test"), ("R2_BUCKET", "media"),
+                            ("R2_ACCESS_KEY_ID", "k"), ("R2_SECRET_ACCESS_KEY", "s"),
+                            ("R2_PUBLIC_BASE", self.BASE + "/")):
+            monkeypatch.setenv(name, value)
+        s3_uploader._invalidate_actor_gallery_cache()
+        s3_uploader._video_gallery_cache["data"] = None
+        yield s3_uploader, fake, s3_called
+        s3_uploader._invalidate_actor_gallery_cache()
+        s3_uploader._video_gallery_cache["data"] = None
+
+    def test_shared_actors_are_served_from_the_custom_domain(self, r2):
+        mod, _, s3_called = r2
+        images = mod.list_actor_gallery()
+        assert [i["url"] for i in images] == [f"{self.BASE}/gallery/avatars/actor_1_ab12cd34.png"]
+        assert images[0]["key"] == "avatars/actor_1_ab12cd34.png"
+        assert images[0]["description"] == "young woman smiling"
+        assert not s3_called
+
+    def test_uploads_land_under_the_gallery_prefix(self, r2, tmp_path):
+        mod, fake, _ = r2
+        img = tmp_path / "actor_9.png"
+        img.write_bytes(b"x" * 2000)
+        url = mod.upload_actor_to_s3(str(img), description="new face")
+        key = url[len(self.BASE) + 1:]
+        assert key.startswith("gallery/avatars/actor_9_") and key in fake.objects
+        assert key.rsplit(".", 1)[0] + ".json" in fake.objects
+        assert len(mod.list_actor_gallery()) == 2
+
+    def test_own_actor_gets_a_custom_domain_link_not_a_signed_s3_one(self, r2, tmp_path):
+        mod, fake, _ = r2
+        img = tmp_path / "actor_8.png"
+        img.write_bytes(b"x" * 2000)
+        url = mod.upload_actor_to_s3(str(img), description="mine (holding Acme)", owner_tag="me")
+        assert url.startswith(f"{self.BASE}/gallery/private/actors/me/")
+        assert not fake.presigned
+        mine = mod.list_actor_gallery("me")
+        assert mine[0]["mine"] and mine[0]["url"] == url
+        assert not any(i.get("mine") for i in mod.list_actor_gallery("them"))
+
+    def test_video_gallery_links_point_at_where_the_files_are_now(self, r2):
+        mod, _, _ = r2
+        videos = mod.list_video_gallery()
+        assert len(videos) == 1
+        assert videos[0]["video_url"] == f"{self.BASE}/gallery/videos/abc12345/video.mp4"
+        assert videos[0]["actor_url"] == f"{self.BASE}/gallery/videos/abc12345/actor.png"
+
+    def test_new_gallery_video_goes_to_r2(self, r2, tmp_path):
+        mod, fake, _ = r2
+        video = tmp_path / "v.mp4"
+        video.write_bytes(b"v" * 10)
+        actor = tmp_path / "a.png"
+        actor.write_bytes(b"a" * 10)
+        res = mod.upload_video_to_gallery(str(video), str(actor), {"title": "t"}, video_id="new00001")
+        assert res["video_url"] == f"{self.BASE}/gallery/videos/new00001/video.mp4"
+        assert {"gallery/videos/new00001/video.mp4", "gallery/videos/new00001/actor.png",
+                "gallery/videos/new00001/metadata.json"} <= set(fake.objects)
+        assert len(mod.list_video_gallery()) == 2
+
+    def test_half_configured_r2_keeps_the_s3_bucket(self, r2, monkeypatch):
+        mod, _, s3_called = r2
+        monkeypatch.delenv("R2_PUBLIC_BASE")
+        mod.list_actor_gallery()
+        assert s3_called

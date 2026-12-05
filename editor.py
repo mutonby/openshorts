@@ -1,5 +1,6 @@
 import os
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import re
 import subprocess
 import time
@@ -434,11 +435,13 @@ class VideoEditor:
         Output JSON only: {{"filter_string": "..."}}
         """
         try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
+            response = llm_route.respond(
+                "text", prompt,
+                lambda: self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                ))
             text = (response.text or "").strip()
             start_idx = text.find('{')
             end_idx = text.rfind('}')

@@ -1,5 +1,5 @@
 /* The free tools (/tools) and the two automation pages built around
- * Autopilot (/auto-clip, /youtube-automation).
+ * Autopilot (/platforms/youtube#autopilot, /youtube-automation).
  *
  * Tool pages carry `tool: { entry, html }`. The html is the tool's real form,
  * rendered straight into the static document right under the H1, so it is in
@@ -91,7 +91,7 @@ const toolsHub = () => ({
   updated: PUBLISHED,
   cta: false,
   relatedTitle: 'Also on this site',
-  related: ['/auto-clip', '/youtube-automation', '/free-ai-clip-generator'],
+  related: ['/platforms/youtube', '/youtube-automation', '/free-ai-clip-generator'],
   body: `
 <div class="tools-grid">
 ${TOOLS.map((t) => `<a href="${t.path}"><strong>${esc(t.name)}</strong><span>${esc(t.blurb)}</span></a>`).join('\n')}
@@ -125,7 +125,7 @@ cut into several vertical clips with subtitles and the speaker kept in frame,
 that is <a href="/free-ai-clip-generator">the free AI clip generator</a>: 20 free
 minutes a month on OpenShorts Cloud, or unlimited if you self-host the MIT
 licensed code. To have every new upload on your channel clipped without opening
-anything, see <a href="/auto-clip">auto clip with Autopilot</a>.</p>
+anything, see <a href="/platforms/youtube#autopilot">auto clip with Autopilot</a>.</p>
 `,
   faq: [],
 })

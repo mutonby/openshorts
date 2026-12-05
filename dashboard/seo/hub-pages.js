@@ -3,7 +3,7 @@
  * Each hub is the parent of a cluster. The platform pages and the sermon page
  * live under their hub's path (/platforms/youtube, /use-cases/sermons, ...);
  * the pages that were already ranking on a flat URL (/podcast-to-shorts,
- * /gta-5-clips, /auto-clip, /how-openshorts-works, ...) stay where they are and
+ * /gta-5-clips, /how-openshorts-works, ...) stay where they are and
  * are only listed here, with a breadcrumb pointing back at the hub.
  *
  * A card is rendered only when a page with that path is actually built (the
@@ -150,7 +150,6 @@ export const USE_CASE_CHILDREN = [
   { path: '/gta-6-clips', name: 'GTA 6 clips', blurb: 'Console captures and stream VODs into TikToks, facecam kept, silent footage handled.' },
   { path: '/wow-forever-clips', name: 'WoW Forever clips', blurb: 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips with the facecam kept.' },
   { path: '/auto-reframe', name: 'Auto reframe 9:16', blurb: 'Horizontal to vertical by tracking the speaker, stacking two, or keeping the screen.' },
-  { path: '/auto-clip', name: 'Auto clip', blurb: 'Every new upload on your channel clipped on its own, with your rules.' },
   { path: '/youtube-automation', name: 'YouTube automation', blurb: 'Autopilot, n8n or the API: automate a real channel, not a content farm.' },
   { path: '/ai-ugc-video-generator', name: 'AI UGC video generator', blurb: 'Short product videos with an AI presenter, for ads and social.' },
 ]
@@ -196,6 +195,7 @@ export const GUIDE_CHILDREN = [
   { path: '/how-to/best-time-to-post-youtube-shorts', name: 'Best time to post YouTube Shorts', blurb: 'No universal answer: find your viewers\' hours in Analytics and test them.' },
   { path: '/how-openshorts-works', name: 'How OpenShorts works', blurb: 'The full pipeline, from the link to a captioned 9:16 clip.' },
   { path: '/self-hosted-ai-clip-maker', name: 'Self-host the clip maker', blurb: 'Docker setup, hardware, your own keys, and the real cost against credits.' },
+  { path: '/blog/qwen4-vs-gemini-clip-picker', name: 'Qwen4 vs Gemini as the clip picker', blurb: 'A local open model on a Mac against the cloud default, measured on the same video.' },
   { path: '/n8n-youtube-shorts-automation', name: 'Automate Shorts with n8n', blurb: 'The importable workflow: channel in, approved Shorts out.' },
   { path: '/automate-shorts-api', name: 'Automate Shorts with the API', blurb: 'One POST in, one signed webhook out, no polling.' },
   { path: '/mcp', name: 'Clip from an AI agent (MCP)', blurb: 'Drive the whole pipeline from Claude, ChatGPT or n8n.' },

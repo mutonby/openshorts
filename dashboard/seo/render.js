@@ -74,6 +74,9 @@ li{margin-bottom:.45rem}
 table{width:100%;border-collapse:collapse;margin:1.25rem 0 1.5rem;font-size:.9rem;
   display:block;overflow-x:auto;white-space:nowrap}
 @media(min-width:52rem){table{display:table;white-space:normal}}
+.glance table{display:table;white-space:normal;table-layout:fixed;overflow-wrap:break-word}
+.glance th:first-child{width:26%}
+@media(max-width:40rem){.glance table{font-size:.8rem}.glance th,.glance td{padding:.55rem .45rem}}
 th,td{text-align:left;padding:.7rem .9rem;border-bottom:1px solid var(--rule);vertical-align:top}
 th{font-size:.7rem;font-family:var(--mono);letter-spacing:.08em;text-transform:uppercase;
   color:var(--muted);font-weight:500}
@@ -274,6 +277,10 @@ const hreflangLinks = (page) => {
 
 /* Tools and hubs are sites-within-the-site, not authored articles. */
 const WEBSITE_PATHS = new Set(['/', '/tools'])
+/* A page can carry its own social image (`image`, a path under public/);
+ * every other page shares the site's. */
+const pageImage = (page) => (page.image ? `${SITE.url}${page.image}` : SITE.ogImage)
+
 const ogType = (page) =>
   page.ogType || (page.tool || page.noindex || WEBSITE_PATHS.has(page.path) ? 'website' : 'article')
 
@@ -325,7 +332,7 @@ const articleNode = (page) => ({
   mainEntityOfPage: `${SITE.url}${page.path}`,
   author: { '@id': `${SITE.url}/#organization` },
   publisher: { '@id': `${SITE.url}/#organization` },
-  image: SITE.ogImage,
+  image: pageImage(page),
 })
 
 const buildGraph = (page) => {
@@ -382,7 +389,6 @@ const FOOTER_COLUMNS = [
     ['/gta-6-clips', 'GTA 6 clips'],
     ['/wow-forever-clips', 'WoW Forever clips'],
     ['/auto-reframe', 'Auto reframe'],
-    ['/auto-clip', 'Auto clip'],
     ['/youtube-automation', 'YouTube automation'],
     ['/ai-ugc-video-generator', 'AI UGC video generator', { optional: true }],
   ]],
@@ -415,7 +421,6 @@ const FOOTER_COLUMNS = [
     ['/how-to/best-time-to-post-youtube-shorts', 'Best time to post YouTube Shorts'],
     ['/how-openshorts-works', 'How it works'],
     ['/self-hosted-ai-clip-maker', 'Self-hosted AI clip maker'],
-    ['/open-source-video-clipper', 'Open source video clipper'],
     ['/mcp', 'MCP server and API'],
     ['/automate-shorts-api', 'Automate shorts with the API'],
     ['/n8n-youtube-shorts-automation', 'n8n YouTube Shorts automation'],
@@ -426,14 +431,13 @@ const FOOTER_PRODUCT = [
   [`${SITE.url}/`, 'OpenShorts'],
   ['/pricing', 'Pricing'],
   ['/open-source-ai-video-generator', 'Open source AI video generator'],
+  ['/blog', 'Blog'],
   [SITE.repo, 'Source on GitHub'],
 ]
 
 const FOOTER_MORE = [
   ['/opus-ai', 'Opus AI'],
   ['/vizard-ai', 'Vizard AI'],
-  ['/vizard-ai-video-to-text', 'Vizard AI video to text'],
-  ['/submagic-reviews', 'Submagic review'],
   ['/alternatives/vidyo-ai', 'Vidyo.ai (Quso)'],
   ['/alternatives/2short', '2short AI'],
   ['/alternatives/sendshort', 'SendShort'],
@@ -639,12 +643,12 @@ ${page.noindex ? '' : ATTRIBUTION}
 <meta property="og:url" content="${canonical}">
 <meta property="og:title" content="${esc(page.title)}">
 <meta property="og:description" content="${esc(page.description)}">
-<meta property="og:image" content="${SITE.ogImage}">
+<meta property="og:image" content="${pageImage(page)}">
 <meta property="og:site_name" content="${SITE.name}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(page.title)}">
 <meta name="twitter:description" content="${esc(page.description)}">
-<meta name="twitter:image" content="${SITE.ogImage}">
+<meta name="twitter:image" content="${pageImage(page)}">
 <style>${CSS}</style>
 <script type="application/ld+json">${JSON.stringify(buildGraph(page))}</script>
 </head>

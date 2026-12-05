@@ -177,6 +177,7 @@ const ytClipFaq = [
   { q: 'Can I clip someone else\'s YouTube video?', a: 'Only with the rights to it: your own channel, a client\'s channel you manage, a guest\'s episode with their permission, or licensed and public-domain footage. Every job asks you to confirm that. Reposting other people\'s videos without permission is copyright infringement and the platforms remove it.' },
   { q: 'Can I use it as a YouTube trimmer to cut one part of a video?', a: 'Partly. After you paste the link, "clip only part of it" sets a start and an end on two sliders in 5-second steps (the stretch has to be at least a minute long), and only that stretch is analysed and counted against your minutes. The AI then cuts its clips from inside it, and the clip editor lets you trim or extend each clip on word boundaries. What it does not do is export one exact, hand-picked segment as it is; for that, the guide on how to clip a YouTube video covers YouTube Studio and ffmpeg.' },
   { q: 'Do I need to download the YouTube video first?', a: 'No. Paste the link and OpenShorts fetches the video itself, so there is no downloader or converter step. Only for private or members-only videos do you download the file from YouTube Studio and upload it instead.' },
+  { q: 'Can it auto clip every new video on my channel?', a: `Yes, with Autopilot on a paid plan (from $${CLOUD.lowPrice}/month). It checks your connected channel about once an hour and clips each new video on its own: only videos published after you switch it on, at most one a day, up to the minute cap you set. With autopublish on, it schedules the best clips one a day.` },
   { q: 'How is it different from Opus Clip or Vizard?', a: `All three take a YouTube link and return vertical clips. Opus Clip and Vizard are closed cloud products with free plans of 60 credits a month (checked ${longDate(COMPETITORS['opus-clip'].checked)}); OpenShorts is open source and can be self-hosted, and its hosted plans are billed monthly from $${CLOUD.lowPrice}. Vizard has the more complete hand-editing timeline, and Opus Clip the larger caption-style library.` },
 ]
 
@@ -187,7 +188,8 @@ const youtubeClipMaker = () => common('/platforms/youtube', {
   description: `Clip a YouTube video from its link: AI picks the 15-60 s moments, reframes them to 9:16 and adds captions. First video free up to ${FIRST_VIDEO_MINUTES} min, watermarked.`,
   h1: 'YouTube clip maker: clip a YouTube video from its link',
   breadcrumb: [{ name: 'Platforms', path: '/platforms' }, { name: 'YouTube clip maker' }],
-  updated: ANSWER_REVISED,
+  // Autopilot section added when /auto-clip was folded in here (Dec 2026).
+  updated: '2026-12-01',
   lede: `OpenShorts is an AI YouTube clip maker: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. ${ANSWER_PRICE}`,
   tool: { entry: 'tool-paste-link', html: widget('https://www.youtube.com/watch?v=...', 'YouTube video link') },
   cta: {
@@ -305,6 +307,31 @@ you keep; Klap counts clips; 2short.ai counts hours analysed and takes YouTube
 links only on its free plan. OpenShorts Cloud also counts source minutes, which
 is why picking a stretch of a long video matters there, and the self-hosted
 edition counts nothing.</p>
+
+<h2 id="autopilot">Auto clip: every new upload clipped on its own</h2>
+<p>Auto clipping means software watches a long video, picks the moments that
+stand on their own and cuts them into short vertical clips, which is what this
+page does for any link you paste. <strong>Autopilot</strong> does it for every
+new upload on your YouTube channel without you opening anything: connect the
+channel once and it checks about once an hour, clips each new video through the
+same pipeline, emails you when the clips are ready and, if you turn on
+autopublish, schedules the best 1 to 5 of them one a day, at your hour and in
+your time zone, on the accounts you pick.</p>
+<p>The rules are conservative, because it spends your plan's minutes while you
+are not looking:</p>
+<ul>
+<li><strong>Only new videos.</strong> Switching it on never clips your back catalogue: only videos published after that moment, and only while they are at most 3 days old.</li>
+<li><strong>One automatic video a day.</strong> Publish three in a day and the others wait for you; you can still clip up to 5 more a day by hand from the same tab.</li>
+<li><strong>A cap per video.</strong> It clips the first 10, 20, 30, 45, 60 or 90 minutes of each video (30 by default), so a three-hour stream cannot empty your plan.</li>
+<li><strong>Shorts are skipped.</strong> A video that is already a Short is not clipped again.</li>
+<li><strong>Twitch too, read-only.</strong> Connect Twitch and each new past broadcast is clipped once the stream has ended, from the stretch your viewers clipped most rather than the first minutes; nothing is ever posted to Twitch.</li>
+</ul>
+<p>Autopilot runs on your plan's minutes, so it is in every paid plan from
+$${CLOUD.lowPrice}/month and not in the free one, where you clip by hand.
+Autopublish is off until you turn it on, and TikTok clips arrive as drafts you
+post from the app. The other ways to automate a channel (the n8n template, with a
+person approving each clip, or the API and MCP server for your own scripts) are
+on <a href="/youtube-automation">YouTube automation</a>.</p>
 
 <h2>What it does not do</h2>
 <ul>
@@ -453,7 +480,7 @@ a Short can link to a related video, which puts a link to the full episode
 under the Short. OpenShorts does not set that field for you.</p>
 
 <h2>Shorts on autopilot</h2>
-<p>If you publish long videos regularly, <a href="/auto-clip">Autopilot</a> does
+<p>If you publish long videos regularly, <a href="/platforms/youtube#autopilot">Autopilot</a> does
 the whole loop without you. On a paid plan it watches your connected channel,
 clips every new upload on its own (the first 10 to 90 minutes of each, your
 choice, 30 by default) and, if you turn publishing on, schedules the best of
@@ -880,7 +907,7 @@ for the clips viewers made from that broadcast, with when they were made and
 how many views each got, and makes sure the stretches clipped most reach the
 final pick (up to a third of it). The rest is chosen from the transcript, so the
 ninety minutes nobody clipped still get read.</p>
-<p>With <a href="/auto-clip">Autopilot</a> on a paid plan you do not paste
+<p>With <a href="/platforms/youtube#autopilot">Autopilot</a> on a paid plan you do not paste
 anything: connect Twitch once (read-only, nothing is ever posted to Twitch) and
 each new past broadcast is clipped after the stream ends, one automatic video a
 day, from the stretch your viewers clipped most rather than the "starting soon"
@@ -1431,7 +1458,7 @@ while the message is still fresh. YouTube Shorts and Instagram Reels publish
 directly. TikTok receives each clip as a draft in its inbox, to be posted from
 the app, which is TikTok's rule for videos sent from other tools.</p>
 <p>If the service is streamed to a YouTube channel every week,
-<a href="/auto-clip">Autopilot</a> can do it without anyone opening the
+<a href="/platforms/youtube#autopilot">Autopilot</a> can do it without anyone opening the
 dashboard: on a paid plan it clips each new video on the channel and, with
 publishing on, schedules the best clips one a day. One setting matters for
 churches: Autopilot clips the first 10 to 90 minutes of each video (30 by

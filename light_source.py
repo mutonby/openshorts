@@ -14,7 +14,8 @@ With ``LIGHT_SOURCE=1`` (set by the API on eligible free jobs) main.py:
 2. once the clips are picked, fetches only a window around each of them in
    full quality (``plan_windows``): byte ranges of the DASH video stream,
    located with the stream's own segment index (``parse_sidx``), through the
-   same exit as the extraction. Measured on one 1080p60 video: the window of
+   same exit as the extraction; for a video with no DASH stream, the HLS
+   segments that cover the window (``fetch_window_hls``). Measured on one 1080p60 video: the window of
    66 s came in 0.3 s, where ffmpeg seeking the same link took ~45 s;
 3. muxes each window with its stretch of the light copy's audio
    (``mux_window``) and cuts each clip from its window
@@ -76,10 +77,12 @@ def light_format(height=None):
 def window_format(max_height):
     """The yt-dlp spec of the full-quality video stream the windows come from:
     what a whole download takes (avc1, mp4), over plain HTTP so it can be
-    fetched in byte ranges."""
+    fetched in byte ranges; else the HLS stream of that height (a video
+    answered with no DASH stream at all: ``fetch_window_hls``)."""
     h = int(max_height)
     return (f"bestvideo[vcodec^=avc1][height<={h}][ext=mp4][protocol^=http]/"
-            f"bestvideo[height<={h}][ext=mp4][protocol^=http]")
+            f"bestvideo[height<={h}][ext=mp4][protocol^=http]/"
+            f"best[vcodec^=avc1][height<={h}][protocol^=m3u8]")
 
 
 # --- Planning ----------------------------------------------------------------
@@ -219,6 +222,111 @@ def fetch_window_video(get, start, end, out_path):
             read += len(data)
             cur = stop + 1
     return sel[0][0], sel[-1][1], read
+
+
+# Some videos come with no DASH stream over plain HTTP at all, only the 360p
+# progressive one and the HLS ladder (YouTube's SABR-only answers). Their windows are read from the HLS media
+# playlist: the whole MPEG-TS segments that cover the window. The playlist's
+# durations put each segment on the source timeline (they matched the DASH
+# stream's index to 0.05 ms, and the frames were the same, pixel for pixel).
+_HLS_NOT_READ = ("#EXT-X-KEY", "#EXT-X-BYTERANGE", "#EXT-X-MAP", "#EXT-X-DISCONTINUITY",
+                 "#EXT-X-STREAM-INF", "#EXT-X-I-FRAMES-ONLY")
+MAX_HLS_SEGMENT_SECONDS = 60.0
+
+
+def parse_m3u8(text, playlist_url):
+    """``[(t0, t1, segment_url)]`` of a finished HLS media playlist, in source
+    seconds. Raises ``WindowFetchError`` for anything this does not read
+    (encryption, byte ranges, an init map, discontinuities, a master or an
+    unfinished playlist, a link that is not https)."""
+    from urllib.parse import urljoin, urlparse
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines or lines[0] != "#EXTM3U":
+        raise WindowFetchError("not an HLS playlist")
+    if "#EXT-X-ENDLIST" not in lines:
+        raise WindowFetchError("the HLS playlist is not finished")
+    segments, t, dur = [], 0.0, None
+    for ln in lines[1:]:
+        if ln.startswith(_HLS_NOT_READ):
+            raise WindowFetchError(f"HLS {ln.split(':')[0]} not handled")
+        if ln.startswith("#EXTINF:"):
+            try:
+                dur = float(ln[8:].split(",")[0])
+            except ValueError:
+                raise WindowFetchError("bad HLS segment duration") from None
+            if not (math.isfinite(dur) and 0 < dur <= MAX_HLS_SEGMENT_SECONDS):
+                raise WindowFetchError("bad HLS segment duration")
+        elif not ln.startswith("#"):
+            if dur is None:
+                raise WindowFetchError("HLS segment without a duration")
+            link = urljoin(playlist_url, ln)
+            if urlparse(link).scheme != "https":
+                raise WindowFetchError("HLS segment link is not https")
+            segments.append((t, t + dur, link))
+            t += dur
+            dur = None
+    if not segments:
+        raise WindowFetchError("the HLS playlist has no segments")
+    return segments
+
+
+def _video_facts(path):
+    """``(seconds, frames, fps)`` of the first video stream, or None."""
+    res = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                          "-show_entries", "stream=duration,nb_read_packets,r_frame_rate",
+                          "-of", "json", path], capture_output=True, text=True)
+    try:
+        st = (json.loads(res.stdout or "{}").get("streams") or [{}])[0]
+        num, den = str(st.get("r_frame_rate") or "0/1").split("/")
+        fps, secs, frames = float(num) / float(den), float(st["duration"]), int(st["nb_read_packets"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not (math.isfinite(secs) and secs > 0 and math.isfinite(fps) and fps > 0):
+        return None
+    return secs, frames, fps
+
+
+def _plain_ts(data):
+    """Whole MPEG-TS packets (a cut-off read is not)."""
+    return (len(data) >= 188 and len(data) % 188 == 0
+            and all(data[i] == 0x47 for i in range(0, len(data), 188 * 64)))
+
+
+def fetch_window_hls(get, segments, start, end, out_path):
+    """Write the video of the HLS ``segments`` (``parse_m3u8``) covering
+    [start, end] to ``out_path`` as video-only MPEG-TS, which ``mux_window``
+    reads from its first frame. ``get(url) -> bytes`` reads one whole segment.
+    Returns ``(seg_start, seg_end, bytes_read)``."""
+    sel = segments_for(segments, start, end)
+    if not sel:
+        raise WindowFetchError("no segment covers the window")
+    raw = out_path + ".in"
+    read = 0
+    try:
+        with open(raw, "wb") as f:
+            for _t0, _t1, link in sel:
+                data = get(link)
+                if not _plain_ts(data):
+                    raise WindowFetchError("an HLS segment is not whole MPEG-TS")
+                f.write(data)
+                read += len(data)
+        res = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", raw,
+                              "-map", "0:v:0", "-c", "copy", "-f", "mpegts", out_path],
+                             capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(out_path):
+            raise WindowFetchError(f"HLS remux failed: {(res.stderr or '').strip()[:200]}")
+    finally:
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+    want = sel[-1][1] - sel[0][0]
+    facts = _video_facts(out_path)
+    # A segment that came back short or wrong leaves a hole or a shift.
+    if (facts is None or abs(facts[0] - want) > 0.25 + 0.01 * want
+            or abs(facts[1] - want * facts[2]) > max(2.0, 0.01 * want * facts[2])):
+        raise WindowFetchError(f"HLS window came back as {facts} for {want:.2f} s")
+    return sel[0][0], sel[0][0] + facts[0], read
 
 
 def mux_window(video_part, light_copy, seg_start, seg_end, out_path):
