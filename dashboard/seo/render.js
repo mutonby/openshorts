@@ -277,6 +277,10 @@ const hreflangLinks = (page) => {
 
 /* Tools and hubs are sites-within-the-site, not authored articles. */
 const WEBSITE_PATHS = new Set(['/', '/tools'])
+/* A page can carry its own social image (`image`, a path under public/);
+ * every other page shares the site's. */
+const pageImage = (page) => (page.image ? `${SITE.url}${page.image}` : SITE.ogImage)
+
 const ogType = (page) =>
   page.ogType || (page.tool || page.noindex || WEBSITE_PATHS.has(page.path) ? 'website' : 'article')
 
@@ -328,7 +332,7 @@ const articleNode = (page) => ({
   mainEntityOfPage: `${SITE.url}${page.path}`,
   author: { '@id': `${SITE.url}/#organization` },
   publisher: { '@id': `${SITE.url}/#organization` },
-  image: SITE.ogImage,
+  image: pageImage(page),
 })
 
 const buildGraph = (page) => {
@@ -639,12 +643,12 @@ ${page.noindex ? '' : ATTRIBUTION}
 <meta property="og:url" content="${canonical}">
 <meta property="og:title" content="${esc(page.title)}">
 <meta property="og:description" content="${esc(page.description)}">
-<meta property="og:image" content="${SITE.ogImage}">
+<meta property="og:image" content="${pageImage(page)}">
 <meta property="og:site_name" content="${SITE.name}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(page.title)}">
 <meta name="twitter:description" content="${esc(page.description)}">
-<meta name="twitter:image" content="${SITE.ogImage}">
+<meta name="twitter:image" content="${pageImage(page)}">
 <style>${CSS}</style>
 <script type="application/ld+json">${JSON.stringify(buildGraph(page))}</script>
 </head>

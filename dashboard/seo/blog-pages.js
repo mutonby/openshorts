@@ -23,7 +23,13 @@ const faqBlock = (faq) =>
 const sources = (items) =>
   `<h2>Sources</h2><ul class="sources">${items.map((s) => `<li>${s}</li>`).join('')}</ul>`
 
-const code = (text) => `<pre><code>${esc(text)}</code></pre>`
+const code = (text, style = '') => `<pre style="overflow-x:auto;${style}"><code>${esc(text)}</code></pre>`
+
+/* A position in the video as m:ss. */
+const clock = (t) => {
+  const s = Math.round(t)
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
 
 const mmss = (s) => {
   const m = Math.floor(s / 60)
@@ -36,7 +42,9 @@ const mmss = (s) => {
  * Every figure below is transcribed from the logs of the runs of 5 December
  * 2026 (OpenShorts' own job log and llama-server's timing lines) and from the
  * metadata.json each run wrote. If the test is repeated, replace the whole
- * object: the table, the chart and the prose all read from it. */
+ * object: the table, the chart and the prose all read from it. The images
+ * (public/screens/qwen4-gemini-*) are frames and renders of those same runs,
+ * with their figures baked in, so they have to be redone with it. */
 
 const Q4 = {
   date: '2026-12-05',
@@ -184,6 +192,7 @@ const qwenVsGemini = () => {
     breadcrumb: [{ name: 'Blog', path: '/blog' }, { name: 'Qwen4 vs Gemini as the clip picker' }],
     published: Q4.date,
     updated: Q4.date,
+    image: '/screens/qwen4-gemini-summary.png',
     lede: `Qwen4-35B-A3B came out on 4 December 2026 under Apache 2.0. The next day we put it in the step where OpenShorts sends your transcript to a cloud model, the one that picks the moments, and ran it on a laptop against the default, Gemini 3.1 Flash-Lite, on the same ${Math.round(Q4.videoSeconds / 60)}-minute video.`,
     cta: {
       label: 'Run it yourself',
@@ -204,6 +213,12 @@ const qwenVsGemini = () => {
       { k: 'Picker cost', v: `${qwen.cost} vs ${gemini.cost}`, s: 'Per video, API calls only' },
     ],
     body: `
+<figure class="shot">
+<img src="/screens/qwen4-gemini-summary.webp" width="1800" height="945" loading="eager"
+     alt="Summary of the test. ${[gemini, qwen, qwenOff].map((r) => `${r.short}: ${r.clips.length} clips in ${mmss(r.pickerSeconds)}, ${r.offTitle} of ${r.clips.length} titles about something that is not in the clip.`).join(' ')} Below, the stretches of the ${clock(Q4.videoSeconds)} video each one cut.">
+<figcaption>The whole test in one image. The full table and what is behind each number come below.</figcaption>
+</figure>
+
 <h2>Why test this at all?</h2>
 <p>OpenShorts turns a long video into vertical clips. When you self-host it,
 almost all of that runs on your own machine: the download, the transcription
@@ -267,6 +282,15 @@ from one of them. That is where ${qwen.clips.length} against ${gemini.clips.leng
 <li><strong>Its titles match its clips.</strong> None of the ${qwen.clips.length} titles describes something that is not said inside the clip. Gemini did that in ${gemini.offTitle} of ${gemini.clips.length}, and in 3 of 6 when we ran its picker a second time.</li>
 <li><strong>Its best clips are tighter.</strong> Its opening clip skips the greeting and goes straight to the promise in 18 seconds. Gemini's version of the same moment spends two seconds on "hello" and runs eight seconds into the next story.</li>
 </ul>
+<figure class="shot" style="max-width:34rem">
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:.75rem">
+<img src="/screens/qwen4-gemini-clip-gemini.webp" width="540" height="960" loading="lazy"
+     alt="A frame of Gemini's clip: the presenter talking to camera under a human in the loop caption. No group call on screen.">
+<img src="/screens/qwen4-gemini-clip-qwen4.webp" width="540" height="960" loading="lazy"
+     alt="A frame of Qwen4's clip: a diagram of an agent calling two people at once, with the presenter below.">
+</div>
+<figcaption>The group call, as each model cut it. Left, Gemini's clip (${clock(gemini.clips[3][0])} to ${clock(gemini.clips[3][1])}), titled <span lang="es">"Llamada grupal con una IA"</span> (group call with an AI): it ends eight seconds before the group call comes up. Right, Qwen4's clip (${clock(qwen.clips[8][0])} to ${clock(qwen.clips[8][1])}), titled <span lang="es">"Cómo hacer llamadas grupales simultáneas usando Tu Agente"</span> (how to make simultaneous group calls with your agent): the stretch where it is explained, with the diagram on screen.</figcaption>
+</figure>
 
 <h2>Where it was worse</h2>
 <ul>
@@ -285,6 +309,17 @@ one that writes the clips, produced ${n(qwen.detailOut)} tokens with reasoning o
 and ${n(qwenOff.detailOut)} with it off: ${mmss(363.4)} against 30 seconds.
 <code>--reasoning-effort low</code> did not help; the same call still wrote
 ${n(Q4.lowEffortOut)} tokens.</p>
+<p>These are llama-server's own timing lines for that call in the two runs, with
+the log prefix trimmed:</p>
+${code(`# reasoning on
+prompt eval time =    3027.83 ms /  4681 tokens (    0.65 ms per token,  1545.99 tokens per second)
+       eval time =  363351.76 ms / 23945 tokens (   15.18 ms per token,    65.90 tokens per second)
+      total time =  366379.59 ms / 28626 tokens
+
+# --reasoning off
+prompt eval time =    3065.76 ms /  4682 tokens (    0.65 ms per token,  1527.19 tokens per second)
+       eval time =   29915.52 ms /  2329 tokens (   12.85 ms per token,    77.82 tokens per second)
+      total time =   32981.28 ms /  7011 tokens`, 'font-size:.78rem')}
 <p>What the thinking buys is the match between title and cut. With reasoning off
 Qwen4 behaves like Gemini: ${qwenOff.offTitle} of its ${qwenOff.clips.length} titles
 describe something outside the clip, and it also returned the video's sign-off
@@ -313,6 +348,11 @@ and whether the title matches what is said inside (2). The scores were given by
 Claude, a language model, reading the transcript of each clip and knowing which
 model had produced it. "Title outside the clip" and the sentence-boundary counts
 are checks against the transcript, not opinions.</p>
+<figure class="shot">
+<a href="/screens/qwen4-gemini-review-row.webp"><img src="/screens/qwen4-gemini-review-row.webp" width="1700" height="1771" loading="lazy"
+     alt="Three clip cards side by side for the opening of the video, one per run, each with a frame of the clip, a score out of 10 with a note, the hook, the title, the model's reason and whether the cut starts and ends at a sentence boundary. Scores: Gemini 7, Qwen4 with reasoning 8, Qwen4 without reasoning 6.5."></a>
+<figcaption>One row of the page the clips were reviewed on: the opening of the video as each run cut it. Labels and notes are translated; the hooks, titles and quotes are the models' own output, in Spanish like the video. Click it to open it full size.</figcaption>
+</figure>
 
 <h2>Limits of this test</h2>
 <ul>

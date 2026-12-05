@@ -64,7 +64,9 @@ under `/blog/<slug>`. A post is a normal page object with a `blog` field (`name`
 is transcribed from the run's logs into one object at the top of the post, which
 the table, the chart and the prose all read from, so repeating a test means
 replacing that object. The footer links `/blog`; the `/how-to` hub and the page a
-post belongs to link the post.
+post belongs to link the post. A post's images live in `public/screens/` like every
+other screenshot, and a page object can set `image` (a path under `public/`,
+1200x630) to get its own social preview in place of the site's `og-image.png`.
 
 Pricing has its own static page, `/pricing` (`seo/pricing-page.js`, every number
 from `data.js`); every "pricing" link on the site points there, and the homepage
