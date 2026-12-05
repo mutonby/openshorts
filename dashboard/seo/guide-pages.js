@@ -132,7 +132,7 @@ const selfHosted = () => {
       { name: 'Self-hosted AI clip maker' },
     ],
     published: PUBLISHED,
-    updated: '2026-12-01',
+    updated: '2026-12-05',
     lede: `OpenShorts is the open source AI clip maker you can self-host: MIT-licensed, free with no watermark and no cap on your own machine with Docker, or hosted from ${money(STARTER.monthly)}/month for ${STARTER.minutes} minutes if you would rather not run it.`,
     cta: {
       label: 'Self-host or try it hosted',
@@ -265,7 +265,9 @@ it a context of 16k tokens (Ollama defaults to 4k and truncates silently) and a
 7-8B model or larger; 3B models do not return valid JSON reliably. Without
 Gemini, the features that need to look at frames fall back: the automatic layout
 picker uses the plain face-tracking crop, and a video with no speech cannot be
-clipped.</p>
+clipped. For what a local model actually picks, see
+<a href="/blog/qwen4-vs-gemini-clip-picker">Qwen4 on a Mac against Gemini</a>,
+measured on the same video.</p>
 
 <h2>Privacy: what leaves your machine</h2>
 <p>The video file stays where it is. Downloading, transcription, scene detection,

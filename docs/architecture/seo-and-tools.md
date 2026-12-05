@@ -58,6 +58,14 @@ in `nginx.conf` for the clean path, `.html` and the trailing slash. Hub cards,
 footer entries marked `optional` and llms.txt key pages render only when the
 page is built, so they can name a page another module adds.
 
+Blog: `seo/blog-pages.js` builds `/blog` (an index, newest first) and its posts
+under `/blog/<slug>`. A post is a normal page object with a `blog` field (`name`,
+`blurb`) that the index lists. Posts are dated write-ups of a test: every figure
+is transcribed from the run's logs into one object at the top of the post, which
+the table, the chart and the prose all read from, so repeating a test means
+replacing that object. The footer links `/blog`; the `/how-to` hub and the page a
+post belongs to link the post.
+
 Pricing has its own static page, `/pricing` (`seo/pricing-page.js`, every number
 from `data.js`); every "pricing" link on the site points there, and the homepage
 keeps its plan table at `#pricing`. nginx serves `pricing.html` for `/pricing`

@@ -427,6 +427,7 @@ const FOOTER_PRODUCT = [
   [`${SITE.url}/`, 'OpenShorts'],
   ['/pricing', 'Pricing'],
   ['/open-source-ai-video-generator', 'Open source AI video generator'],
+  ['/blog', 'Blog'],
   [SITE.repo, 'Source on GitHub'],
 ]
 

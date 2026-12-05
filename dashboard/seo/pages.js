@@ -23,6 +23,7 @@ import { clipToolPages } from './clip-tools.js'
 import { hubPages } from './hub-pages.js'
 import { productPages } from './product-pages.js'
 import { pricingPage } from './pricing-page.js'
+import { blogPages } from './blog-pages.js'
 
 const li = (items) => `<ul>${items.map((i) => `<li>${i}</li>`).join('')}</ul>`
 const ol = (items) => `<ol>${items.map((i) => `<li>${i}</li>`).join('')}</ol>`
@@ -3294,7 +3295,7 @@ export function buildPages() {
   // The tool and autopilot modules name their own neighbours. The topic hubs
   // (/platforms, /use-cases, /how-to) come last: they list only pages that
   // are actually built, so they are built from everything else.
-  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages()]
+  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages(), ...blogPages()]
   return [...rest, ...hubPages(rest)]
 }
 

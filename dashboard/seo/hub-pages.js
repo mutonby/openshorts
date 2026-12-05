@@ -195,6 +195,7 @@ export const GUIDE_CHILDREN = [
   { path: '/how-to/best-time-to-post-youtube-shorts', name: 'Best time to post YouTube Shorts', blurb: 'No universal answer: find your viewers\' hours in Analytics and test them.' },
   { path: '/how-openshorts-works', name: 'How OpenShorts works', blurb: 'The full pipeline, from the link to a captioned 9:16 clip.' },
   { path: '/self-hosted-ai-clip-maker', name: 'Self-host the clip maker', blurb: 'Docker setup, hardware, your own keys, and the real cost against credits.' },
+  { path: '/blog/qwen4-vs-gemini-clip-picker', name: 'Qwen4 vs Gemini as the clip picker', blurb: 'A local open model on a Mac against the cloud default, measured on the same video.' },
   { path: '/n8n-youtube-shorts-automation', name: 'Automate Shorts with n8n', blurb: 'The importable workflow: channel in, approved Shorts out.' },
   { path: '/automate-shorts-api', name: 'Automate Shorts with the API', blurb: 'One POST in, one signed webhook out, no polling.' },
   { path: '/mcp', name: 'Clip from an AI agent (MCP)', blurb: 'Drive the whole pipeline from Claude, ChatGPT or n8n.' },
