@@ -183,13 +183,13 @@ export default function PricingPage({ onRequireLogin }) {
       <section className="px-6 pb-16">
         <div className="max-w-4xl mx-auto">
           <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-5 md:gap-6">
-            <DemoFigure src="/demo/clip-source.mp4" label="input · 16:9" />
+            <DemoFigure src={`${import.meta.env.BASE_URL}demo/clip-source.mp4`} label="input · 16:9" />
 
             <MoveRight size={20} className="text-brass hidden md:block" aria-hidden="true" />
             <ArrowDown size={20} className="text-brass md:hidden justify-self-center" aria-hidden="true" />
 
             <DemoFigure
-              src="/demo/clip-vertical.mp4"
+              src={`${import.meta.env.BASE_URL}demo/clip-vertical.mp4`}
               label="output · 9:16 · tracked"
               className="w-44 sm:w-48 justify-self-center md:justify-self-auto"
             />

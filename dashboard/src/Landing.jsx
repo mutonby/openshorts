@@ -49,10 +49,10 @@ const DEMOS = [
   {
     id: 'split',
     tab: 'two speakers',
-    video: '/demo/case-split.mp4',
-    poster: '/screens/case-split.webp',
-    vertical: '/demo/split-vertical.mp4',
-    posterV: '/screens/split-vertical.webp',
+    video: `${import.meta.env.BASE_URL}demo/case-split.mp4`,
+    poster: `${import.meta.env.BASE_URL}screens/case-split.webp`,
+    vertical: `${import.meta.env.BASE_URL}demo/split-vertical.mp4`,
+    posterV: `${import.meta.env.BASE_URL}screens/split-vertical.webp`,
     credit: 'Turn the Tables with Dan and Shoshana Jordan',
     creditBy: 'Heritage of Faith',
     creditUrl: 'https://www.youtube.com/watch?v=-KbQj_vboOU',
@@ -60,10 +60,10 @@ const DEMOS = [
   {
     id: 'talk',
     tab: 'face tracking',
-    video: '/demo/case-talk.mp4',
-    poster: '/screens/case-talk.webp',
-    vertical: '/demo/talk-vertical.mp4',
-    posterV: '/screens/talk-vertical.webp',
+    video: `${import.meta.env.BASE_URL}demo/case-talk.mp4`,
+    poster: `${import.meta.env.BASE_URL}screens/case-talk.webp`,
+    vertical: `${import.meta.env.BASE_URL}demo/talk-vertical.mp4`,
+    posterV: `${import.meta.env.BASE_URL}screens/talk-vertical.webp`,
     credit: 'Mark Bush on How to Overcome Adversity',
     creditBy: 'Foundation for Economic Education',
     creditUrl: 'https://www.youtube.com/watch?v=aqFhllJJzoQ',
@@ -85,13 +85,13 @@ const SHOWCASE = [
     id: 'moments', tab: 'finds the moments',
     title: 'every clip scored before you see it',
     body: 'Gemini reads the word-level transcript and the scene cuts, scores each moment out of 100, and writes the title and the description for every platform.',
-    media: { type: 'img', src: '/screens/app-clipcard.webp', w: 1153, h: 441, alt: 'A clip in OpenShorts with its viral score, titles and edit actions' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/app-clipcard.webp`, w: 1153, h: 441, alt: 'A clip in OpenShorts with its viral score, titles and edit actions' },
   },
   {
     id: 'reframe', tab: 'reframes any layout',
     title: 'one face, two speakers, a whole screen',
     body: 'Face tracking for one person, both speakers stacked for a two-shot, the screen kept whole for a screencast. Picked per video, nothing to configure.',
-    media: { type: 'video', src: '/demo/case-split.mp4', poster: '/screens/case-split.webp', w: 960, h: 540 },
+    media: { type: 'video', src: `${import.meta.env.BASE_URL}demo/case-split.mp4`, poster: `${import.meta.env.BASE_URL}screens/case-split.webp`, w: 960, h: 540 },
   },
   {
     id: 'captions', tab: '17 caption styles',
@@ -103,31 +103,31 @@ const SHOWCASE = [
     id: 'hook', tab: 'hooks that stop the scroll',
     title: 'a hook on the first second',
     body: 'Every clip opens with a hook line written from what is said in it. Rewrite it, restyle it or move it before you post.',
-    media: { type: 'img', src: '/screens/app-hook.webp', w: 548, h: 587, alt: 'The hook editor with text, style, font and position' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/app-hook.webp`, w: 548, h: 587, alt: 'The hook editor with text, style, font and position' },
   },
   {
     id: 'editor', tab: 'a real editor',
     title: 'fix anything, down to the word',
     body: 'Source and program monitors side by side with the full transcript: click a word to set a cut, add segments, change the framing, re-render in seconds.',
-    media: { type: 'img', src: '/screens/app-editor.webp', w: 1568, h: 652, alt: 'The OpenShorts clip editor with source monitor, program monitor, transcript and segments' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/app-editor.webp`, w: 1568, h: 652, alt: 'The OpenShorts clip editor with source monitor, program monitor, transcript and segments' },
   },
   {
     id: 'autopilot', tab: 'autopilot',
     title: 'your channel, clipped on its own',
     body: 'Connect YouTube and every new upload becomes clips, optionally scheduled to your socials one a day. On paid plans.',
-    media: { type: 'img', src: '/screens/autopilot-settings.webp', w: 920, h: 672, alt: 'Autopilot settings' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/autopilot-settings.webp`, w: 920, h: 672, alt: 'Autopilot settings' },
   },
   {
     id: 'agents', tab: 'inside claude & chatgpt',
     title: 'clip from a chat',
     body: 'Add OpenShorts to Claude or ChatGPT with one URL and ask for clips. Same pipeline, same minutes, no API key to manage.',
-    media: { type: 'img', src: '/screens/connect-an-agent.webp', w: 684, h: 366, alt: 'Connecting OpenShorts to an AI agent' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/connect-an-agent.webp`, w: 684, h: 366, alt: 'Connecting OpenShorts to an AI agent' },
   },
   {
     id: 'ugc', tab: 'ai ugc videos',
     title: 'product videos with AI actors',
     body: 'Describe a product or paste its URL: script, lip-synced AI actor, B-roll and captions, for well under a dollar a video on the low-cost mode.',
-    media: { type: 'img', src: '/screens/app-ugc.webp', w: 1114, h: 612, alt: 'The UGC gallery with AI actor videos' },
+    media: { type: 'img', src: `${import.meta.env.BASE_URL}screens/app-ugc.webp`, w: 1114, h: 612, alt: 'The UGC gallery with AI actor videos' },
   },
 ];
 
@@ -147,7 +147,7 @@ function ShowcaseMedia({ media }) {
       <div className="grid grid-cols-5 gap-2 sm:gap-3">
         {CAPTION_STYLES.map(([id, label]) => (
           <figure key={id} className="m-0 min-w-0">
-            <video src={`/demo/caption-${id}.mp4`} poster={`/screens/caption-${id}.webp`} autoPlay muted loop playsInline
+            <video src={`${import.meta.env.BASE_URL}demo/caption-${id}.mp4`} poster={`${import.meta.env.BASE_URL}screens/caption-${id}.webp`} autoPlay muted loop playsInline
               preload="metadata" className="w-full aspect-[9/16] object-cover block rounded-card border border-rule" />
             <figcaption className="readout text-[10px] text-muted mt-2 text-center">{label}</figcaption>
           </figure>
@@ -751,7 +751,7 @@ export default function Landing({ onLaunchApp }) {
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,15rem)_auto_minmax(0,1fr)] gap-6 items-center">
             <figure className="m-0 max-w-[16rem] lg:max-w-none">
               <div className="relative rounded-card overflow-hidden border border-rule">
-                <img src="/screens/ep-source.webp" alt="The original 16:9 podcast episode" width="640" height="360" loading="lazy" className="block w-full h-auto" />
+                <img src={`${import.meta.env.BASE_URL}screens/ep-source.webp`} alt="The original 16:9 podcast episode" width="640" height="360" loading="lazy" className="block w-full h-auto" />
                 <span className="absolute bottom-2 right-2 readout bg-paper/80 px-2 py-0.5 rounded">26:54</span>
               </div>
               <figcaption className="text-xs text-muted mt-2">the full episode, 16:9</figcaption>
@@ -761,7 +761,7 @@ export default function Landing({ onLaunchApp }) {
               {EPISODE_CLIPS.map((c) => (
                 <figure key={c.n} className="m-0 min-w-0">
                   <div className="relative rounded-card overflow-hidden border border-rule bg-paper2">
-                    <LazyLoopVideo src={`/demo/ep-clip-${c.n}.mp4`} poster={`/screens/ep-clip-${c.n}.webp`} />
+                    <LazyLoopVideo src={`${import.meta.env.BASE_URL}demo/ep-clip-${c.n}.mp4`} poster={`${import.meta.env.BASE_URL}screens/ep-clip-${c.n}.webp`} />
                     <span className="absolute top-1.5 left-1.5 readout text-[10px] bg-paper/85 text-ok px-1.5 py-0.5 rounded">score {c.score}</span>
                   </div>
                   <figcaption className="text-xs text-ink2 mt-2 leading-snug">{c.title}</figcaption>
@@ -1249,7 +1249,7 @@ export default function Landing({ onLaunchApp }) {
           </nav>
           <div className="border-t border-rule pt-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <img src="/logo-openshorts.png" alt="OpenShorts" className="w-6 h-6" />
+              <img src={`${import.meta.env.BASE_URL}logo-openshorts.png`} alt="OpenShorts" className="w-6 h-6" />
               <span className="text-sm text-muted">OpenShorts — Free Open Source Clip Generator & AI UGC Video Creator</span>
             </div>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm lowercase text-muted">

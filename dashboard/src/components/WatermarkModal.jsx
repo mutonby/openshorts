@@ -70,7 +70,7 @@ export default function WatermarkModal({ onClose, onContinue, onUpgrade, preview
     style: 'currency', currency: (starter.currency || 'usd').toUpperCase(), maximumFractionDigits: 0,
   }).format((starter.amount || 0) / 100);
 
-  const src = previewSrc && !previewFailed ? previewSrc : '/demo/clip-vertical.mp4';
+  const src = previewSrc && !previewFailed ? previewSrc : `${import.meta.env.BASE_URL}demo/clip-vertical.mp4`;
 
   return (
     <Modal isOpen onClose={() => close(false)} eyebrow="FREE PLAN" title="Want the watermark off?" size="md">

@@ -1,4 +1,9 @@
-import { staticFile } from "remotion";
+import { staticFile as remotionStaticFile } from "remotion";
+
+// The Player runs inside the dashboard, which may be served under a base path
+// (vite --base): resolve against it. Outside Vite (the renderer) keep Remotion's.
+const BASE = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL;
+const staticFile = (path: string) => (BASE ? `${BASE}${path}` : remotionStaticFile(path));
 
 /**
  * CSS @font-face declaration for NotoSerif-Bold (bundled locally).

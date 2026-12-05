@@ -103,8 +103,9 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
         }
     };
 
-    const pillFontFace = "@font-face{font-family:'Montserrat-ExtraBold';src:url('/fonts/Montserrat-ExtraBold.ttf') format('truetype');font-weight:800;}"
-        + "@font-face{font-family:'Anton-Regular';src:url('/fonts/Anton-Regular.ttf') format('truetype');font-weight:400;}";
+    const fonts = `${import.meta.env.BASE_URL}fonts/`;
+    const pillFontFace = `@font-face{font-family:'Montserrat-ExtraBold';src:url('${fonts}Montserrat-ExtraBold.ttf') format('truetype');font-weight:800;}`
+        + `@font-face{font-family:'Anton-Regular';src:url('${fonts}Anton-Regular.ttf') format('truetype');font-weight:400;}`;
 
     return (
         <Modal isOpen={isOpen} onClose={onClose} size="lg" eyebrow="EDITOR · HOOK" title="edit hook">
