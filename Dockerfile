@@ -41,11 +41,6 @@ RUN if [ "$GPU" != "1" ]; then \
 # on the CPU. So the GPU build writes onnxruntime-gpu again on top (same
 # version, from the lock) and fails unless the CUDA provider is compiled in.
 # get_available_providers() lists what the build has, no GPU needed at build time.
-#
-# mediapipe 0.10.14 is gone from PyPI; the 0.10.15 wheel declares numpy<2 but
-# runs on the lock's numpy 2 (face detection and segmentation give the same
-# results as 0.10.14 did). That one line of pip check is let through; any
-# other broken requirement still fails the build.
 RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements-cpu.lock; fi \
  && pip install --no-cache-dir --no-deps -r "$LOCK" \
  && if [ "$GPU" = "1" ]; then \
@@ -53,9 +48,7 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
         "$(grep -E '^onnxruntime-gpu==' requirements-gpu.lock)" \
       && python -c "import onnxruntime as o, sys; p = o.get_available_providers(); print('onnxruntime providers:', p); sys.exit('CUDAExecutionProvider' not in p)"; \
     fi \
- && { pip check > /tmp/pipcheck.txt; \
-      grep -vE '^(No broken requirements found\.|mediapipe 0\.10\.15 has requirement numpy<2, but you have numpy 2\.)' /tmp/pipcheck.txt \
-      && { echo "pip check failed:"; cat /tmp/pipcheck.txt; exit 1; } || true; rm -f /tmp/pipcheck.txt; } \
+ && pip check \
  && pip install --no-index --no-deps -q -r requirements.txt -r requirements-billing.txt
 
 # osrender (osrender/, Rust): renders a reframed clip in one pass on the GPU
@@ -85,6 +78,13 @@ FROM python:3.11-slim@sha256:65bd3d9f1d7fa268dd1909973ba7eb4bdf41f6dcf2cfbe76ba9
 WORKDIR /app
 
 # Install FFmpeg, OpenCV deps, Node.js + npm + git (for yt-dlp JS + bgutil build).
+# libegl1 + libgles2: mediapipe >= 1.3.0's mediapipe/tasks/c/libmediapipe.so
+# links libEGL.so.1 and libGLESv2.so.2 directly and no longer vendors them
+# (0.10.x shipped its own copies under mediapipe.libs/), so the Tasks API used
+# for face detection fails to load without these (issue #232). The glvnd libs
+# alone are enough: with no EGL vendor driver present the detector still runs,
+# falling back to CPU, so no Mesa package (libgl1-mesa-dri / libegl-mesa0) is
+# needed here.
 # fontconfig + fonts-liberation back the subtitle font choices: without real
 # fonts libass falls back to DejaVu for every UI option (issue #57).
 # fonts-noto-core (~42 MB) is the glyph fallback for every other script:
@@ -94,6 +94,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
     libgl1 \
+    libegl1 \
+    libgles2 \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
@@ -161,17 +163,22 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && cp fonts/openshorts-fontmap.conf /etc/fonts/conf.d/60-openshorts.conf \
     && fc-cache -f
 
-# Create directories including Ultralytics cache config. /app/.cache/huggingface
-# exists in-image (appuser-owned via the chown below) so a persistent volume
-# mounted there inherits writable ownership for the ASR model downloads.
+# Create directories including Ultralytics cache config and the MediaPipe
+# Tasks model cache. /app/.cache/huggingface exists in-image (appuser-owned
+# via the chown below) so a persistent volume mounted there inherits writable
+# ownership for the ASR model downloads. /opt/mediapipe-models sits outside
+# /app so docker-compose's .:/app bind mount never masks the pre-downloaded
+# .tflite files; MEDIAPIPE_MODEL_DIR points the runtime at it.
 RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics \
-    && chown appuser:appuser /app /app/uploads /app/output /app/.cache /app/.cache/huggingface /tmp/Ultralytics
+    /opt/mediapipe-models \
+    && chown appuser:appuser /app /app/uploads /app/output /app/.cache /app/.cache/huggingface /tmp/Ultralytics /opt/mediapipe-models
+ENV MEDIAPIPE_MODEL_DIR=/opt/mediapipe-models
 
 # Switch to non-root user
 USER appuser
 
-# Pre-download YOLO model on build (now running as appuser)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
+# Pre-download YOLO and MediaPipe Tasks models on build (now running as appuser)
+RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt'); import mediapipe_tasks; mediapipe_tasks.ensure_models(verify_load=True)"
 
 # Expose FastAPI port
 EXPOSE 8000

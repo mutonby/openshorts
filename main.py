@@ -27,7 +27,8 @@ import math
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-import mediapipe as mp
+import mediapipe as mp  # noqa: F401 - keeps pytest.importorskip("main") working without ML stack
+import mediapipe_tasks
 # import whisper (replaced by faster_whisper inside function)
 from google import genai
 from google.genai import types as genai_types
@@ -110,11 +111,11 @@ _DEFAULT_YOLO_MODEL = model
 _yolo_device_ready = False
 
 # --- MediaPipe Setup ---
-# Use standard Face Detection (BlazeFace) for speed. Each worker thread gets
-# its own lightweight FaceDetection instance via _mp_local so CLIP_WORKERS
-# run face detection in full parallel with zero lock contention.
-mp_face_detection = mp.solutions.face_detection
-face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+# Use full-range BlazeFace via MediaPipe Tasks for speed and numpy 2
+# compatibility (mediapipe >= 1.3.0 ships only the Tasks API). Each worker
+# thread gets its own lightweight FaceDetector instance via _mp_local so
+# CLIP_WORKERS run face detection in full parallel with zero lock contention.
+face_detection = mediapipe_tasks.create_face_detector(min_detection_confidence=0.5)
 _DEFAULT_FACE_DETECTION = face_detection
 _mp_local = threading.local()
 
@@ -449,7 +450,8 @@ def _get_face_detector():
     det = getattr(_mp_local, "face_detection", None)
     if det is None:
         with _MP_INIT_LOCK:
-            det = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+            det = mediapipe_tasks.create_face_detector(
+                min_detection_confidence=0.5, lazy=False)
         _mp_local.face_detection = det
     return det
 
