@@ -336,6 +336,8 @@ async def _call(front, method, path, **kw):
 
 
 def test_the_engine_gets_the_request_as_it_came():
+    # CI installs no server; the middleware is uvicorn's own.
+    pytest.importorskip("uvicorn")
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
     seen = []

@@ -1,4 +1,6 @@
 import os
+import sys
+import types
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -65,6 +67,12 @@ def test_unreadable_cached_audio_restarts_download(tmp_path, monkeypatch):
         raise livestream.DiscoveryUnavailable("download would start")
 
     monkeypatch.setattr(livestream, "check_space", check_download)
+    try:
+        import yt_dlp  # noqa: F401
+    except ImportError:
+        # CI's minimal install has no yt-dlp; the test stops before any
+        # download, so an empty module stands in for the import.
+        monkeypatch.setitem(sys.modules, "yt_dlp", types.ModuleType("yt_dlp"))
     with pytest.raises(livestream.DiscoveryUnavailable, match="download would start"):
         livestream.download_audio(source, target)
 
