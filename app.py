@@ -861,8 +861,163 @@ def _unmark_local_job(job_id, clip_index, clean_filename):
             pass
 
 
+def _resolve_subtitle_source(transcript, clip_data, words=None):
+    """Return (sub_transcript, start, end) for burning captions onto a clip."""
+    recipe_segments = (clip_data.get('recipe') or {}).get('segments')
+    if recipe_segments:
+        sub_transcript = recut.virtual_transcript(transcript, recipe_segments)
+        sub_start, sub_end = 0.0, recut.total_duration(recipe_segments)
+    else:
+        sub_transcript = transcript
+        sub_start = clip_data.get('start', 0)
+        sub_end = clip_data.get('end', 0)
+
+    if words:
+        # Leading space = Whisper's word-boundary convention; without it the
+        # block collector treats each word as a continuation fragment.
+        edited = []
+        for w in words:
+            text = (w.get("text") if isinstance(w, dict) else w.text).strip()
+            start_ms = w.get("startMs") if isinstance(w, dict) else w.startMs
+            end_ms = w.get("endMs") if isinstance(w, dict) else w.endMs
+            if text and end_ms > start_ms >= 0:
+                edited.append({
+                    "word": " " + text,
+                    "start": max(0.0, start_ms / 1000.0),
+                    "end": max(0.0, end_ms / 1000.0),
+                })
+        if edited:
+            edited.sort(key=lambda w: w["start"])
+            sub_transcript = {
+                "language": (transcript or {}).get("language", "en"),
+                "segments": [{
+                    "start": edited[0]["start"], "end": edited[-1]["end"],
+                    "text": " ".join(w["word"] for w in edited),
+                    "words": edited,
+                }],
+            }
+            sub_start, sub_end = 0.0, max(w["end"] for w in edited)
+
+    return sub_transcript, sub_start, sub_end
+
+
+def _burn_captions_from_config(output_dir, input_path, clip_index, clip_data, transcript, sub_cfg, generation_id=None, output_path=None):
+    """Generate SRT/ASS from a saved SubtitleRequest-shaped dict and burn onto input_path."""
+    generation_id = generation_id or int(time.time() * 1000)
+    is_karaoke = sub_cfg.get("style", "classic") == "karaoke"
+    srt_path = os.path.join(output_dir, f"subs_{clip_index}_{generation_id}.{'ass' if is_karaoke else 'srt'}")
+    if output_path is None:
+        output_path = os.path.join(output_dir, f"subtitled_{generation_id}_{os.path.basename(input_path)}")
+
+    sub_transcript, sub_start, sub_end = _resolve_subtitle_source(
+        transcript, clip_data, sub_cfg.get("words")
+    )
+    seam_ranges = layout_ranges.split_ranges(
+        clip_data.get('layout_ranges') or layout_ranges.read(input_path)
+    )
+    max_chars = sub_cfg.get("max_chars")
+    max_duration = sub_cfg.get("max_duration")
+    if max_chars is not None:
+        max_chars = max(1, min(40, int(max_chars)))
+    if max_duration is not None:
+        max_duration = max(0.5, min(5.0, float(max_duration)))
+
+    if is_karaoke:
+        karaoke_opts = dict(
+            split_ranges=seam_ranges,
+            alignment=sub_cfg.get("position", "bottom"),
+            fontsize=sub_cfg.get("font_size", 44),
+            font_name=sub_cfg.get("font_name", "Anton"),
+            font_color=sub_cfg.get("font_color", "#FFFFFF"),
+            border_color=sub_cfg.get("border_color", "#000000"),
+            border_width=sub_cfg.get("border_width", 2),
+            highlight_color=sub_cfg.get("highlight_color", "#FFD700"),
+            bg_color=sub_cfg.get("bg_color", "#000000"),
+            bg_opacity=sub_cfg.get("bg_opacity", 0.0),
+            effect=sub_cfg.get("effect", "none"),
+            base_opacity=sub_cfg.get("base_opacity", 1.0),
+            uppercase=sub_cfg.get("uppercase", False),
+            reveal=sub_cfg.get("reveal", False),
+            shadow=sub_cfg.get("shadow", 0),
+        )
+        if max_chars is not None:
+            karaoke_opts["max_chars"] = max_chars
+        if max_duration is not None:
+            karaoke_opts["max_duration"] = max_duration
+        success = generate_ass(sub_transcript, sub_start, sub_end, srt_path, **karaoke_opts)
+    else:
+        success = generate_srt(
+            sub_transcript, sub_start, sub_end, srt_path,
+            max_chars if max_chars is not None else 20,
+            max_duration if max_duration is not None else 2.0,
+        )
+
+    if not success:
+        return None
+
+    burn_subtitles(
+        input_path, srt_path, output_path,
+        alignment=sub_cfg.get("position", "bottom"),
+        fontsize=sub_cfg.get("font_size", 16),
+        font_name=sub_cfg.get("font_name", "Verdana"),
+        font_color=sub_cfg.get("font_color", "#FFFFFF"),
+        border_color=sub_cfg.get("border_color", "#000000"),
+        border_width=sub_cfg.get("border_width", 2),
+        bg_color=sub_cfg.get("bg_color", "#000000"),
+        bg_opacity=sub_cfg.get("bg_opacity", 0.0),
+    )
+    return output_path
+
+
+def _reapply_saved_overlays(output_dir, clean_recut_name, served_name, clip_index, clip, transcript, v_transcript, reapply_captions=True, drop_edited_words=False):
+    """Re-apply a clip's saved hook and/or subtitle design after recut or reframe."""
+    hook_cfg = clip.get('auto_hook')
+    has_hook = bool(hook_cfg and (hook_cfg.get('text') or '').strip())
+    saved_sub = clip.get('subtitle_config')
+    if not has_hook and not (reapply_captions and saved_sub):
+        return served_name
+
+    current_name = clean_recut_name
+    if has_hook:
+        size_map = {"S": 0.8, "M": 1.0, "L": 1.3}
+        hooked_name = f"hooked_{int(time.time() * 1000)}_{current_name}"
+        add_hook_to_video(
+            os.path.join(output_dir, current_name),
+            hook_cfg['text'],
+            os.path.join(output_dir, hooked_name),
+            position=hook_cfg.get('position') or 'top',
+            font_scale=size_map.get(hook_cfg.get('size'), 1.0),
+            duration=hook_cfg.get('duration_seconds'),
+            style=hook_cfg.get('style') or 'pill',
+            font=hook_cfg.get('font'),
+        )
+        current_name = hooked_name
+
+    if reapply_captions:
+        cur_path = os.path.join(output_dir, current_name)
+        if saved_sub:
+            sub_to_burn = ({**saved_sub, "words": None}
+                           if drop_edited_words and saved_sub.get("words")
+                           else saved_sub)
+            captioned = _burn_captions_from_config(
+                output_dir, cur_path, clip_index, clip, transcript, sub_to_burn
+            )
+            if captioned:
+                current_name = os.path.basename(captioned)
+        elif v_transcript and v_transcript.get("segments"):
+            import main as _main
+            segments, _ = _clip_recipe_parts(clip)
+            captioned = _main.auto_caption_clip(
+                cur_path, v_transcript, 0.0, recut.total_duration(segments)
+            )
+            if captioned:
+                current_name = os.path.basename(captioned)
+    return current_name
+
+
 def _reapply_captions(job_id, clip_index, video_path):
-    """Re-burn the default captions onto a freshly derived file.
+    """Re-burn captions onto a freshly derived file, honoring saved custom
+    subtitle design and edited words if the user customized this clip.
 
     Captions must always be the LAST layer. Editing or hooking a clip that
     already had them burned in produced `edited_subtitled_<...>`, and the next
@@ -873,7 +1028,8 @@ def _reapply_captions(job_id, clip_index, video_path):
     Returns the captioned path, or None if there was nothing to caption.
     """
     try:
-        meta_files = glob.glob(os.path.join(OUTPUT_DIR, job_id, "*_metadata.json"))
+        job_dir = os.path.join(OUTPUT_DIR, job_id)
+        meta_files = glob.glob(os.path.join(job_dir, "*_metadata.json"))
         if not meta_files:
             return None
         with open(meta_files[0], 'r') as f:
@@ -883,6 +1039,11 @@ def _reapply_captions(job_id, clip_index, video_path):
         if not transcript or clip_index >= len(clips):
             return None
         clip = clips[clip_index]
+        saved_cfg = clip.get('subtitle_config')
+        if saved_cfg:
+            return _burn_captions_from_config(
+                job_dir, video_path, clip_index, clip, transcript, saved_cfg
+            )
         import main as _main
         # A recut clip is a concatenation of source segments, so the flat
         # start..end window is wrong for it — caption against the clip-relative
@@ -3049,6 +3210,7 @@ async def process_endpoint(
     clip_max_seconds: Optional[str] = Form(None),
     auto_hook: Optional[str] = Form(None),
     auto_hook_style: Optional[str] = Form(None),
+    auto_hook_position: Optional[str] = Form(None),
     thumbnail_session_id: Optional[str] = Form(None),
     captions: Optional[str] = Form(None),
     upload_id: Optional[str] = Form(None),
@@ -3085,6 +3247,7 @@ async def process_endpoint(
         clip_max_seconds = body.get("clip_max_seconds")
         auto_hook = body.get("auto_hook")
         auto_hook_style = body.get("auto_hook_style")
+        auto_hook_position = body.get("auto_hook_position")
         thumbnail_session_id = body.get("thumbnail_session_id")
         captions = body.get("captions")
         upload_id = body.get("upload_id")
@@ -3196,10 +3359,15 @@ async def process_endpoint(
     # byte-for-byte; the dashboard sends an explicit value either way.
     if str(auto_hook).lower() in ("1", "true", "yes"):
         env["AUTO_HOOK"] = "1"
-        from hooks import HOOK_STYLES
+        from hooks import HOOK_STYLES, HOOK_POSITIONS
         if auto_hook_style in HOOK_STYLES:
             env["AUTO_HOOK_STYLE"] = auto_hook_style
-        print(f"[auto-hook] job={job_id} style={env.get('AUTO_HOOK_STYLE', 'classic')}")
+        if auto_hook_position in HOOK_POSITIONS:
+            env["AUTO_HOOK_POSITION"] = auto_hook_position
+        print(
+            f"[auto-hook] job={job_id} style={env.get('AUTO_HOOK_STYLE', 'classic')} "
+            f"position={env.get('AUTO_HOOK_POSITION', 'top')}"
+        )
 
     # Manual generation controls (discussion #65): optional clip-count target
     # and duration band, forwarded to the selection prompts via the same env
@@ -4107,11 +4275,23 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
                 })
 
     duration_sec = clip_end - clip_start
+    saved_sub_cfg = clip_data.get('subtitle_config')
+    if saved_sub_cfg and saved_sub_cfg.get('words'):
+        captions = [
+            {
+                "text": str(w.get("text", "")).strip(),
+                "startMs": int(w.get("startMs", 0)),
+                "endMs": int(w.get("endMs", 0)),
+            }
+            for w in saved_sub_cfg['words']
+            if str(w.get("text", "")).strip()
+        ]
 
     return {
         "captions": captions,
         "durationSec": duration_sec,
         "language": transcript.get('language', 'en'),
+        "subtitle_config": saved_sub_cfg,
     }
 
 
@@ -4305,7 +4485,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     clean_name = f"{base_name}_clip_{req.clip_index + 1}.mp4"
     canonical_path = os.path.join(output_dir, clean_name)
 
-    _, canonical_range = _clip_recipe_parts(clip)
+    old_segments, canonical_range = _clip_recipe_parts(clip)
     source_path = _locate_source(req.job_id)
     source_duration = _source_duration_seconds(source_path) if source_path else None
 
@@ -4360,6 +4540,10 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
 
     v_transcript = (recut.virtual_transcript(transcript, segments)
                     if req.reapply_captions else None)
+    skip_inner_captions = bool(
+        clip.get('auto_hook') or (req.reapply_captions and clip.get('subtitle_config'))
+    )
+    noop_captioner = (lambda *_a, **_kw: None) if skip_inner_captions else None
 
     def run_recut():
         if fast:
@@ -4368,20 +4552,19 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                 segments=recut.rebase_segments(
                     segments, canonical_range['start'], canonical_range['end']),
                 output_dir=output_dir, clean_name=clean_name,
-                reframe=False, captions_transcript=v_transcript)
+                reframe=False, captions_transcript=v_transcript,
+                captioner=noop_captioner)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
             reframe=True, output_format=data.get('output_format', 'auto'),
             force_strategy=force_strategy,
-            captions_transcript=v_transcript)
+            captions_transcript=v_transcript,
+            captioner=noop_captioner)
 
     try:
         loop = asyncio.get_event_loop()
         served_name, _clean_recut_name = await loop.run_in_executor(None, run_recut)
-        served_name = await _deliver(request, req.job_id, served_name)
-
-        new_video_url = f"/videos/{req.job_id}/{served_name}"
         new_recipe = {"v": 1, "segments": segments,
                       "canonical_range": canonical_range}
         if framing != 'auto':
@@ -4392,12 +4575,34 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         new_start = min(s['start'] for s in segments)
         new_end = max(s['end'] for s in segments)
 
-        updates = {'video_url': new_video_url, 'start': new_start,
+        updates = {'start': new_start,
                    'end': new_end, 'recipe': new_recipe,
                    # The stacked stretches of THIS render (empty on the fast
                    # path, which never reframes): captions follow them.
                    'layout_ranges': layout_ranges.read(
                        os.path.join(output_dir, _clean_recut_name))}
+        segments_changed = segments != old_segments
+        if not req.reapply_captions:
+            updates['subtitle_config'] = None
+        elif segments_changed and (clip.get('subtitle_config') or {}).get('words'):
+            updates['subtitle_config'] = {**clip['subtitle_config'], 'words': None}
+
+        served_name = await loop.run_in_executor(
+            None,
+            _reapply_saved_overlays,
+            output_dir,
+            _clean_recut_name,
+            served_name,
+            req.clip_index,
+            {**clip, **updates},
+            transcript,
+            v_transcript,
+            req.reapply_captions,
+            segments_changed,
+        )
+        served_name = await _deliver(request, req.job_id, served_name)
+        new_video_url = f"/videos/{req.job_id}/{served_name}"
+        updates['video_url'] = new_video_url
         # Per-scene manual framing is keyed by scene indices of a specific cut;
         # this render neither applied it nor can it survive a changed cut, so
         # clear it rather than let /scenes serve stale overrides against the
@@ -4424,6 +4629,8 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             "end": new_end,
             "duration": total,
             "render_path": "fast" if fast else "source",
+            "auto_hook": clip.get('auto_hook'),
+            "subtitle_config": clip.get('subtitle_config'),
         }
     except Exception as e:
         if reservation_id:
@@ -4729,14 +4936,12 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     # would silently hand back a caption-less file.
     v_transcript = (recut.virtual_transcript(data.get('transcript') or {}, segments)
                     if req.reapply_captions else None)
+    skip_inner_captions = bool(
+        clip.get('auto_hook') or (req.reapply_captions and clip.get('subtitle_config'))
+    )
+    noop_captioner = (lambda *_a, **_kw: None) if skip_inner_captions else None
 
     base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
-    # The CLEAN base name, exactly as /api/clip/rerender does — never the
-    # current derived file. perform_recut prefixes whatever it is given, so
-    # feeding it the newest derivative made every re-render add another
-    # recut_<ts>_<hex>_ in front of the previous one. A few rounds of framing
-    # and captioning and the path blew past the filesystem limit:
-    # "Error opening output ...: File name too long".
     clean_name = f"{base_name}_clip_{req.clip_index + 1}.mp4"
 
     def run():
@@ -4746,24 +4951,40 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             reframe=True, output_format=data.get('output_format', 'auto'),
             force_strategy=force_strategy,
             crop_overrides=overrides,
-            captions_transcript=v_transcript)
+            captions_transcript=v_transcript,
+            captioner=noop_captioner)
 
     try:
         loop = asyncio.get_event_loop()
         served_name, _clean = await loop.run_in_executor(None, run)
-        served_name = await _deliver(request, req.job_id, served_name)
-
-        new_video_url = f"/videos/{req.job_id}/{served_name}"
         new_recipe = {"v": 1, "segments": segments,
                       "canonical_range": canonical_range}
         if framing != 'auto':
             new_recipe["framing"] = framing
         updates = {
-            'video_url': new_video_url,
             'recipe': new_recipe,
             'crop_overrides': {str(k): v for k, v in overrides.items()},
             'layout_ranges': layout_ranges.read(os.path.join(output_dir, _clean)),
         }
+        if not req.reapply_captions:
+            updates['subtitle_config'] = None
+
+        served_name = await loop.run_in_executor(
+            None,
+            _reapply_saved_overlays,
+            output_dir,
+            _clean,
+            served_name,
+            req.clip_index,
+            {**clip, **updates},
+            data.get('transcript') or {},
+            v_transcript,
+            req.reapply_captions,
+            False,
+        )
+        served_name = await _deliver(request, req.job_id, served_name)
+        new_video_url = f"/videos/{req.job_id}/{served_name}"
+        updates['video_url'] = new_video_url
         clip.update(updates)
         data['shorts'] = clips
         with open(json_files[0], 'w') as f:
@@ -4775,9 +4996,6 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
-        # The cut is untouched, but the response mirrors /rerender's shape
-        # so the dashboard can reuse one handler without clearing the
-        # clip's timing fields.
         return {
             "success": True,
             "new_video_url": new_video_url,
@@ -4785,6 +5003,8 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             "start": min(s['start'] for s in segments),
             "end": max(s['end'] for s in segments),
             "framed_scenes": sorted(overrides),
+            "auto_hook": clip.get('auto_hook'),
+            "subtitle_config": clip.get('subtitle_config'),
         }
     except Exception as e:
         if reservation_id:
@@ -5004,43 +5224,17 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         
     clip_data = clips[req.clip_index]
 
-    # Recut clips concatenate several source segments, so their caption window
-    # is not the flat start..end range — restyle against the clip-relative
-    # remapped transcript instead.
-    recipe_segments = (clip_data.get('recipe') or {}).get('segments')
-    if recipe_segments:
-        sub_transcript = recut.virtual_transcript(transcript, recipe_segments)
-        sub_start, sub_end = 0.0, recut.total_duration(recipe_segments)
-    else:
-        sub_transcript = transcript
-        sub_start = clip_data.get('start', 0)
-        sub_end = clip_data.get('end', 0)
+    if req.words and len(req.words) > 2000:
+        raise HTTPException(status_code=400, detail="Too many caption words (max 2000).")
 
-    # User-edited captions win over both: build a synthetic clip-relative
-    # transcript from them so the SRT/ASS generators burn the edited words
-    # verbatim (issue #69 — edits used to be dropped on this path).
-    if req.words:
-        if len(req.words) > 2000:
-            raise HTTPException(status_code=400, detail="Too many caption words (max 2000).")
-        # Leading space = Whisper's word-boundary convention; without it the
-        # block collector treats each word as a continuation fragment and
-        # glues the whole line together.
-        edited = [
-            {"word": " " + w.text.strip(), "start": max(0.0, w.startMs / 1000.0),
-             "end": max(0.0, w.endMs / 1000.0)}
-            for w in req.words if w.text.strip() and w.endMs > w.startMs >= 0
-        ]
-        if edited:
-            edited.sort(key=lambda w: w["start"])
-            sub_transcript = {
-                "language": (transcript or {}).get("language", "en"),
-                "segments": [{
-                    "start": edited[0]["start"], "end": edited[-1]["end"],
-                    "text": " ".join(w["word"] for w in edited),
-                    "words": edited,
-                }],
-            }
-            sub_start, sub_end = 0.0, max(w["end"] for w in edited)
+    # Preserve previously edited words when a style-only update (e.g. bulk style
+    # apply or Modal color tweak without text changes) sends words=None.
+    existing_words = (clip_data.get('subtitle_config') or {}).get('words')
+    sub_cfg = req.model_dump(exclude={"job_id", "clip_index", "input_filename", "preset"})
+    sub_cfg["words"] = (
+        [w.model_dump() for w in req.words]
+        if req.words is not None else existing_words
+    )
 
     # Video Path
     if req.input_filename:
@@ -5063,15 +5257,11 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
 
     # Define outputs
-    generation_id = int(time.time())
+    generation_id = int(time.time() * 1000)
     is_karaoke = req.style == "karaoke"
     srt_filename = f"subs_{req.clip_index}_{generation_id}.{'ass' if is_karaoke else 'srt'}"
     srt_path = os.path.join(output_dir, srt_filename)
 
-    # Style options shared by the karaoke ASS generator paths.
-    # Stacked (SPLIT) stretches put their captions on the seam. The metadata
-    # copy is authoritative; the sidecar covers clips rendered before it was
-    # recorded there.
     seam_ranges = layout_ranges.split_ranges(
         clip_data.get('layout_ranges') or layout_ranges.read(input_path))
     karaoke_opts = dict(
@@ -5093,18 +5283,6 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     output_filename = f"subtitled_{generation_id}_{filename}"
     output_path = os.path.join(output_dir, output_filename)
 
-    # Burning captions is FREE. They're table stakes for short-form — a clip
-    # without them barely works on any platform — and the cost is nil: the SRT
-    # comes from the transcript already sitting in metadata.json, and the burn is
-    # a single short FFmpeg pass (4s on CPU for a 12s clip, 1-2s on the GPU).
-    # Charging 2 minutes for that meant 10% of the whole free monthly quota per
-    # captioned clip, roughly what generating the clip cost in the first place —
-    # so people skipped it: only 9% of delivered clips had captions (prod audit,
-    # 25-jul-2026). The endpoint is already gated by require_managed_entitlement
-    # above, so this is not an open door.
-    #
-    # The dubbed path is the exception and keeps the charge: it runs a fresh
-    # Whisper transcription over the translated audio, which is real work.
     is_dubbed = filename.startswith("translated_")
     subtitle_minutes = (_cloud_config.subtitle_minutes_for(filename)
                         if BILLING_ENABLED else 0)
@@ -5112,8 +5290,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         request, subtitle_minutes, req.job_id, "subtitle")
 
     try:
-        # 1. Generate SRT — from the existing transcript, or a fresh
-        # transcription when the audio was dubbed (see the metering note above).
+        loop = asyncio.get_event_loop()
         if is_dubbed:
             print(f"🎙️ Dubbed video detected, transcribing audio for subtitles...")
             def run_transcribe_srt():
@@ -5121,7 +5298,6 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                     return generate_srt_from_video(input_path, srt_path, style="karaoke", **karaoke_opts)
                 return generate_srt_from_video(input_path, srt_path)
 
-            loop = asyncio.get_event_loop()
             try:
                 success = await loop.run_in_executor(None, run_transcribe_srt)
             finally:
@@ -5129,28 +5305,31 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                 # they held 7.7 GB of VRAM idle (transcribe_backends.release_models).
                 import transcribe_backends
                 await loop.run_in_executor(None, transcribe_backends.release_models)
-        elif is_karaoke:
-            success = generate_ass(sub_transcript, sub_start, sub_end, srt_path, **karaoke_opts)
+            if not success:
+                raise HTTPException(status_code=400, detail="No words found for this clip range.")
+            def run_burn():
+                burn_subtitles(input_path, srt_path, output_path,
+                               alignment=req.position, fontsize=req.font_size,
+                               font_name=req.font_name, font_color=req.font_color,
+                               border_color=req.border_color, border_width=req.border_width,
+                               bg_color=req.bg_color, bg_opacity=req.bg_opacity)
+            await loop.run_in_executor(None, run_burn)
         else:
-            success = generate_srt(sub_transcript, sub_start, sub_end, srt_path,
-                                   karaoke_opts.get("max_chars", 20),
-                                   karaoke_opts.get("max_duration", 2.0))
+            burned = await loop.run_in_executor(
+                None,
+                _burn_captions_from_config,
+                output_dir,
+                input_path,
+                req.clip_index,
+                clip_data,
+                transcript,
+                sub_cfg,
+                generation_id,
+                output_path,
+            )
+            if not burned:
+                raise HTTPException(status_code=400, detail="No words found for this clip range.")
 
-        if not success:
-             raise HTTPException(status_code=400, detail="No words found for this clip range.")
-
-        # 2. Burn Subtitles
-        # Run in thread pool
-        def run_burn():
-             burn_subtitles(input_path, srt_path, output_path,
-                           alignment=req.position, fontsize=req.font_size,
-                           font_name=req.font_name, font_color=req.font_color,
-                           border_color=req.border_color, border_width=req.border_width,
-                           bg_color=req.bg_color, bg_opacity=req.bg_opacity)
-        
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, run_burn)
-        
     except Exception as e:
         print(f"❌ Subtitle Error: {e}")
         if reservation_id:
@@ -5165,12 +5344,15 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # 3. Update Result and Metadata
     # Update InMemory Jobs
     if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip = job['result']['clips'][req.clip_index]
+         mem_clip['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip['subtitle_config'] = sub_cfg
     
     # Update Metadata on Disk (Persistence)
     try:
         if req.clip_index < len(clips):
             clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+            clips[req.clip_index]['subtitle_config'] = sub_cfg
             # Update the main data structure
             data['shorts'] = clips
             
@@ -5186,7 +5368,8 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
 
     return {
         "success": True,
-        "new_video_url": f"/videos/{req.job_id}/{output_filename}"
+        "new_video_url": f"/videos/{req.job_id}/{output_filename}",
+        "subtitle_config": sub_cfg,
     }
 
 class RemoveSubtitlesRequest(BaseModel):
@@ -5239,9 +5422,12 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     filename = await _deliver(request, req.job_id, filename)
     new_url = f"/videos/{req.job_id}/{filename}"
     if req.clip_index < len(job.get('result', {}).get('clips', [])):
-        job['result']['clips'][req.clip_index]['video_url'] = new_url
+        mem_clip = job['result']['clips'][req.clip_index]
+        mem_clip['video_url'] = new_url
+        mem_clip.pop('subtitle_config', None)
     try:
         clips[req.clip_index]['video_url'] = new_url
+        clips[req.clip_index].pop('subtitle_config', None)
         data['shorts'] = clips
         with open(json_files[0], 'w') as f:
             json.dump(data, f, indent=4)
@@ -5257,10 +5443,10 @@ class HookRequest(BaseModel):
     clip_index: int
     text: Optional[str] = ""
     input_filename: Optional[str] = None
-    position: Optional[str] = "top" # top, center, bottom
+    position: Optional[str] = "top" # top, top-middle, middle, center, bottom
     size: Optional[str] = "M" # S, M, L
     duration_seconds: Optional[float] = None  # None = hook visible for the whole clip
-    style: Optional[str] = "pill"  # pill/classic/dark/yellow/red/outline/outline_yellow
+    style: Optional[str] = "pill"  # pill/classic/dark/yellow/red/outline/outline_yellow/snapbar
     font: Optional[str] = None  # montserrat/anton/serif (hooks.HOOK_FONTS); None = the style's own
     remove: Optional[bool] = False  # strip the burned hook instead of adding one
 
@@ -5322,7 +5508,7 @@ async def add_hook(req: HookRequest, request: Request):
         output_path = input_path
         reservation_id = None
     else:
-        output_filename = f"hooked_{int(time.time())}_{filename}"
+        output_filename = f"hooked_{int(time.time() * 1000)}_{filename}"
         output_path = os.path.join(output_dir, output_filename)
 
         # Map Size to Scale
@@ -5366,7 +5552,8 @@ async def add_hook(req: HookRequest, request: Request):
         clip_data.pop('auto_hook', None)
     else:
         clip_data['auto_hook'] = {
-            "text": req.text, "style": req.style, "font": req.font, "position": req.position,
+            "text": req.text, "style": req.style, "font": req.font,
+            "position": req.position, "size": req.size,
             "duration_seconds": req.duration_seconds,
         }
 

@@ -29,6 +29,8 @@ const SIZE_SCALE: Record<string, number> = {
 // or the preview drifts from what the server path renders.
 const POSITION_STYLE: Record<string, React.CSSProperties> = {
   top: { top: "20%", bottom: "auto" },
+  "top-middle": { top: "35%", bottom: "auto", transform: "translateY(-50%)" },
+  middle: { top: "50%", bottom: "auto", transform: "translateY(-50%)" },
   center: { top: "50%", bottom: "auto", transform: "translateY(-50%)" },
   bottom: { top: "70%", bottom: "auto" },
 };
@@ -41,6 +43,9 @@ interface HookLook {
   shadow: boolean;
   /** One rounded box per line (hooks.py _draw_pills) instead of one card. */
   pills?: boolean;
+  /** Full-width edge-to-edge translucent bar (Snapchat filter bar). */
+  fullWidthBar?: boolean;
+  fontScaleFactor?: number;
 }
 
 const HOOK_LOOKS: Record<string, HookLook> = {
@@ -51,6 +56,7 @@ const HOOK_LOOKS: Record<string, HookLook> = {
   red: { box: "rgba(220, 38, 38, 0.96)", text: "#FFFFFF", outlinePx: 0, shadow: true },
   outline: { box: null, text: "#FFFFFF", outlinePx: 8, shadow: false },
   outline_yellow: { box: null, text: "#FFD600", outlinePx: 8, shadow: false },
+  snapbar: { box: "rgba(0, 0, 0, 0.72)", text: "#FFFFFF", outlinePx: 0, shadow: false, fullWidthBar: true, fontScaleFactor: 0.78 },
 };
 
 export const HookOverlay: React.FC<HookOverlayProps> = ({ config }) => {
@@ -129,9 +135,53 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames }) => {
 
   // Typeface and size as hooks.py: the chosen font, else the style's own;
   // font size = factor x the 90%-of-width box.
-  const typeface = HOOK_FONTS[config.font ?? (look.pills ? "montserrat" : "serif")] ?? HOOK_FONTS.serif;
-  const fontSize = Math.round(1080 * 0.9 * typeface.factor * scale);
+  const typeface = HOOK_FONTS[config.font ?? (look.pills || look.fullWidthBar ? "montserrat" : "serif")] ?? HOOK_FONTS.serif;
+  const fontSize = Math.round(1080 * 0.9 * typeface.factor * (look.fontScaleFactor ?? 1) * scale);
   const outlinePx = Math.round(look.outlinePx * scale);
+
+  if (look.fullWidthBar) {
+    const padY = Math.max(Math.round(fontSize * 0.42), 12);
+    const padX = Math.round(1080 * 0.06);
+    return (
+      <div
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          width: "100%",
+          ...positionStyle,
+        }}
+      >
+        <div
+          style={{
+            opacity: animOpacity,
+            transform: `scale(${animScale}) translateY(${animTranslateY}px)`,
+            width: "100%",
+            backgroundColor: look.box ?? "rgba(0, 0, 0, 0.72)",
+            borderRadius: 0,
+            padding: `${padY}px ${padX}px`,
+            boxShadow: "none",
+            textAlign: "center",
+            boxSizing: "border-box",
+          }}
+        >
+          <span
+            style={{
+              fontFamily: typeface.family,
+              fontSize,
+              fontWeight: typeface.weight,
+              color: look.text,
+              lineHeight: 1.25,
+              wordBreak: "break-word",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {config.text}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   if (look.pills) {
     // box-decoration-break: clone gives every wrapped line its own padded,

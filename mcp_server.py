@@ -97,8 +97,13 @@ TOOLS = [
                 },
                 "hook_style": {
                     "type": "string",
-                    "enum": ["classic", "dark", "yellow", "red", "outline", "outline_yellow"],
-                    "description": "Look of the hook text (with auto_hook). Default classic.",
+                    "enum": ["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow", "snapbar"],
+                    "description": "Look of the hook text (with auto_hook). Default pill.",
+                },
+                "hook_position": {
+                    "type": "string",
+                    "enum": ["top", "top-middle", "middle", "center", "bottom"],
+                    "description": "Vertical placement of the hook text (with auto_hook). Default top.",
                 },
                 "captions": {
                     "type": "boolean",
@@ -385,6 +390,8 @@ async def _tool_process_video(client, args):
         body["auto_hook"] = True
         if args.get("hook_style"):
             body["auto_hook_style"] = args["hook_style"]
+        if args.get("hook_position"):
+            body["auto_hook_position"] = args["hook_position"]
     resp = await client.post("/api/process", json=body)
     if resp.status_code >= 400:
         return _api_error(resp), True

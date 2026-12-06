@@ -3,6 +3,8 @@ import { Link2, Upload, FileVideo, X, Info, Loader2, ChevronDown } from 'lucide-
 import { track } from '../lib/analytics';
 import { getApiUrl } from '../config';
 import GlobalLayoutSetup from './GlobalLayoutSetup';
+import SegmentedControl from './ui/SegmentedControl';
+import { HOOK_STYLES, SNAPBAR_POSITION_OPTIONS, normalizePositionForStyle } from '../lib/hookConfig';
 
 const SUPPORTED_PLATFORMS = [
     'YouTube', 'Vimeo', 'TikTok', 'X / Twitter', 'Twitch',
@@ -56,6 +58,27 @@ export default function MediaInput({ onProcess, isProcessing }) {
         // v2 key: the default became 'pill'; an old saved 'classic' was just the old default.
         try { return localStorage.getItem('os_auto_hook_style_v2') || 'pill'; } catch { return 'pill'; }
     });
+    const [autoHookPosition, setAutoHookPosition] = useState(() => {
+        try {
+            const saved = localStorage.getItem('os_auto_hook_position') || 'top';
+            return normalizePositionForStyle(saved, 'snapbar');
+        } catch { return 'top'; }
+    });
+    const prevNonSnapStyleRef = useRef(autoHookStyle !== 'snapbar' ? autoHookStyle : 'pill');
+    const isSnapbar = autoHook && autoHookStyle === 'snapbar';
+
+    const handleSnapbarToggle = (checked) => {
+        if (checked) {
+            if (autoHookStyle !== 'snapbar') {
+                prevNonSnapStyleRef.current = autoHookStyle;
+            }
+            setAutoHook(true);
+            setAutoHookStyle('snapbar');
+            setAutoHookPosition((prev) => normalizePositionForStyle(prev, 'snapbar'));
+        } else {
+            setAutoHookStyle(prevNonSnapStyleRef.current || 'pill');
+        }
+    };
     // Layout: 'auto' lets the AI pick per video (server default); the others
     // force one on so a podcast host who knows what they uploaded doesn't
     // depend on the detector, and 'none' keeps the plain single crop.
@@ -125,12 +148,14 @@ export default function MediaInput({ onProcess, isProcessing }) {
             clipMaxSeconds: clipMaxSeconds || null,
             autoHook,
             autoHookStyle,
+            autoHookPosition: isSnapbar ? autoHookPosition : 'top',
             layout,
             ...((layout === 'triple' || layout === 'split') && globalLayoutCoords ? { globalLayoutCoords } : {})
         };
         try {
             localStorage.setItem('os_auto_hook', autoHook ? '1' : '0');
             localStorage.setItem('os_auto_hook_style_v2', autoHookStyle);
+            localStorage.setItem('os_auto_hook_position', autoHookPosition);
             localStorage.setItem('os_layout', layout);
         } catch { /* ignore */ }
         if (mode === 'url' && url) {
@@ -293,6 +318,36 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     </div>
                 </div>
 
+                {/* Snapchat-style textbar filter for hook titles (applies to all generated clips) */}
+                <div className="mt-4 pt-4 border-t border-rule" data-testid="snapbar-hook-section">
+                    <label className="flex items-center justify-between gap-3 cursor-pointer select-none">
+                        <span className="flex items-center gap-2 text-xs text-ink2 lowercase">
+                            <input
+                                type="checkbox"
+                                checked={isSnapbar}
+                                onChange={(e) => handleSnapbarToggle(e.target.checked)}
+                                className="w-4 h-4 shrink-0 accent-[var(--color-accent)] cursor-pointer"
+                            />
+                            snapchat textbar filter on hook titles
+                        </span>
+                        <span className="readout">hook bar</span>
+                    </label>
+                    {isSnapbar && (
+                        <div className="mt-3 space-y-2 animate-fade">
+                            <p className="eyebrow">bar position</p>
+                            <SegmentedControl
+                                options={SNAPBAR_POSITION_OPTIONS}
+                                value={autoHookPosition}
+                                onChange={setAutoHookPosition}
+                                size="sm"
+                            />
+                            <p className="text-[11px] leading-relaxed text-muted">
+                                applies the full-width dark text bar to every generated clip; you can still adjust each clip individually afterwards.
+                            </p>
+                        </div>
+                    )}
+                </div>
+
                 {/* Advanced generation controls — collapsed by default; blank = AI decides */}
                 <div className="mt-4">
                     <button
@@ -302,7 +357,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     >
                         <ChevronDown size={14} className={`transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
                         advanced options
-                        {(targetClips || clipMinSeconds || clipMaxSeconds || !autoHook) && (
+                        {(targetClips || clipMinSeconds || clipMaxSeconds || !autoHook || isSnapbar) && (
                             <span className="text-brass">·</span>
                         )}
                     </button>
@@ -383,16 +438,18 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                 {autoHook && (
                                     <select
                                         value={autoHookStyle}
-                                        onChange={(e) => setAutoHookStyle(e.target.value)}
+                                        onChange={(e) => {
+                                            const next = e.target.value;
+                                            if (next !== 'snapbar') {
+                                                prevNonSnapStyleRef.current = next;
+                                            }
+                                            setAutoHookStyle(next);
+                                        }}
                                         className="input-field !w-auto text-xs py-1.5"
                                     >
-                                        <option value="pill">Pills</option>
-                                        <option value="classic">Classic</option>
-                                        <option value="dark">Dark</option>
-                                        <option value="yellow">Yellow</option>
-                                        <option value="red">Red</option>
-                                        <option value="outline">Outline</option>
-                                        <option value="outline_yellow">Outline+</option>
+                                        {HOOK_STYLES.map((s) => (
+                                            <option key={s.value} value={s.value}>{s.label}</option>
+                                        ))}
                                     </select>
                                 )}
                                 {autoHook && (

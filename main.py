@@ -1321,27 +1321,30 @@ def auto_hook_clip(clip_path, clip, captions=None):
     if not text:
         return None
     style = os.environ.get("AUTO_HOOK_STYLE", "pill")
+    position = os.environ.get("AUTO_HOOK_POSITION", "top")
     try:
         seconds = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
     except ValueError:
         seconds = 5.0
     try:
-        from hooks import add_hook_to_video, HOOK_STYLES
+        from hooks import add_hook_to_video, HOOK_STYLES, HOOK_POSITIONS
         if style not in HOOK_STYLES:
             style = "pill"
+        if position not in HOOK_POSITIONS:
+            position = "top"
         output_dir = os.path.dirname(clip_path)
         out_path = os.path.join(
             output_dir, f"hooked_{int(time.time())}_{os.path.basename(clip_path)}")
-        config = {"text": text, "style": style, "position": "top",
+        config = {"text": text, "style": style, "position": position,
                   "duration_seconds": seconds}
         if captions:
             vf, generation_id = captions
             captioned = os.path.join(
                 output_dir, f"subtitled_{generation_id}_{os.path.basename(out_path)}")
             try:
-                add_hook_to_video(clip_path, text, out_path, position="top",
+                add_hook_to_video(clip_path, text, out_path, position=position,
                                   duration=seconds, style=style, also=(vf, captioned))
-                print(f"   🪝 Hook + 💬 captions burned in one pass ({style}, {seconds:g}s): {text}")
+                print(f"   🪝 Hook + 💬 captions burned in one pass ({style}, {position}, {seconds:g}s): {text}")
                 return out_path, {**config, "_captioned": captioned}
             except Exception as e:
                 # The job log truncates long lines, so name the exit code and the
@@ -1355,9 +1358,9 @@ def auto_hook_clip(clip_path, clip, captions=None):
                       f"burning them one at a time.")
                 if os.path.exists(captioned):
                     os.remove(captioned)  # never leave a half-written subtitled_ behind
-        add_hook_to_video(clip_path, text, out_path, position="top",
+        add_hook_to_video(clip_path, text, out_path, position=position,
                           duration=seconds, style=style)
-        print(f"   🪝 Hook burned ({style}, {seconds:g}s): {text}")
+        print(f"   🪝 Hook burned ({style}, {position}, {seconds:g}s): {text}")
         return out_path, config
     except Exception as e:
         print(f"   ⚠️ Auto-hook failed ({type(e).__name__}: {e}) — "

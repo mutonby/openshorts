@@ -36,7 +36,7 @@ function formatDuration(clip) {
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 }
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onUpgrade = null, onLocalPost = null }) {
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, onClipUpdated = null, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onUpgrade = null, onLocalPost = null }) {
     const [showModal, setShowModal] = useState(false);
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
@@ -178,10 +178,15 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             setCurrentVideoUrl(serverUrl);
             setDurableFailed(false);
             setHasPlayed(false);
+            if (/(^|_)subtitled_/.test(serverName)) {
+                setActiveLayers((prev) => (prev.subtitles ? { ...prev, subtitles: null } : prev));
+            }
             if (videoRef.current) videoRef.current.load();
         }
+        setBurnedHookMeta(clip.auto_hook || null);
+        setSubtitleConfig(clip.subtitle_config || null);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [clip.video_url]);
+    }, [clip.video_url, clip.auto_hook, clip.subtitle_config]);
 
     const [platforms, setPlatforms] = useState({
         tiktok: true,
@@ -242,7 +247,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     // The hook currently burned into the server file (auto-hook or a manual
     // one). /api/hook REPLACES it; tracked locally so the modal stays honest
     // after edits without refetching the job.
-    const [burnedHook, setBurnedHook] = useState(clip.auto_hook?.text || null);
+    const [burnedHookMeta, setBurnedHookMeta] = useState(clip.auto_hook || null);
+    const [subtitleConfig, setSubtitleConfig] = useState(clip.subtitle_config || null);
+    const burnedHook = burnedHookMeta?.text || null;
 
     // Fetch clip duration from transcript endpoint
     useEffect(() => {
@@ -364,6 +371,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (data.new_video_url) {
                 setCurrentVideoUrl(getApiUrl(data.new_video_url));
                 setServerVideoFile(data.new_video_url.split('/').pop());
+                onClipUpdated?.(index, { video_url: data.new_video_url });
                 if (videoRef.current) {
                     videoRef.current.load();
                 }
@@ -396,6 +404,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (data.new_video_url) {
                 const serverUrl = getApiUrl(data.new_video_url);
                 setServerVideoFile(data.new_video_url.split('/').pop());
+                setSubtitleConfig(null);
+                onClipUpdated?.(index, { video_url: data.new_video_url, subtitle_config: null });
                 const remaining = { ...activeLayers, subtitles: null };
                 setActiveLayers(remaining);
                 if (remaining.hook || remaining.effects) {
@@ -480,6 +490,11 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (data.new_video_url) {
                 const serverUrl = getApiUrl(data.new_video_url);
                 setServerVideoFile(data.new_video_url.split('/').pop());
+                setSubtitleConfig(data.subtitle_config || null);
+                onClipUpdated?.(index, {
+                    video_url: data.new_video_url,
+                    subtitle_config: data.subtitle_config || null,
+                });
                 // Subtitles are burned into the server file now — drop the
                 // browser subtitle layer and re-compose any remaining browser
                 // layers (hook/effects) over the new file so they aren't lost.
@@ -553,9 +568,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (!res.ok) throw new Error(await res.text());
             const data = await res.json();
             if (data.new_video_url) {
+                const nextHook = data.burned_hook || {
+                    text: payload.text,
+                    style: payload.style || 'pill',
+                    position: payload.position || 'top',
+                    font: payload.font || null,
+                    duration_seconds: payload.remotion?.displayDurationSec ?? null,
+                };
                 setCurrentVideoUrl(getApiUrl(data.new_video_url));
                 setServerVideoFile(data.new_video_url.split('/').pop());
-                setBurnedHook(data.burned_hook?.text ?? payload.text ?? null);
+                setBurnedHookMeta(nextHook);
+                onClipUpdated?.(index, { video_url: data.new_video_url, auto_hook: nextHook });
                 if (videoRef.current) videoRef.current.load();
                 setShowHookModal(false);
             }
@@ -587,7 +610,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (data.new_video_url) {
                 setCurrentVideoUrl(getApiUrl(data.new_video_url));
                 setServerVideoFile(data.new_video_url.split('/').pop());
-                setBurnedHook(null);
+                setBurnedHookMeta(null);
+                onClipUpdated?.(index, { video_url: data.new_video_url, auto_hook: null });
                 if (videoRef.current) videoRef.current.load();
                 setShowHookModal(false);
             }
@@ -1174,6 +1198,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 videoUrl={originalVideoUrl}
                 jobId={jobId}
                 clipIndex={index}
+                initialConfig={subtitleConfig}
                 existingHook={activeLayers.hook}
             />
 
@@ -1184,6 +1209,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 isProcessing={isHooking}
                 videoUrl={originalVideoUrl}
                 initialText={clip.viral_hook_text}
+                initialHook={activeLayers.hook || burnedHookMeta}
                 durationInSeconds={clip.end && clip.start ? clip.end - clip.start : 30}
                 existingSubtitles={activeLayers.subtitles}
                 hasCaptions={!!activeLayers.subtitles || /(^|_)subtitled_/.test(serverVideoFile || '')}

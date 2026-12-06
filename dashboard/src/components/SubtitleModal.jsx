@@ -114,30 +114,58 @@ const swatchClass = (selected) =>
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
         : 'ring-1 ring-[color:var(--color-rule-2)] hover:ring-[color:var(--color-accent)]'}`;
 
-export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, bulkCount = 0, bulkProgress }) {
-    // Opens on the look the clip already has (the Default preset), so
+export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, initialConfig = null, existingHook, bulkCount = 0, bulkProgress }) {
+    const cfgStyle = initialConfig?.style || 'karaoke';
+    const cfgEffect = initialConfig?.effect ?? 'pop';
+    // Opens on the look the clip already has (saved config or Default preset), so
     // "apply" without touching anything changes nothing.
-    const [position, setPosition] = useState('bottom');
-    const [fontSize, setFontSize] = useState(44);
-    const [fontName, setFontName] = useState('Anton');
-    const [fontColor, setFontColor] = useState('#FFFFFF');
-    const [highlightColor, setHighlightColor] = useState('#FFE500');
-    const [borderColor, setBorderColor] = useState('#000000');
-    const [borderWidth, setBorderWidth] = useState(4);
-    const [bgColor, setBgColor] = useState('#000000');
-    const [bgOpacity, setBgOpacity] = useState(0.0);
-    const [animation, setAnimationState] = useState('pop');
+    const [position, setPosition] = useState(initialConfig?.position || 'bottom');
+    const [fontSize, setFontSize] = useState(initialConfig?.font_size ?? 44);
+    const [fontName, setFontName] = useState(initialConfig?.font_name || 'Anton');
+    const [fontColor, setFontColor] = useState(initialConfig?.font_color || '#FFFFFF');
+    const [highlightColor, setHighlightColor] = useState(initialConfig?.highlight_color || '#FFE500');
+    const [borderColor, setBorderColor] = useState(initialConfig?.border_color || '#000000');
+    const [borderWidth, setBorderWidth] = useState(initialConfig?.border_width ?? 4);
+    const [bgColor, setBgColor] = useState(initialConfig?.bg_color || '#000000');
+    const [bgOpacity, setBgOpacity] = useState(initialConfig?.bg_opacity ?? 0.0);
+    const [animation, setAnimationState] = useState(
+        cfgStyle === 'karaoke' ? (EFFECT_TO_ANIMATION[cfgEffect] || 'none') : 'none'
+    );
     const [showTextEditor, setShowTextEditor] = useState(false);
 
     // Karaoke (server-side ASS burn) state
-    const [style, setStyle] = useState('karaoke'); // classic | karaoke
-    const [effect, setEffect] = useState('pop'); // none | glow | pop | box | highlight
-    const [baseOpacity, setBaseOpacity] = useState(1.0);
-    const [uppercase, setUppercase] = useState(true);
-    const [reveal, setReveal] = useState(false);
-    const [shadow, setShadow] = useState(0);
-    const [oneWord, setOneWord] = useState(false);
-    const [activePreset, setActivePreset] = useState('default');
+    const [style, setStyle] = useState(cfgStyle); // classic | karaoke
+    const [effect, setEffect] = useState(cfgEffect); // none | glow | pop | box | highlight
+    const [baseOpacity, setBaseOpacity] = useState(initialConfig?.base_opacity ?? 1.0);
+    const [uppercase, setUppercase] = useState(initialConfig?.uppercase ?? true);
+    const [reveal, setReveal] = useState(initialConfig?.reveal ?? false);
+    const [shadow, setShadow] = useState(initialConfig?.shadow ?? 0);
+    const [oneWord, setOneWord] = useState(initialConfig?.max_chars === 1);
+    const [activePreset, setActivePreset] = useState(initialConfig ? null : 'default');
+
+    const hydrateConfig = (cfg) => {
+        if (!cfg) return;
+        const st = cfg.style || 'karaoke';
+        const ef = cfg.effect ?? 'pop';
+        setPosition(cfg.position || 'bottom');
+        setFontSize(cfg.font_size ?? 44);
+        setFontName(cfg.font_name || 'Anton');
+        setFontColor(cfg.font_color || '#FFFFFF');
+        setHighlightColor(cfg.highlight_color || '#FFE500');
+        setBorderColor(cfg.border_color || '#000000');
+        setBorderWidth(cfg.border_width ?? 4);
+        setBgColor(cfg.bg_color || '#000000');
+        setBgOpacity(cfg.bg_opacity ?? 0.0);
+        setStyle(st);
+        setEffect(ef);
+        setBaseOpacity(cfg.base_opacity ?? 1.0);
+        setUppercase(cfg.uppercase ?? true);
+        setReveal(cfg.reveal ?? false);
+        setShadow(cfg.shadow ?? 0);
+        setOneWord(cfg.max_chars === 1);
+        setAnimationState(st === 'karaoke' ? (EFFECT_TO_ANIMATION[ef] || 'none') : 'none');
+        setActivePreset(null);
+    };
 
     const setAnimation = (value) => {
         setAnimationState(value);
@@ -177,11 +205,15 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     // Fetch word-level captions when modal opens
     useEffect(() => {
         if (!isOpen || !jobId || clipIndex === undefined) return;
+        hydrateConfig(initialConfig);
 
         setCaptionsLoading(true);
         apiFetch(`/api/clip/${jobId}/${clipIndex}/transcript`)
             .then((res) => res.ok ? res.json() : null)
             .then((data) => {
+                if (data?.subtitle_config && !initialConfig) {
+                    hydrateConfig(data.subtitle_config);
+                }
                 if (data && data.captions && data.captions.length > 0) {
                     setCaptions(data.captions);
                     setOriginalCaptions(data.captions);
@@ -194,6 +226,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
             })
             .catch(() => setUseRemotionPreview(false))
             .finally(() => setCaptionsLoading(false));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isOpen, jobId, clipIndex]);
 
     // When user edits text, redistribute words across original timestamps

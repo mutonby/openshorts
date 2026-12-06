@@ -217,7 +217,48 @@ HOOK_STYLES = {
     "outline": {"box": (0, 0, 0, 0),         "text": (255, 255, 255), "outline": ((0, 0, 0), 8), "shadow": False},
     # No box: yellow text with black outline.
     "outline_yellow": {"box": (0, 0, 0, 0),  "text": (255, 214, 0),   "outline": ((0, 0, 0), 8), "shadow": False},
+    # Snapchat-style full-width semi-transparent dark bar with centered white sans text.
+    "snapbar": {"box": (0, 0, 0, 184),       "text": (255, 255, 255), "outline": None, "shadow": False,
+                "font": PILL_FONT_PATH, "full_width_bar": True, "font_scale_factor": 0.78},
 }
+
+HOOK_POSITIONS = {"top", "top-middle", "middle", "center", "bottom"}
+
+
+def compute_overlay_position(video_width, video_height, box_w, box_h, position="top"):
+    """Compute (overlay_x, overlay_y) for an overlay box on a video frame."""
+    overlay_x = (video_width - box_w) // 2
+    if position in ("center", "middle"):
+        overlay_y = (video_height - box_h) // 2
+    elif position == "top-middle":
+        overlay_y = int(video_height * 0.35) - (box_h // 2)
+    elif position == "bottom":
+        overlay_y = int(video_height * 0.70)
+    else:
+        overlay_y = int(video_height * 0.20)
+    return overlay_x, overlay_y
+
+
+def _draw_snapbar(lines, font, emoji_font, font_size, box_fill, text_fill, bar_width, output_image_path):
+    """Full-width semi-transparent dark strip with centered white text (Snapchat bar)."""
+    lines = [ln for ln in lines if ln.strip()] or [" "]
+    pad_y = max(int(font_size * 0.42), 12)
+    line_gap = max(int(font_size * 0.25), 6)
+    probe = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
+    top, bottom = probe.textbbox((0, 0), "ÁÉÍÓÚÑgjpqy", font=font)[1::2]
+    glyph_h = max(bottom - top, font_size)
+    total_text_h = glyph_h * len(lines) + max(0, len(lines) - 1) * line_gap
+    bar_h = total_text_h + 2 * pad_y
+
+    img = Image.new('RGBA', (bar_width, bar_h), box_fill)
+    draw = ImageDraw.Draw(img)
+    for i, ln in enumerate(lines):
+        line_w = _measure_width(draw, ln, font, emoji_font)
+        x = int((bar_width - line_w) // 2)
+        y = pad_y - top + i * (glyph_h + line_gap)
+        _draw_mixed(img, draw, (x, y), ln, font, emoji_font, fill=text_fill, outline=None)
+    img.save(output_image_path)
+    return output_image_path, bar_width, bar_h
 
 
 def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_image_path):
@@ -251,11 +292,11 @@ def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_
 
 
 def create_hook_image(text, target_width, output_image_path="hook_overlay.png", font_scale=1.0, style="pill",
-                      font=None):
+                      font=None, video_width=None):
     """
     Generates a hook overlay image using pixel-based wrapping.
     target_width: The max width the box should occupy (e.g. 85% of video)
-    style: one of HOOK_STYLES (pill/classic/dark/yellow/red/outline/outline_yellow)
+    style: one of HOOK_STYLES (pill/classic/dark/yellow/red/outline/outline_yellow/snapbar)
     """
     download_font_if_needed()
 
@@ -276,11 +317,13 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     
     # Font Size Calculation (approx 5% of width - tuned to match Noto Serif Bold metrics in browser)
     pills = bool(look.get("pills"))
+    full_width_bar = bool(look.get("full_width_bar"))
     # A chosen typeface (HOOK_FONTS key) wins; otherwise the style's own
-    # (pill -> Montserrat, the rest -> Noto Serif, as they always rendered).
+    # (pill/snapbar -> Montserrat, the rest -> Noto Serif, as they always rendered).
     default_font = "montserrat" if look.get("font") == PILL_FONT_PATH else "serif"
     font_path, size_factor = HOOK_FONTS.get(font or default_font, HOOK_FONTS[default_font])
-    base_font_size = int(target_width * size_factor)
+    style_scale = float(look.get("font_scale_factor", 1.0))
+    base_font_size = int(target_width * size_factor * style_scale)
     font_size = int(base_font_size * font_scale)
     
     try:
@@ -302,7 +345,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     dummy_img = Image.new('RGBA', (1, 1))
     draw = ImageDraw.Draw(dummy_img)
 
-    max_text_width = target_width - (2 * padding_x)
+    bar_width = int(video_width) if (full_width_bar and video_width) else int(target_width)
+    max_text_width = int(bar_width * 0.88) if full_width_bar else (target_width - (2 * padding_x))
 
     # Handle manual newlines first
     paragraphs = text.split('\n')
@@ -345,6 +389,9 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     if pills:
         return _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill,
                            output_image_path)
+    if full_width_bar:
+        return _draw_snapbar(lines, font, emoji_font, font_size, box_fill, text_fill,
+                             bar_width, output_image_path)
 
     # Recalculate true width/height
     max_line_width = 0
@@ -467,20 +514,13 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
                      f"{_truncate_bytes(stem, 80)}.png")
     
     try:
-        img_path, box_w, box_h = create_hook_image(text, target_box_width, hook_filename, font_scale=font_scale, style=style,
-                                                       font=font)
+        img_path, box_w, box_h = create_hook_image(
+            text, target_box_width, hook_filename, font_scale=font_scale, style=style,
+            font=font, video_width=video_width)
         
         # 3. Calculate Overlay Position
-        overlay_x = (video_width - box_w) // 2
-        
-        if position == "center":
-            overlay_y = (video_height - box_h) // 2
-        elif position == "bottom":
-             # Bottom 20% mark (approx)
-             overlay_y = int(video_height * 0.70)
-        else:
-             # Top 20% mark
-             overlay_y = int(video_height * 0.20)
+        overlay_x, overlay_y = compute_overlay_position(
+            video_width, video_height, box_w, box_h, position=position)
         
         # 4. FFmpeg Command
         print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")

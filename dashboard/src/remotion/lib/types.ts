@@ -42,7 +42,7 @@ export interface SubtitleConfig {
 }
 
 // --- Hook config ---
-export type HookPosition = "top" | "center" | "bottom";
+export type HookPosition = "top" | "top-middle" | "middle" | "center" | "bottom";
 export type HookSize = "S" | "M" | "L";
 export type HookEntrance = "spring" | "fade" | "slide-up" | "none";
 export type HookStyle =
@@ -52,7 +52,8 @@ export type HookStyle =
   | "yellow"
   | "red"
   | "outline"
-  | "outline_yellow";
+  | "outline_yellow"
+  | "snapbar";
 
 export type HookFont = "montserrat" | "anton" | "serif";
 
@@ -122,10 +123,10 @@ export const subtitleConfigSchema = z.object({
 
 export const hookConfigSchema = z.object({
   text: z.string(),
-  position: z.enum(["top", "center", "bottom"]),
+  position: z.enum(["top", "top-middle", "middle", "center", "bottom"]),
   size: z.enum(["S", "M", "L"]),
   style: z
-    .enum(["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow"])
+    .enum(["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow", "snapbar"])
     .default("pill"),
   font: z.enum(["montserrat", "anton", "serif"]).optional(),
   entranceAnimation: z.enum(["spring", "fade", "slide-up", "none"]),

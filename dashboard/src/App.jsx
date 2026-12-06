@@ -515,6 +515,15 @@ function App() {
     s.timer = setTimeout(flushClipState, 2000);
   };
 
+  const handleClipUpdated = (index, patch) => {
+    setResults((prev) => {
+      if (!prev?.clips?.[index]) return prev;
+      const clips = prev.clips.slice();
+      clips[index] = { ...clips[index], ...patch };
+      return { ...prev, clips };
+    });
+  };
+
   // A recut replaced the clip's server file with a fresh render (burned layers
   // reset), so update the results, the reopened-project state and the synced
   // per-clip edit state, and let the ResultCard remount from the new file.
@@ -529,6 +538,9 @@ function App() {
         start: data.start,
         end: data.end,
         recipe: data.recipe,
+        ...(data.subtitle_config !== undefined ? { subtitle_config: data.subtitle_config } : {}),
+        ...(data.auto_hook !== undefined ? { auto_hook: data.auto_hook } : {}),
+        _rev: (clips[index]._rev || 0) + 1,
       };
       return { ...prev, clips };
     });
@@ -607,6 +619,15 @@ function App() {
           }),
         });
         if (!res.ok) errors++;
+        else {
+          const updated = await res.json().catch(() => null);
+          if (updated?.new_video_url) {
+            handleClipUpdated(i, {
+              video_url: updated.new_video_url,
+              subtitle_config: updated.subtitle_config || null,
+            });
+          }
+        }
       } catch {
         errors++;
       }
@@ -1048,6 +1069,7 @@ function App() {
         // but the dashboard always states the user's choice.
         auto_hook: data.autoHook ? '1' : '0',
         auto_hook_style: data.autoHook ? (data.autoHookStyle || 'pill') : null,
+        auto_hook_position: data.autoHook ? (data.autoHookPosition || 'top') : null,
         // 'auto' is the server default, so only a deliberate choice travels.
         layouts: data.layout && data.layout !== 'auto' ? data.layout : null,
         // Set when the user took the quota wall's "clip the first N minutes"
@@ -2262,12 +2284,13 @@ function App() {
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
                       {rankedClips.map(({ clip, index: i }) => (
                         <ResultCard
-                          key={`${jobId}-${i}-${clip.video_url || ''}`}
+                          key={`${jobId}-${i}-${clip._rev || 0}`}
                           clip={clip}
                           index={i}
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
+                          onClipUpdated={handleClipUpdated}
                           onUpgrade={isManaged ? openUpsell : null}
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
                           onStateChange={handleClipStateChange}

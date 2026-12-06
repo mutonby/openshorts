@@ -21,9 +21,11 @@ const SIZE_SCALE: Record<string, number> = {
 };
 
 const POSITION_STYLE: Record<string, React.CSSProperties> = {
-  top: { top: "18%", bottom: "auto" },
+  top: { top: "20%", bottom: "auto" },
+  "top-middle": { top: "35%", bottom: "auto", transform: "translateY(-50%)" },
+  middle: { top: "50%", bottom: "auto", transform: "translateY(-50%)" },
   center: { top: "50%", bottom: "auto", transform: "translateY(-50%)" },
-  bottom: { top: "68%", bottom: "auto" },
+  bottom: { top: "70%", bottom: "auto" },
 };
 
 // Must mirror hooks.py HOOK_STYLES so preview == burned output.
@@ -33,6 +35,8 @@ interface HookLook {
   outlinePx: number;
   outlineColor: string;
   shadow: boolean;
+  fullWidthBar?: boolean;
+  fontScaleFactor?: number;
 }
 const HOOK_LOOKS: Record<string, HookLook> = {
   classic: { box: "rgba(255,255,255,0.94)", text: "#000000", outlinePx: 0, outlineColor: "#000", shadow: true },
@@ -41,6 +45,7 @@ const HOOK_LOOKS: Record<string, HookLook> = {
   red: { box: "rgba(220,38,38,0.96)", text: "#FFFFFF", outlinePx: 0, outlineColor: "#000", shadow: true },
   outline: { box: null, text: "#FFFFFF", outlinePx: 8, outlineColor: "#000000", shadow: false },
   outline_yellow: { box: null, text: "#FFD600", outlinePx: 8, outlineColor: "#000000", shadow: false },
+  snapbar: { box: "rgba(0,0,0,0.72)", text: "#FFFFFF", outlinePx: 0, outlineColor: "#000", shadow: false, fullWidthBar: true, fontScaleFactor: 0.78 },
 };
 
 const textStroke = (px: number, color: string): string => {
@@ -128,7 +133,51 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames }) => {
 
   // Base font size: 5% of 1080 width (matches hooks.py logic)
   const baseFontSize = 1080 * 0.05;
-  const fontSize = Math.round(baseFontSize * scale);
+  const fontSize = Math.round(baseFontSize * (look.fontScaleFactor ?? 1) * scale);
+
+  if (look.fullWidthBar) {
+    const padY = Math.max(Math.round(fontSize * 0.42), 12);
+    const padX = Math.round(1080 * 0.06);
+    return (
+      <div
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          width: "100%",
+          ...positionStyle,
+        }}
+      >
+        <div
+          style={{
+            opacity: animOpacity,
+            transform: `scale(${animScale}) translateY(${animTranslateY}px)`,
+            width: "100%",
+            backgroundColor: look.box ?? "rgba(0,0,0,0.72)",
+            borderRadius: 0,
+            padding: `${padY}px ${padX}px`,
+            boxShadow: "none",
+            textAlign: "center",
+            boxSizing: "border-box",
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "system-ui, -apple-system, sans-serif",
+              fontSize,
+              fontWeight: 700,
+              color: look.text,
+              lineHeight: 1.25,
+              wordBreak: "break-word",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {config.text}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

@@ -1,25 +1,21 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Loader2 } from 'lucide-react';
 import RemotionPreview from './RemotionPreview';
 import Modal from './ui/Modal';
 import SegmentedControl from './ui/SegmentedControl';
+import {
+    HOOK_STYLES,
+    styleFont,
+    normalizePositionForStyle,
+    getPositionOptionsForStyle,
+    resolveInitialHookState,
+} from '../lib/hookConfig';
 
 const ENTRANCE_OPTIONS = [
     { value: 'spring', label: 'Bounce' },
     { value: 'fade', label: 'Fade' },
     { value: 'slide-up', label: 'Slide Up' },
     { value: 'none', label: 'None' },
-];
-
-// Must mirror hooks.py HOOK_STYLES.
-const HOOK_STYLES = [
-    { value: 'pill', label: 'Pills', box: 'rgba(255,255,255,0.98)', text: '#000', sans: true },
-    { value: 'classic', label: 'Classic', box: 'rgba(255,255,255,0.94)', text: '#000' },
-    { value: 'dark', label: 'Dark', box: 'rgba(18,18,20,0.92)', text: '#fff' },
-    { value: 'yellow', label: 'Yellow', box: 'rgba(255,214,0,0.96)', text: '#000' },
-    { value: 'red', label: 'Red', box: 'rgba(220,38,38,0.96)', text: '#fff' },
-    { value: 'outline', label: 'Outline', box: 'transparent', text: '#fff', outline: true },
-    { value: 'outline_yellow', label: 'Outline+', box: 'transparent', text: '#FFD600', outline: true },
 ];
 
 // Must mirror hooks.py HOOK_FONTS (all bundled: /fonts/*.ttf).
@@ -33,14 +29,6 @@ const FONT_CSS = {
     anton: { fontFamily: "'Anton-Regular', Impact, sans-serif", fontWeight: 400 },
     serif: { fontFamily: "'Noto Serif', Georgia, serif", fontWeight: 700 },
 };
-// The style's own typeface when none is picked (what hooks.py renders).
-const styleFont = (st) => (st === 'pill' ? 'montserrat' : 'serif');
-
-const POSITION_OPTIONS = [
-    { value: 'top', label: 'top' },
-    { value: 'center', label: 'center' },
-    { value: 'bottom', label: 'bottom' },
-];
 
 const SIZE_OPTIONS = [
     { value: 'S', label: 'Small' },
@@ -54,17 +42,39 @@ function loadHookPrefs() {
     try { return JSON.parse(localStorage.getItem('os_hook_prefs')) || {}; } catch { return {}; }
 }
 
-export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isProcessing, videoUrl, initialText, durationInSeconds, existingSubtitles, hasCaptions, serverRender, burnedHook }) {
-    const prefs = loadHookPrefs();
-    const [text, setText] = useState(initialText || 'POV: You are using the viral hook feature');
-    const [position, setPosition] = useState(prefs.position || 'top');
-    const [size, setSize] = useState(prefs.size || 'M');
-    const [style, setStyle] = useState(prefs.style || 'pill');
+export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isProcessing, videoUrl, initialText, initialHook, durationInSeconds, existingSubtitles, hasCaptions, serverRender, burnedHook }) {
+    const initial = resolveInitialHookState({ initialText, initialHook, prefs: loadHookPrefs() });
+    const [text, setText] = useState(initial.text);
+    const [position, setPosition] = useState(initial.position);
+    const [size, setSize] = useState(initial.size);
+    const [style, setStyle] = useState(initial.style);
     // null = follow the style's own typeface.
-    const [font, setFont] = useState(prefs.font || null);
+    const [font, setFont] = useState(initial.font);
     const effectiveFont = font || styleFont(style);
-    const [entranceAnimation, setEntranceAnimation] = useState(prefs.entranceAnimation || 'spring');
-    const [displayDuration, setDisplayDuration] = useState(5);
+    const [entranceAnimation, setEntranceAnimation] = useState(initial.entranceAnimation);
+    const [displayDuration, setDisplayDuration] = useState(initial.displayDuration);
+
+    const wasOpenRef = useRef(isOpen);
+    useEffect(() => {
+        if (isOpen && !wasOpenRef.current) {
+            const next = resolveInitialHookState({ initialText, initialHook, prefs: loadHookPrefs() });
+            setText(next.text);
+            setPosition(next.position);
+            setSize(next.size);
+            setStyle(next.style);
+            setFont(next.font);
+            setEntranceAnimation(next.entranceAnimation);
+            setDisplayDuration(next.displayDuration);
+        }
+        wasOpenRef.current = isOpen;
+    }, [isOpen, initialText, initialHook]);
+
+    const handleSelectStyle = (nextStyle) => {
+        setStyle(nextStyle);
+        setPosition((prev) => normalizePositionForStyle(prev, nextStyle));
+    };
+
+    const positionOptions = getPositionOptionsForStyle(style);
 
     if (!isOpen) return null;
 
@@ -84,7 +94,9 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
     // Fallback preview logic (same as original)
     const getPositionClass = () => {
         switch (position) {
+            case 'middle':
             case 'center': return 'items-center justify-center';
+            case 'top-middle': return 'items-center justify-start pt-[35%]';
             case 'bottom': return 'items-center justify-end pb-[20%]';
             case 'top': default: return 'items-center justify-start pt-[20%]';
         }
@@ -117,7 +129,23 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                     ) : (
                         <>
                             <video src={videoUrl} className="w-full h-full object-contain opacity-50" muted playsInline />
-                            <div className={`absolute w-full px-8 text-center transition-all duration-300 pointer-events-none flex flex-col h-full ${getPositionClass()}`}>
+                            <div className={`absolute w-full ${style === 'snapbar' ? 'px-0' : 'px-8'} text-center transition-all duration-300 pointer-events-none flex flex-col h-full ${getPositionClass()}`}>
+                                {style === 'snapbar' ? (
+                                    <div
+                                        className="w-full text-white text-center whitespace-pre-wrap transition-all duration-200"
+                                        style={{
+                                            fontSize: size === 'S' ? '12px' : size === 'L' ? '18px' : '15px',
+                                            backgroundColor: 'rgba(0, 0, 0, 0.72)',
+                                            ...FONT_CSS[effectiveFont],
+                                            paddingTop: '8px',
+                                            paddingBottom: '8px',
+                                            paddingLeft: '16px',
+                                            paddingRight: '16px',
+                                        }}
+                                    >
+                                        {text || "Enter your text..."}
+                                    </div>
+                                ) : (
                                 <div
                                     className="text-black font-bold px-3 py-2 rounded-xl shadow-2xl text-center whitespace-pre-wrap transition-all duration-200"
                                     style={{
@@ -133,6 +161,7 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                                 >
                                     {text || "Enter your text..."}
                                 </div>
+                                )}
                             </div>
                         </>
                     )}
@@ -160,7 +189,8 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                                 {HOOK_STYLES.map((s) => (
                                     <button
                                         key={s.value}
-                                        onClick={() => setStyle(s.value)}
+                                        type="button"
+                                        onClick={() => handleSelectStyle(s.value)}
                                         className={`px-1 py-2 rounded-input border text-xs transition-colors
                                             ${style === s.value ? 'border-[color:var(--color-accent)]' : 'border-rule2 hover:border-[color:var(--color-accent)]'}`}
                                         title={s.label}
@@ -169,6 +199,17 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                                             <span className="flex flex-col items-center gap-0.5 py-0.5" style={FONT_CSS[font || styleFont(s.value)]}>
                                                 <span className="rounded-md px-1.5 text-[13px] leading-5 bg-white text-black">Aa Bb</span>
                                                 <span className="rounded-md px-1.5 text-[13px] leading-5 bg-white text-black">Cc</span>
+                                            </span>
+                                        ) : s.value === 'snapbar' ? (
+                                            <span className="flex items-center justify-center h-8 -mx-1 bg-paper3/80 overflow-hidden">
+                                                <span
+                                                    className="w-full py-0.5 text-[13px] leading-5 text-center"
+                                                    style={{
+                                                        ...FONT_CSS[font || styleFont(s.value)],
+                                                        backgroundColor: s.box,
+                                                        color: s.text,
+                                                    }}
+                                                >Aa</span>
                                             </span>
                                         ) : (
                                             <span
@@ -209,7 +250,7 @@ export default function HookModal({ isOpen, onClose, onGenerate, onRemove, isPro
                         <div>
                             <p className="eyebrow mb-2">Position</p>
                             <SegmentedControl
-                                options={POSITION_OPTIONS}
+                                options={positionOptions}
                                 value={position}
                                 onChange={setPosition}
                                 size="sm"

@@ -5,12 +5,14 @@ import os
 from PIL import Image, ImageDraw, ImageFont
 
 from hooks import (
+    HOOK_POSITIONS,
     HOOK_STYLES,
     _break_long_word,
     _emoji_scale,
     _measure_width,
     _split_emoji_runs,
     _EMOJI_RE,
+    compute_overlay_position,
     create_hook_image,
 )
 
@@ -56,12 +58,17 @@ class TestLongWordWrap:
 
 
 class TestHookStyles:
-    """The 6 styles are a contract shared with the frontend (HookModal's
+    """The styles are a contract shared with the frontend (HookModal's
     picker and HookOverlay's HOOK_LOOKS must mirror these keys)."""
 
     def test_expected_style_names(self):
         assert set(HOOK_STYLES) == {
-            "pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow",
+            "pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow", "snapbar",
+        }
+
+    def test_expected_position_names(self):
+        assert set(HOOK_POSITIONS) == {
+            "top", "top-middle", "middle", "center", "bottom",
         }
 
     def test_pill_is_one_box_per_line_in_the_bundled_sans(self):
@@ -69,6 +76,16 @@ class TestHookStyles:
         assert look["pills"] is True
         assert look["font"].endswith("Montserrat-ExtraBold.ttf")
         assert os.path.exists(look["font"]), "the pill font must ship with the repo"
+
+    def test_snapbar_is_full_width_dark_translucent_bar_in_bundled_sans(self):
+        look = HOOK_STYLES["snapbar"]
+        assert look["full_width_bar"] is True
+        assert look["shadow"] is False
+        assert look["outline"] is None
+        assert look["text"] == (255, 255, 255)
+        assert look["box"][:3] == (0, 0, 0) and 150 <= look["box"][3] <= 215
+        assert look["font"].endswith("Montserrat-ExtraBold.ttf")
+        assert os.path.exists(look["font"]), "the snapbar font must ship with the repo"
 
     def test_boxed_styles_have_opaque_box_and_shadow(self):
         for name in ("classic", "dark", "yellow", "red"):
@@ -145,3 +162,62 @@ def test_pill_hook_image_stacks_one_box_per_line(tmp_path):
     alpha_rows = [any(img.getpixel((x, y))[3] > 200 for x in range(0, img.width, 4))
                   for y in range(img.height)]
     assert sum(alpha_rows) > 0
+
+
+class TestSnapbarHook:
+    def test_snapbar_image_is_full_width_and_edge_to_edge(self, tmp_path):
+        out = tmp_path / "snapbar.png"
+        path, w, h = create_hook_image(
+            "snap text filter thingy! use it!",
+            int(1080 * 0.9),
+            str(out),
+            style="snapbar",
+            video_width=1080,
+        )
+        assert w == 1080
+        img = Image.open(path).convert("RGBA")
+        assert img.size == (1080, h)
+        expected_alpha = HOOK_STYLES["snapbar"]["box"][3]
+        # Sharp corners (no rounding, no shadow margin): every corner pixel has the bar fill.
+        for corner in [(0, 0), (1079, 0), (0, h - 1), (1079, h - 1)]:
+            r, g, b, a = img.getpixel(corner)
+            assert (r, g, b) == (0, 0, 0)
+            assert abs(a - expected_alpha) <= 2
+
+        # Center strip must contain white text pixels (brightness > 200).
+        has_white_text = any(
+            img.getpixel((x, y))[:3] == (255, 255, 255)
+            for y in range(h // 4, (3 * h) // 4)
+            for x in range(100, 980, 2)
+        )
+        assert has_white_text
+
+    def test_snapbar_leaves_horizontal_margin_inside_bar(self, tmp_path):
+        out = tmp_path / "snapbar_wrap.png"
+        path, w, h = create_hook_image(
+            "This is a much longer hook title that should wrap cleanly inside the snapchat bar",
+            int(1080 * 0.9),
+            str(out),
+            style="snapbar",
+            video_width=1080,
+        )
+        img = Image.open(path).convert("RGBA")
+        assert w == 1080
+        # Leftmost and rightmost 30px edges must remain pure bar background (no clipped glyphs).
+        for y in range(h):
+            for x in (0, 10, 20, 1059, 1069, 1079):
+                assert img.getpixel((x, y))[:3] == (0, 0, 0)
+
+    def test_compute_overlay_position_supports_top_top_middle_middle(self):
+        vh, vw = 1920, 1080
+        box_w, box_h = 1080, 100
+        x_top, y_top = compute_overlay_position(vw, vh, box_w, box_h, "top")
+        x_tm, y_tm = compute_overlay_position(vw, vh, box_w, box_h, "top-middle")
+        x_mid, y_mid = compute_overlay_position(vw, vh, box_w, box_h, "middle")
+        x_ctr, y_ctr = compute_overlay_position(vw, vh, box_w, box_h, "center")
+        x_bot, y_bot = compute_overlay_position(vw, vh, box_w, box_h, "bottom")
+
+        assert x_top == x_tm == x_mid == x_ctr == x_bot == 0
+        assert y_mid == y_ctr == (vh - box_h) // 2
+        assert y_tm == int(vh * 0.35) - box_h // 2
+        assert y_top < y_tm < y_mid < y_bot
