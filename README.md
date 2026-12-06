@@ -312,6 +312,40 @@ know:
   and silent videos (no speech to clip by). Without a Gemini key those fall
   back to the plain face-tracking crop, and a silent video fails with a
   message that says so. Add a key alongside `LLM_BASE_URL` and you get both.
+  The layout picker can also run through OpenRouter (next section).
+
+---
+
+### 7. Run frame-based stages on OpenRouter (optional)
+
+Two stages send nothing but static frames or text, so they can run on
+[OpenRouter](https://openrouter.ai) without a Google key: the automatic 9:16
+layout picker and Thumbnail Studio (titles, thumbnail concepts, YouTube
+description and thumbnail image generation).
+
+```bash
+# .env
+OPENROUTER_API_KEY=sk-or-...        # or LLM_API_KEY, when LLM_BASE_URL already points at OpenRouter
+LLM_ROUTE_LAYOUT=openrouter         # 9:16 layout picker
+LLM_ROUTE_THUMBNAIL=openrouter      # Thumbnail Studio
+```
+
+Both `LLM_ROUTE_*` variables default to `gemini`, so nothing changes until you
+set them, and an opt-in only takes effect once an OpenRouter key is
+configured. When `GEMINI_API_KEY` is also present, a failed OpenRouter call is
+answered by Gemini straight away. Without one, the layout picker keeps the
+default layout and Thumbnail Studio reports the error. The models and timeout
+are listed in the table under [Environment Variables](#environment-variables).
+
+Requests to OpenRouter carry `HTTP-Referer` and `X-OpenRouter-Title` attribution headers
+(`https://openshorts.app` and `OpenShorts` by default; override with
+`OPENROUTER_HTTP_REFERER` and `OPENROUTER_APP_TITLE`). They are sent only when
+the target host is `openrouter.ai`, never to a local server. The same applies
+to the moment picker when `LLM_BASE_URL` points at OpenRouter.
+
+Stages that send whole video to Gemini (silent-video clip selection, the
+on-screen content detector and the AI editor) are not routed and still need a
+Gemini key.
 
 ## Technical Pipeline
 
@@ -453,6 +487,10 @@ lives in [`examples/n8n/`](examples/n8n/).
 | `LLM_API_KEY` | Bearer token for that server, if it checks one |
 | `LLM_SCORE_BATCH` | Transcript windows per scoring call (default 3 local, 8 Gemini) |
 | `LLM_ROUTE_CLIPS` / `LLM_ROUTE_TITLES` / `LLM_ROUTE_TEXT` | `xai` tries xAI (`XAI_API_KEY`, `XAI_MODEL`) first for that stage's text calls, with Gemini answering anything it does not; default `gemini`. Spending guard: `XAI_BALANCE_FLOOR_USD` (+ `XAI_MANAGEMENT_KEY`, `XAI_TEAM_ID`), `XAI_MONTHLY_BUDGET_USD`, `XAI_DAILY_BUDGET_USD` |
+| `LLM_ROUTE_LAYOUT` / `LLM_ROUTE_THUMBNAIL` | `openrouter` sends the 9:16 layout picker / Thumbnail Studio (titles, concepts, description, image generation) to OpenRouter, with Gemini as the fallback when a Gemini key is set; default `gemini`. Needs `OPENROUTER_API_KEY` (or `LLM_API_KEY` with `LLM_BASE_URL` on OpenRouter). See [Run frame-based stages on OpenRouter](#7-run-frame-based-stages-on-openrouter-optional) |
+| `OPENROUTER_BASE_URL` / `OPENROUTER_TIMEOUT` | OpenRouter API base (default `https://openrouter.ai/api/v1`) and request timeout in seconds (default 120) |
+| `OPENROUTER_LAYOUT_MODEL` / `OPENROUTER_THUMBNAIL_MODEL` / `OPENROUTER_IMAGE_MODEL` | Models per stage: layout picker (default `google/gemini-3.1-flash-lite`), Thumbnail Studio text calls (default `google/gemini-3.7-flash`), thumbnail image generation (default `google/gemini-3.1-flash-image`) |
+| `OPENROUTER_HTTP_REFERER` / `OPENROUTER_APP_TITLE` | Values of the `HTTP-Referer` and `X-OpenRouter-Title` headers sent to OpenRouter (defaults `https://openshorts.app` and `OpenShorts`) |
 
 **Client-side (encrypted in localStorage):**
 | Key | Description |
