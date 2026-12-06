@@ -27,18 +27,20 @@ def _base():
     return os.environ.get("OPENSHORTS_API_URL", DEFAULT_API).rstrip("/")
 
 
-def _request(method, path, body=None):
+def _request(method, path, body=None, extra_headers=None, timeout=120):
     headers = {"Accept": "application/json"}
     key = os.environ.get("OPENSHORTS_API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    if extra_headers:
+        headers.update(extra_headers)
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(_base() + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         try:
@@ -189,6 +191,62 @@ def cmd_publish(args):
     print(json.dumps(payload) if args.json else f"publishing: {payload}")
 
 
+def cmd_subtitle(args):
+    body = {"job_id": args.job_id, "clip_index": args.clip_index}
+    if args.preset:
+        body["preset"] = args.preset
+    if args.style:
+        body["style"] = args.style
+    if args.position:
+        body["position"] = args.position
+    if args.font_size:
+        body["font_size"] = args.font_size
+    if args.font_name:
+        body["font_name"] = args.font_name
+    if args.font_color:
+        body["font_color"] = args.font_color
+    if args.highlight_color:
+        body["highlight_color"] = args.highlight_color
+    status, payload = _request("POST", "/api/subtitle", body)
+    if status >= 400:
+        _die(status, payload)
+    if args.json:
+        print(json.dumps(payload))
+        return
+    url = payload.get("download_url") or _absolutize(payload.get("new_video_url") or "")
+    print(f"subtitles applied: {url}")
+
+
+def cmd_translate(args):
+    body = {
+        "job_id": args.job_id,
+        "clip_index": args.clip_index,
+        "target_language": args.language,
+    }
+    if args.source_language:
+        body["source_language"] = args.source_language
+    extra_headers = {}
+    key = args.elevenlabs_key or os.environ.get("ELEVENLABS_API_KEY")
+    if key:
+        extra_headers["X-ElevenLabs-Key"] = key
+    status, payload = _request(
+        "POST",
+        "/api/translate",
+        body,
+        extra_headers=extra_headers or None,
+        timeout=600,
+    )
+    if status >= 400:
+        _die(status, payload)
+    if args.json:
+        print(json.dumps(payload))
+        return
+    url = payload.get("download_url") or _absolutize(
+        payload.get("new_video_url") or payload.get("video_url") or ""
+    )
+    print(f"dubbed clip: {url}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="openshorts",
@@ -226,6 +284,27 @@ def main(argv=None):
     p.add_argument("--schedule", help="ISO datetime for scheduled posting")
     p.add_argument("--timezone", help="IANA timezone for --schedule")
     p.set_defaults(func=cmd_publish)
+
+    p = sub.add_parser("subtitle", help="re-style captions on a finished clip")
+    p.add_argument("job_id")
+    p.add_argument("clip_index", type=int)
+    p.add_argument("--preset", help="caption preset: default, hormozi, pill, lime, oneword, cine, clean")
+    p.add_argument("--style", help="karaoke or classic")
+    p.add_argument("--position", help="top, middle, or bottom")
+    p.add_argument("--font-size", dest="font_size", type=int, help="font size in points (default 44)")
+    p.add_argument("--font-name", dest="font_name", help="font name, e.g. Anton, Montserrat ExtraBold")
+    p.add_argument("--font-color", dest="font_color", help="hex color, e.g. #FFFFFF")
+    p.add_argument("--highlight-color", dest="highlight_color", help="active word color, e.g. #FFE500")
+    p.set_defaults(func=cmd_subtitle)
+
+    p = sub.add_parser("translate", help="dub a clip into another language using ElevenLabs AI voice")
+    p.add_argument("job_id")
+    p.add_argument("clip_index", type=int)
+    p.add_argument("language", help="target language code, e.g. es, fr, de, pt, ja")
+    p.add_argument("--source-language", dest="source_language", help="source language code (auto-detected if omitted)")
+    p.add_argument("--elevenlabs-key", dest="elevenlabs_key",
+                   help="ElevenLabs API key (falls back to ELEVENLABS_API_KEY env var)")
+    p.set_defaults(func=cmd_translate)
 
     args = parser.parse_args(argv)
     args.func(args)
