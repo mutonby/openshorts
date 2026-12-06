@@ -27,18 +27,20 @@ def _base():
     return os.environ.get("OPENSHORTS_API_URL", DEFAULT_API).rstrip("/")
 
 
-def _request(method, path, body=None):
+def _request(method, path, body=None, extra_headers=None, timeout=120):
     headers = {"Accept": "application/json"}
     key = os.environ.get("OPENSHORTS_API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    if extra_headers:
+        headers.update(extra_headers)
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(_base() + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         try:
@@ -223,35 +225,25 @@ def cmd_translate(args):
     }
     if args.source_language:
         body["source_language"] = args.source_language
-    headers_extra = {}
+    extra_headers = {}
     key = args.elevenlabs_key or os.environ.get("ELEVENLABS_API_KEY")
     if key:
-        headers_extra["X-ElevenLabs-Key"] = key
-    # _request doesn't accept extra headers directly; patch the request inline.
-    import urllib.request as _url_req
-    base = _base()
-    data = json.dumps(body).encode()
-    hdrs = {"Accept": "application/json", "Content-Type": "application/json"}
-    api_key = os.environ.get("OPENSHORTS_API_KEY")
-    if api_key:
-        hdrs["Authorization"] = f"Bearer {api_key}"
-    hdrs.update(headers_extra)
-    req = _url_req.Request(base + "/api/translate", data=data, headers=hdrs, method="POST")
-    try:
-        import urllib.error as _url_err
-        with _url_req.urlopen(req, timeout=600) as resp:
-            status, payload = resp.status, json.loads(resp.read().decode() or "{}")
-    except _url_err.HTTPError as exc:
-        try:
-            payload = json.loads(exc.read().decode() or "{}")
-        except Exception:
-            payload = {"detail": str(exc.reason)}
-        _die(exc.code, payload)
-        return
+        extra_headers["X-ElevenLabs-Key"] = key
+    status, payload = _request(
+        "POST",
+        "/api/translate",
+        body,
+        extra_headers=extra_headers or None,
+        timeout=600,
+    )
+    if status >= 400:
+        _die(status, payload)
     if args.json:
         print(json.dumps(payload))
         return
-    url = payload.get("download_url") or _absolutize(payload.get("video_url") or "")
+    url = payload.get("download_url") or _absolutize(
+        payload.get("new_video_url") or payload.get("video_url") or ""
+    )
     print(f"dubbed clip: {url}")
 
 
@@ -296,7 +288,7 @@ def main(argv=None):
     p = sub.add_parser("subtitle", help="re-style captions on a finished clip")
     p.add_argument("job_id")
     p.add_argument("clip_index", type=int)
-    p.add_argument("--preset", help="caption preset: default, hormozi, pill, lime, oneword, clean")
+    p.add_argument("--preset", help="caption preset: default, hormozi, pill, lime, oneword, cine, clean")
     p.add_argument("--style", help="karaoke or classic")
     p.add_argument("--position", help="top, middle, or bottom")
     p.add_argument("--font-size", dest="font_size", type=int, help="font size in points (default 44)")
