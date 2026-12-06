@@ -7,6 +7,7 @@ rewards. The owner process supplies all publishing and metrics adapters.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -19,10 +20,11 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from local_store import Store, require_local_admin
+from local_store import METRICS_ORDER, RECORD_STATUS, Store, require_local_admin
 
 PLATFORMS = ("youtube", "instagram", "tiktok")
 _JOB_ID = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$", re.I)
+logger = logging.getLogger(__name__)
 
 
 def utc(value=None):
@@ -550,7 +552,7 @@ def validate_batch(output_dir, quote, now=None, *, connection=None, allow_reserv
 class Runner:
     """Owner-process worker; the public portal only writes bounded requests."""
     def __init__(self, rewards, *, submit=None, job_status=None, publish=None, post_status=None,
-                 connect_profile=None, metrics=None, transfer_batch=None, enabled=lambda: False,
+                 connect_profile=None, metrics=None, enabled=lambda: False,
                  is_active=lambda: True, capabilities=None):
         self.rewards = rewards
         self.submit = submit
@@ -559,7 +561,6 @@ class Runner:
         self.post_status = post_status
         self.connect_profile = connect_profile
         self.metrics = metrics
-        self.transfer_batch = transfer_batch
         self.enabled = enabled
         self.is_active = is_active
         self.capabilities = capabilities
@@ -582,21 +583,23 @@ class Runner:
             return
         for collection in ("campaign_clip_requests", "campaign_post_requests", "campaign_social_requests"):
             with self.store.transaction() as connection:
-                rows = connection.execute("SELECT id,data FROM records WHERE collection=?", (collection,)).fetchall()
+                rows = connection.execute(
+                    f"SELECT id,data FROM records WHERE collection=? AND {RECORD_STATUS} IN ('submitting', 'connecting')",
+                    (collection,),
+                ).fetchall()
                 for row in rows:
                     value = json.loads(row["data"])
-                    if value["status"] in ("submitting", "connecting"):
-                        value.update(status="unconfirmed", message="The owner worker restarted during submission. Reconcile the existing request before retrying.")
-                        Store.write(connection, collection, row["id"], value)
+                    value.update(status="unconfirmed", message="The owner worker restarted during submission. Reconcile the existing request before retrying.")
+                    Store.write(connection, collection, row["id"], value)
         self._recovered = True
 
     async def tick(self):
         if not self.is_active():
             return
         async with self.lock:
-            self._recover()
+            await asyncio.to_thread(self._recover)
             configured = self.configuration()
-            self.store.put("campaign_native_capabilities", "worker", configured)
+            await asyncio.to_thread(self.store.put, "campaign_native_capabilities", "worker", configured)
             if not self.enabled():
                 return
             if configured["clipping_configured"]:
@@ -606,24 +609,13 @@ class Runner:
                 await self._posts()
             if configured["metrics_configured"]:
                 await self._observations()
-            if self.transfer_batch:
-                from local_marketplace_payments import settings
-                if settings(self.rewards.output_dir()).get("auto_transfers_enabled"):
-                    creators = {entry.get("creator_id") for entry in self.store.all("earnings", None) if entry.get("tracked_post_id")}
-                    for creator_id in creators:
-                        currencies = {entry["currency"] for entry in self.store.all("earnings", None) if entry.get("creator_id") == creator_id and entry.get("tracked_post_id")}
-                        for currency in currencies:
-                            try:
-                                quote = eligible_batch(self.rewards.output_dir(), creator_id, currency)
-                                await self.transfer_batch(quote)
-                            except Exception:
-                                # The adapter retains uncertain transfer claims;
-                                # a later tick must reconcile that exact quote.
-                                continue
-
     async def _clips(self):
         claims = 0
-        for snapshot in sorted(self.store.all("campaign_clip_requests", None), key=lambda row: row["created_at"]):
+        entries = await asyncio.to_thread(
+            self.store.all, "campaign_clip_requests", None,
+            where=f"{RECORD_STATUS} IN ('requested', 'processing')", order="created, id",
+        )
+        for snapshot in entries:
             if not self.is_active() or not self.enabled():
                 return
             entry = self.store.get("campaign_clip_requests", snapshot["id"])
@@ -681,7 +673,10 @@ class Runner:
                 self.store.put("campaign_clip_requests", entry["id"], entry)
 
     async def _connections(self):
-        for snapshot in self.store.all("campaign_social_requests", None):
+        entries = await asyncio.to_thread(
+            self.store.all, "campaign_social_requests", None, where=f"{RECORD_STATUS}='requested'",
+        )
+        for snapshot in entries:
             if snapshot["status"] != "requested" or not self.is_active() or not self.enabled():
                 continue
             with self.store.transaction() as connection:
@@ -713,7 +708,11 @@ class Runner:
     async def _posts(self):
         checks = 0
         submissions = 0
-        entries = sorted(self.store.all("campaign_post_requests", None), key=lambda row: row.get("checked_at", row["created_at"]))
+        entries = await asyncio.to_thread(
+            self.store.all, "campaign_post_requests", None,
+            where=f"{RECORD_STATUS} IN ('requested', 'publishing')",
+            order="COALESCE(json_extract(data, '$.checked_at'), json_extract(data, '$.created_at')), id",
+        )
         for snapshot in entries:
             if not self.is_active() or not self.enabled():
                 return
@@ -775,31 +774,56 @@ class Runner:
                     self.store.put("campaign_post_requests", entry["id"], entry)
 
     async def _observations(self):
-        checked = 0
-        unpaid_posts = {entry.get("tracked_post_id") for entry in self.store.all("earnings", None)
-                        if entry.get("status") in ("owed", "transferring", "unconfirmed")}
-        posts = sorted(self.store.all("campaign_native_posts", None), key=lambda row: row.get("metrics_checked_at", row["registered_at"]))
+        now = utc()
+        store = self.store
+        posts = await asyncio.to_thread(
+            store.all, "campaign_native_posts", 2,
+            where="""
+                COALESCE(json_extract(data, '$.paid_views_detected'), 0) = 0
+                AND (json_extract(data, '$.tracking_ends_at') >= ? OR EXISTS (
+                    SELECT 1 FROM records AS earning WHERE earning.collection='earnings'
+                    AND json_extract(earning.data, '$.tracked_post_id')=records.id
+                    AND json_extract(earning.data, '$.status') IN ('owed', 'transferring', 'unconfirmed')
+                ))
+                AND COALESCE(json_extract(data, '$.metrics_attempted_at'), '') <= ?
+                AND (COALESCE(json_extract(data, '$.metrics_checked_at'), '') <= ? OR EXISTS (
+                    SELECT 1 FROM records AS refresh
+                    WHERE refresh.collection='campaign_metrics_refresh' AND refresh.id=records.id
+                ))
+            """,
+            params=(iso(now), iso(now-timedelta(minutes=1)), iso(now-timedelta(minutes=20))),
+            order=f"{METRICS_ORDER}, id",
+        )
         for post in posts:
-            if checked >= 2 or not self.is_active():
+            if not self.is_active():
                 break
-            refresh = self.store.get("campaign_metrics_refresh", post["id"])
-            if (utc(post["tracking_ends_at"]) < utc() and post["id"] not in unpaid_posts) or post.get("paid_views_detected"):
-                continue
-            if not refresh and post.get("metrics_checked_at") and utc(post["metrics_checked_at"]) > utc()-timedelta(minutes=20):
-                continue
-            checked += 1
+            refresh = await asyncio.to_thread(store.get, "campaign_metrics_refresh", post["id"])
+            observed = False
             try:
                 result = await self.metrics(post)
                 if result:
-                    self.rewards.observe(post["id"], Observation.model_validate(result), trusted=True)
-            except Exception:
-                pass
-            with self.store.transaction() as connection:
-                latest = Store.read(connection, "campaign_native_posts", post["id"])
-                if latest:
-                    latest["metrics_checked_at"] = iso()
-                    Store.write(connection, "campaign_native_posts", post["id"], latest)
-                connection.execute("DELETE FROM records WHERE collection='campaign_metrics_refresh' AND id=?", (post["id"],))
+                    await asyncio.to_thread(self.rewards.observe, post["id"],
+                                            Observation.model_validate(result), trusted=True)
+                    observed = True
+            except Exception as error:
+                logger.warning("Campaign metrics will retry after %s", type(error).__name__)
+            await asyncio.to_thread(self._record_metrics_attempt, store, post["id"], refresh, observed)
+
+    @staticmethod
+    def _record_metrics_attempt(store, post_id, refresh, observed):
+        with store.transaction() as connection:
+            latest = Store.read(connection, "campaign_native_posts", post_id)
+            if latest is None:
+                return
+            latest["metrics_attempted_at"] = iso()
+            if observed:
+                latest["metrics_checked_at"] = latest["metrics_attempted_at"]
+                latest.pop("metrics_error", None)
+                if refresh is not None and Store.read(connection, "campaign_metrics_refresh", post_id) == refresh:
+                    connection.execute("DELETE FROM records WHERE collection='campaign_metrics_refresh' AND id=?", (post_id,))
+            else:
+                latest["metrics_error"] = "Provider metrics are temporarily unavailable. The worker will retry."
+            Store.write(connection, "campaign_native_posts", post_id, latest)
 
     async def run(self):
         while True:
@@ -807,8 +831,8 @@ class Runner:
                 await self.tick()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("Campaign worker will retry after %s", type(error).__name__)
             await asyncio.sleep(15)
 
 
@@ -868,7 +892,7 @@ def build_public_router(output_dir):
         return creator, caps
 
     @router.get("")
-    async def overview(request: Request, response: Response):
+    def overview(request: Request, response: Response):
         creator, caps = authorize(request, response)
         result = {"capabilities": caps}
         for kind, collection in (("clip_requests", "campaign_clip_requests"), ("clips", "campaign_clips"),
@@ -956,32 +980,32 @@ def build_owner_router(output_dir):
                     ("social_connections", "campaign_social_requests"))}}
 
     @router.put("/campaigns/{campaign_id}/policy")
-    async def save_policy(campaign_id: str, body: RewardPolicy, request: Request):
+    def save_policy(campaign_id: str, body: RewardPolicy, request: Request):
         require_local_admin(request)
         return rewards.save_policy(campaign_id, body.model_dump(mode="json"))
 
     @router.post("/posts/{post_id}/review")
-    async def review(post_id: str, body: NativeReview, request: Request):
+    def review(post_id: str, body: NativeReview, request: Request):
         require_local_admin(request)
         return rewards.review(post_id, body.status, body.review_note)
 
     @router.post("/posts/{post_id}/observations")
-    async def observe(post_id: str, body: Observation, request: Request):
+    def observe(post_id: str, body: Observation, request: Request):
         require_local_admin(request)
         if body.method != "owner_reviewed":
             raise HTTPException(400, "Owner observations must explicitly use the owner_reviewed method")
         return rewards.observe(post_id, body)
 
     @router.post("/posts/{post_id}/refresh")
-    async def refresh(post_id: str, request: Request):
+    def refresh(post_id: str, request: Request):
         require_local_admin(request)
         if not rewards.store.get("campaign_native_posts", post_id):
             raise HTTPException(404, "Native post not found")
-        rewards.store.put("campaign_metrics_refresh", post_id, {"requested_at": iso()})
+        rewards.store.put("campaign_metrics_refresh", post_id, {"requested_at": iso(), "id": uuid.uuid4().hex})
         return {"requested": True}
 
     @router.post("/requests/{kind}/{request_id}/abandon")
-    async def abandon(kind: str, request_id: str, body: AbandonRequest, request: Request):
+    def abandon(kind: str, request_id: str, body: AbandonRequest, request: Request):
         require_local_admin(request)
         collections = {"clip": "campaign_clip_requests", "post": "campaign_post_requests", "social": "campaign_social_requests"}
         if kind not in collections:

@@ -1,17 +1,14 @@
-# Hype engine: finding stream highlights from chat and the streamer
+# Highlight discovery from stream evidence
 
-Highlight discovery (`--highlight-discovery`, review mode) used to pick moments
-from the transcript. A stream's best moments are the ones where chat goes wild
-and the streamer does too, and neither is in a transcript: a scream, a laugh,
-chat spamming KEKW. Transcribing a whole multi-hour stream to find them was
-also most of the job's time. The hype engine reverses the order: measure the
-hype over the whole recording cheaply, then spend speech recognition and the
-AI only on the few windows that stand out.
+Highlight discovery (`--highlight-discovery`, review mode) scans the whole
+recording for chat, viewer, audio, story and picture cues. It prepares the
+strongest windows for review using source captions or focused speech
+recognition. A configured visual judge can assess each candidate's video.
 
 ```text
 audio (+ chat replay, + Twitch viewer clips)
   → stage 1  hype_engine.scan       whole recording, no ASR       ~10 s per hour
-  → stage 2  focused ASR            only the top windows          ~15 min of audio
+  → stage 2  source captions or focused ASR on top windows
              hype_judge.prefilter   drops sub/gift/donation alerts
              hype_judge.review      Gemini watches each window as video
   → review   candidate_review       ranked, with reasons, for approval
@@ -39,6 +36,9 @@ threshold, because streams differ by orders of magnitude.
   reaction messages (`HYPE_TOKENS`: KEKW, LUL, OMEGALUL, Pog, `?????`, W, 💀…)
   and clip requests (`!clip`, "clip it", ×3). chat_hype's filters keep
   commands, giveaways and one author's repeats out. Raw chat stays on disk.
+  YouTube replay downloads run during audio ingest and the audio scan. The
+  worker uses a completed replay or proceeds with the other signals and saves
+  any partial replay for a later run.
 - **Chat delay** (`chat_lag`): chat trails the event. The lag between 2 and
   20 s at which the chat curve best matches the voice curve, if clearly better
   than none, else `HIGHLIGHT_CHAT_DELAY` (7 s).
@@ -46,6 +46,10 @@ threshold, because streams differ by orders of magnitude.
   `TWITCH_CLIENT_ID`) add weight where people clipped.
 - **Fusion** (`fuse`): chat shifted back by its lag, plus voice, plus a bonus
   where both agree (`sqrt(chat·voice)`), plus viewer clips.
+- **Story context** (`highlight_context`) can seed windows from source chapters
+  and English speech with nearby setup, risk or reaction and a payoff. Its
+  windows compete with audio, audience and picture cues. Review cards show
+  the chapter or speech evidence that contributed to the cut.
 - **Windows** (`windows`): each peak above the recording's 96th percentile
   becomes a window: the stretch above half its height, 18 s of setup before
   it and 4 s of reaction after, fitted to the clip band (`CLIP_MIN_SECONDS`
@@ -55,8 +59,15 @@ Measured on a 3.5 h 1080p60 recording (CPU, 8 threads): 32–48 s, 200 MiB.
 
 ## Stage 2: focused transcription and the judge
 
+- Staged YouTube discovery fetches the original caption track for the selected
+  audio language alongside audio ingest. Review uses the source track for
+  covered windows and runs focused speech recognition for candidates in caption
+  gaps. Approved exports recover local word timings from retained audio over
+  the selected ranges. `HIGHLIGHT_SOURCE_CONTEXT=0` disables captions and
+  chapters in staged discovery.
 - `transcribe_backends.transcribe_ranges` transcribes only the top
-  `HYPE_TRANSCRIBE_CANDIDATES` (20) windows ±8 s, merged, on the recording's
+  `HYPE_TRANSCRIBE_CANDIDATES` (20; past two hours of recording it grows to
+  30 by four hours, and the judge's 12 to 15, unless set) windows ±8 s, merged, on the recording's
   timeline. The transcript carries `coverage`; outside it nothing is known. It
   runs under the same host slot and `release_models()` as `transcribe_video`
   (`main.transcribe_ranges_job`).
@@ -67,31 +78,48 @@ Measured on a 3.5 h 1080p60 recording (CPU, 8 threads): 32–48 s, 200 MiB.
   `gemini-3.7-flash`) as a 360p / 10 fps / mono video with its sound, plus the
   aggregates (chatters vs normal, reaction categories, clip requests, voice
   excitement, viewer clips) and the speech. Never chat lines or authors. The
-  answer (`HypeVerdict`): keep / weak / uncertain, a calibrated 0–100 virality,
-  ratings, the tightest cut inside the window, the on-screen hook, title and
-  description. Verdicts are cached under `.highlight/judge/` per question.
+  answer (`HypeVerdict`): keep / weak / uncertain, a 0–100 virality
+  calibrated against stream clips that do well on TikTok and Shorts (not
+  against the rest of the stream), ratings (the hook is "would the first one
+  or two seconds stop a scroll, sound off as well as on"), the tightest cut
+  inside the window, `peak_at` (the second the moment lands hardest), the
+  on-screen hook, title and description. Verdicts are cached under `.highlight/judge/` per question.
 - `hype_judge.to_short` maps to candidate_review clips (`supported` needs keep,
   virality ≥ 50 and no weak payoff or clarity; weak, an alert or virality under
   `HYPE_MIN_VIRALITY` (35) drops it). `rank` puts supported first, then
-  0.65 · virality + 0.35 · hype. Without a key every window goes to manual
-  review ranked by hype.
+  0.65 · virality + 0.35 · hype, +0.03 for a strong hook and −0.05 for a weak
+  one. Without a key every window goes to manual review ranked by hype.
+- The judge's `peak_at`, when it lies inside the cut, becomes the clip's
+  `hype.peak` (`peak_source: "judge"`), where the viral edit's cold open and
+  punch-in land; otherwise the audio peak is kept (`"audio"`). The audio peak
+  is the loudest second, often the chat-lagged tail of the reaction rather
+  than the play itself.
+- `rank` sends a clip that repeats a higher-ranked one to review, never drops
+  it (`demote_repeats`, reason "Looks like the same moment as a higher-ranked
+  clip"): cuts that overlap, or within 30 s of each other with the same event
+  described. A campaign wants each incident once.
 
 The review page shows the hype curve, a "Streamer reaction" lane and, per
 card, the viral score and its reasons ("chat 9x its normal pace", "streamer
 laughing", "3 viewer clip(s)"). A judged clip can start after its preview
 window; `preview_offset` tells the page where to seek.
 
+Compatible H.264 and AAC ranges are copied into a browser-ready MP4 with the
+keyframe lead-in intact. The player uses the approved source range's offset.
+The worker encodes the preview if the source format or copied timestamps fail
+validation. `HIGHLIGHT_COPY_PREVIEWS=0` forces a preview encode for comparison.
+
 ## Stage 3: full quality only for what is approved
 
-Audio-first jobs never download the video. YouTube already fetched byte
-ranges (`range_media.fetch`). Twitch VODs are muxed HLS whose clock starts
-near 62 s:
+Audio-first jobs fetch small video ranges for previews and fetch original
+quality after approval. YouTube uses `range_media.fetch` byte ranges. Twitch
+VODs use muxed HLS whose packet clock usually starts near 62 seconds.
 
 - `livestream._inspect_twitch` picks the best variant up to 1080p (highest fps,
   then bitrate), a 360–540p preview variant and the "Audio Only" track (the
   smallest variant when there is none). Every playlist must be HTTPS on a
   Twitch CDN host (`TWITCH_MEDIA_HOSTS`) and end in `.m3u8`.
-- The audio track downloads with 8 segments in parallel.
+- The audio track downloads with four segments in parallel.
 - `range_media.fetch_hls` copies the segments covering a range with
   `-copyts`, cut on the packets' own clock (`-to base + end`), with
   `HLS_PROTOCOLS` (`https,tls,tcp,crypto,hls`: no plain http, no file), and
@@ -106,10 +134,11 @@ JSON (chat_hype reads its `comments` / `content_offset_seconds`).
 | Variable | Default | |
 |---|---|---|
 | `HYPE_ENGINE` | `1` | `0`: transcript-first discovery only |
-| `HYPE_TRANSCRIBE_CANDIDATES` | 20 | windows transcribed (3–30) |
-| `HYPE_JUDGE_CANDIDATES` | 12 | windows the judge watches (1–15) |
+| `HYPE_TRANSCRIBE_CANDIDATES` | 20 (→30 at 4 h) | windows transcribed (3–30) |
+| `HYPE_JUDGE_CANDIDATES` | 12 (→15 at 4 h) | windows the judge watches (1–15) |
 | `HYPE_MIN_VIRALITY` | 35 | judged virality under this is dropped |
 | `GEMINI_MODEL_JUDGE` | `gemini-3.7-flash` | the model that watches the clips |
+| `GEMINI_MODEL_JUDGE_FALLBACKS` | `gemini-3.8-flash` | full models tried, in order, when the judge is busy or out of quota, before `GEMINI_MODEL` (the lite model, whose scores barely separate clips); empty for none |
 | `HIGHLIGHT_CHAT_DELAY` | 7 | chat lag when the curves do not agree |
 | `CLIP_MIN_SECONDS` / `CLIP_MAX_SECONDS` | 30 / 60 | clip band |
 
@@ -144,7 +173,9 @@ anonymous read-only IRC login into `CHAT_RECORDINGS_DIR` (default
 `output/.chat-recordings`), one JSONL file per channel per UTC day with Twitch's
 own send time. A Twitch VOD's review attaches the stretch it covers as the job's
 imported replay (`livestream.attach_recorded_chat`), in VOD seconds from the
-VOD's start timestamp; an uploaded replay wins.
+VOD's start timestamp; an uploaded replay wins. With
+`CHAT_RECORDINGS_DAYS` set, day files older than that are deleted when a
+channel's next day file opens; the default (`0`) keeps them all.
 
 ## Learning loop
 

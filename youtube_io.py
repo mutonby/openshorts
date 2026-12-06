@@ -5,6 +5,12 @@ import subprocess
 
 _URL = re.compile(r"https?://[^\s\]'\"<>]+", re.I)
 _AUDIO_LANGUAGE = re.compile(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,4}")
+HIGH_SOURCE_FORMAT = "bestvideo*+bestaudio/best"
+
+
+def high_source_sort(short_edge):
+    """Rank native renditions by their shorter edge for both video orientations."""
+    return [f"res:{short_edge}", "hdr:SDR", "fps"]
 
 
 class SourceAudioUnavailable(ValueError):

@@ -19,6 +19,9 @@
     "remotion": "4.0.548",
     "zod": "4.6.7"
   },
+  "overrides": {
+    "ws": "8.23.0"
+  },
   "devDependencies": {
     "@types/react": "^18.2.64",
     "@types/react-dom": "^18.2.21",

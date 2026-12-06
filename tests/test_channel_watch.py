@@ -92,7 +92,25 @@ def test_a_refused_submission_is_retried_next_pass(tmp_path):
     _check(state, fakes, 100)
     assert _check(state, fakes, 800) == []
     fakes.sender = Fakes().sender
-    assert _check(state, fakes, 900) == ["job1"]
+    # Not on every pass: after a back-off (10 min, then doubling).
+    assert _check(state, fakes, 900) == []
+    assert _check(state, fakes, 1400) == ["job1"]
+
+
+def test_a_refusal_that_cannot_change_is_given_up_after_a_few_tries(tmp_path):
+    state, fakes = cw.State(str(tmp_path / "w.sqlite3")), Fakes()
+    _check(state, fakes, 0)
+    fakes.vods = [_vod(7)]
+    fakes.durations[_vod(7)["url"]] = 3000.0
+    asked = []
+    fakes.sender = lambda api, body: asked.append(body) or (400, {"detail": "not a video"})
+    _check(state, fakes, 100)
+    now = 800
+    for _ in range(12):
+        _check(state, fakes, now)
+        now += 24 * 3600
+    assert len(asked) == cw.REFUSAL_LIMIT
+    assert state.get(_vod(7)["id"])["job_id"] == "refused"
 
 
 def test_connection_refusal_keeps_watcher_running_and_retries_the_vod(tmp_path):

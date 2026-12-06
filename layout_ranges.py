@@ -25,7 +25,7 @@ SIDECAR_SUFFIX = ".layout.json"
 
 
 def sidecar_path(video_path):
-    return video_path + SIDECAR_SUFFIX
+    return os.fsdecode(video_path) + SIDECAR_SUFFIX
 
 
 def write(video_path, ranges):
@@ -161,10 +161,6 @@ def seam_of(ranges, t=0.0):
 
 # Where clips rendered before composition.py put the facecam/game seam.
 STACK_SEAM_DEFAULT = 0.40
-
-
-def in_split(t, splits):
-    return any(r[0] <= t < r[1] for r in splits or [])
 
 
 def remap(ranges, segments):

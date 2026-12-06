@@ -1,7 +1,7 @@
-import { describePoint, timecode } from '../lib/highlightPoints';
+import { describePoint, HIGHLIGHT_NAMES as NAMES, timecode } from '../lib/highlightPoints';
 
-const COLORS = { chat: '#59c7b4', voice: '#e58f7a', audio: '#8bb5ef', candidate: '#ddb66b', viewer: '#bb9ce6' };
-const NAMES = { chat: 'Chat spike', voice: 'Streamer reaction', audio: 'Audio change', candidate: 'Candidate', viewer: 'Viewer clip' };
+const COLORS = { chat: '#59c7b4', voice: '#e58f7a', audio: '#8bb5ef', candidate: '#ddb66b', viewer: '#bb9ce6',
+    replay: '#a9cf78', visual: '#f49dc4', gameplay: '#ff9870', obs: '#f0b966' };
 
 // The hype curve (chat and streamer combined, hype_engine.scan) as a strip:
 // where the stream heats up, at a glance.
@@ -15,7 +15,7 @@ function HypeCurve({ curve, duration }) {
         <div className="grid grid-cols-[5.75rem_1fr] items-center gap-2">
             <span className="text-xs text-muted">Hype</span>
             <svg viewBox="0 0 100 24" preserveAspectRatio="none" className="h-8 w-full" role="img"
-                aria-label="Chat and streamer hype over the recording">
+                aria-label="Highlight signals over the recording">
                 <polygon points={`0,24 ${path.join(' ')} ${Math.min(100, 100 * values.length * step / duration).toFixed(2)},24`}
                     fill="#e58f7a" fillOpacity="0.25" stroke="none" />
                 <polyline points={path.join(' ')} fill="none" stroke="#e58f7a" strokeWidth="0.6"
@@ -28,7 +28,9 @@ function HypeCurve({ curve, duration }) {
 export default function HighlightTimeline({ signals, candidates, duration, offset, active, onPoint }) {
     if (!signals || !Number.isFinite(duration) || duration <= 0) return null;
     const points = [
-        ...(signals.chat || []), ...(signals.voice || []), ...(signals.audio || []), ...(signals.viewer || []),
+        ...(signals.chat || []), ...(signals.voice || []), ...(signals.audio || []), ...(signals.viewer || []), ...(signals.replay || []),
+        ...(signals.visual || []),
+        ...(signals.gameplay || []), ...(signals.obs || []),
         ...candidates.map(c => ({ kind: 'candidate', time: c.start, id: c.id, title: c.title })),
     ].filter(point => Number.isFinite(point.time) && point.time >= 0 && point.time <= duration);
     const cues = points.filter(p => p.kind !== 'candidate').sort((a, b) => a.time - b.time);

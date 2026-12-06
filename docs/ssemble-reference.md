@@ -1,5 +1,8 @@
 # Ssemble feature reference for OpenShorts
 
+The [current OpenShorts vs Ssemble comparison](openshorts-vs-ssemble.md) maps
+individual features, verified OpenShorts strengths, and remaining gaps.
+
 ## Current function-by-function comparison — 1 December 2026
 
 This checkpoint compares the creator-workflow branch, starting at `7f6ea6e`

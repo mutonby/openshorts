@@ -574,6 +574,11 @@ def _analyze_trajectory(input_video, scenes_boundaries, scene_strategies,
             proc.stdout.close()
             rc = proc.wait()
         if not on_gpu:
+            # The loop reads to the end of the stream, so a non-zero exit is a
+            # decode that died part-way: its short trajectory would silently
+            # trim the scenes and ship a picture that ends before the sound.
+            if rc != 0:
+                raise RuntimeError(f"frame decode for the trajectory failed (ffmpeg exit {rc})")
             return xs
         if rc == 0 and xs:
             gpu_decode.note(True)
@@ -708,12 +713,12 @@ def _run_segment(input_video, ss, dur, extra_inputs, graph, out_label, seg_path,
         raise _ffmpeg_failure(f"scene encode at {ss:.2f}s", result)
 
 
-def render_gameplay_range(input_video, output_video, aspect_ratio, start, end):
+def render_gameplay_range(input_video, output_video, aspect_ratio, start, end, *, output_size=None):
     """Cut and fit an approved gameplay interval in one accurate encode."""
     import main as m
 
     orig_w, orig_h = m.get_video_resolution(input_video)
-    out_w, out_h = delivery_size(orig_w, orig_h, aspect_ratio)
+    out_w, out_h = output_size or delivery_size(orig_w, orig_h, aspect_ratio)
     crop = None
     if aspect_ratio < 1.0:
         crop, _ = gameplay_crop(input_video, start, end, orig_w, orig_h, out_w, out_h)
@@ -725,6 +730,56 @@ def render_gameplay_range(input_video, output_video, aspect_ratio, start, end):
     layout_ranges.write(output_video, [
         (0, end - start, "GAMEPLAY", screencast_layout.content_band(out_h, fg_h)),
     ])
+    return True
+
+
+def render_fit_range(input_video, output_video, aspect_ratio, start, end, *, output_size=None):
+    """Cut a landscape source into the existing full-width Fit layout in one encode."""
+    import main as m
+
+    orig_w, orig_h = m.get_video_resolution(input_video)
+    if source_already_fits(orig_w, orig_h, aspect_ratio):
+        return False
+    out_w, out_h = output_size or delivery_size(orig_w, orig_h, aspect_ratio)
+    fg_h = min(out_h, full_width_content_height(orig_w, orig_h, out_w))
+    graph = general_filtergraph(out_w, out_h, fg_h)
+    if rate := cut_rate_filter(input_video):
+        graph = f"[0:v]{rate[1]}[limited];" + graph.replace("[0:v]", "[limited]", 1)
+    _run_segment(input_video, start, end - start, [], graph, "[v]", output_video, with_audio=True)
+    layout_ranges.write(output_video, [
+        (0, end - start, "FIT", screencast_layout.content_band(out_h, fg_h)),
+    ])
+    return True
+
+
+def render_landscape_range(input_video, output_video, start, end, *, output_size):
+    """Fit the whole source picture onto a square-pixel landscape canvas."""
+    w, h = output_size
+    # Size against the display aspect so anamorphic inputs also keep their shape.
+    scale_w = f"max(2,trunc(min({w},{h}*dar)/2)*2)"
+    scale_h = f"max(2,trunc(min({h},{w}/dar)/2)*2)"
+    rate = cut_rate_filter(input_video)
+    rate_prefix = f"{rate[1]}," if rate else ""
+    graph = (f"[0:v]{rate_prefix}scale=w='{scale_w}':h='{scale_h}':flags=lanczos,"
+             f"setsar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[v]")
+    _run_segment(input_video, start, end - start, [], graph, "[v]", output_video, with_audio=True)
+    return True
+
+
+def render_portable_layout(input_video, output_video, aspect_ratio, layout, *, output_size=None):
+    """Apply two fixed source regions to the full, joined clip timeline."""
+    import main as m
+    from portable_layout import filtergraph
+    from transcribe_backends import media_seconds
+
+    source_size = m.get_video_resolution(input_video)
+    size = output_size or delivery_size(*source_size, aspect_ratio)
+    seconds = media_seconds(input_video)
+    if not seconds:
+        raise RuntimeError("The clip duration could not be read.")
+    graph, anchors = filtergraph(layout, source_size, size)
+    _run_segment(input_video, 0, seconds, [], graph, "[v]", output_video, with_audio=True)
+    layout_ranges.write(output_video, [(0, seconds, "STACK", None, anchors)])
     return True
 
 
@@ -865,7 +920,7 @@ def encode_scenes(input_video, specs, orig_w, orig_h, out_w, out_h, fps,
 
 def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
            force_strategy=None, crop_overrides=None, watermark=False,
-           framing_method=None):
+           framing_method=None, output_size=None):
     """Full v2 reframe of one clip. Raises on failure (caller falls back).
 
     ``content_ranges`` pins which stretches (in this clip's timeline) show a
@@ -904,7 +959,7 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
 
     print("   🚀 Reframe engine v2 (ffmpeg-native render)")
     orig_w, orig_h = m.get_video_resolution(input_video)
-    out_w, out_h = delivery_size(orig_w, orig_h, aspect_ratio)
+    out_w, out_h = output_size or delivery_size(orig_w, orig_h, aspect_ratio)
     passthrough = source_already_fits(orig_w, orig_h, aspect_ratio)
     already_sized = abs(orig_w / (orig_h * aspect_ratio) - 1.0) <= 0.01
 

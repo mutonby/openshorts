@@ -477,8 +477,21 @@ for _tool in TOOLS:
 # --------------------------------------------------------------------------- #
 def _client(request: Request) -> httpx.AsyncClient:
     headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD_HEADERS}
+    # The inner request is the agent's own request: it keeps the caller's
+    # address (already resolved from the proxy headers) and the proxy's country
+    # header. With the transport's default 127.0.0.1 every MCP user shared one
+    # rate-limit bucket and one first-video grant, and skipped the free slow
+    # lane and its brake.
+    try:
+        from cloud.queue_mode import country_header
+        country = country_header()
+    except Exception:
+        country = ""
+    if country and request.headers.get(country):
+        headers[country] = request.headers[country]
+    peer = (request.client.host, request.client.port or 0) if request.client else ("127.0.0.1", 123)
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False),
+        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False, client=peer),
         base_url="http://openshorts.internal",
         headers=headers,
         timeout=300.0,

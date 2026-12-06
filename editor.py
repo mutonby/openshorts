@@ -1,5 +1,6 @@
 import os
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import re
 import subprocess
 import time
@@ -52,18 +53,23 @@ class VideoEditor:
         # Wait for processing
         print("⏳ Waiting for video processing by Gemini...")
         deadline = time.time() + 120
-        while True:
-            file_info = self.client.files.get(name=file_upload.name)
-            state = getattr(file_info, "state", file_info)
-            state_name = str(getattr(state, "name", state)).upper()
-            if state_name == "ACTIVE":
-                print("✅ Video processed and ready.")
-                return file_upload
-            if state_name == "FAILED":
-                raise Exception("Video processing failed by Gemini.")
-            if time.time() > deadline:
-                raise TimeoutError("Gemini file processing timed out after 120s.")
-            time.sleep(2)
+        try:
+            while True:
+                file_info = self.client.files.get(name=file_upload.name)
+                state = getattr(file_info, "state", file_info)
+                state_name = str(getattr(state, "name", state)).upper()
+                if state_name == "ACTIVE":
+                    print("✅ Video processed and ready.")
+                    return file_upload
+                if state_name == "FAILED":
+                    raise Exception("Video processing failed by Gemini.")
+                if time.time() > deadline:
+                    raise TimeoutError("Gemini file processing timed out after 120s.")
+                time.sleep(2)
+        except BaseException:
+            # The caller never gets the upload to delete: drop it here.
+            self.delete_uploaded(file_upload)
+            raise
 
     def delete_uploaded(self, video_file_obj):
         """Remove an uploaded clip from the Gemini Files API.
@@ -434,11 +440,13 @@ class VideoEditor:
         Output JSON only: {{"filter_string": "..."}}
         """
         try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
+            response = llm_route.respond(
+                "text", prompt,
+                lambda: self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                ))
             text = (response.text or "").strip()
             start_idx = text.find('{')
             end_idx = text.rfind('}')
@@ -460,10 +468,18 @@ class VideoEditor:
         if not filter_data or not filter_data.get("filter_string"):
             print("⚠️ No filter string found. Copying original.")
             try:
-                subprocess.run(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
-                                *METADATA_SCRUB, output_path], timeout=1800)
+                result = subprocess.run(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
+                                         *METADATA_SCRUB, output_path],
+                                        timeout=1800, capture_output=True, text=True, errors="replace")
             except subprocess.TimeoutExpired:
-                raise RuntimeError("FFmpeg copy timed out after 1800s.")
+                result = None
+            if result is None or result.returncode != 0:
+                # A copy that died part-way leaves a truncated file the caller
+                # would take for the edit (it only checks the size).
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+                reason = "timed out after 1800s" if result is None else f"exit {result.returncode}"
+                raise RuntimeError(f"FFmpeg copy failed ({reason}).")
             return
 
         filter_string = filter_data["filter_string"]

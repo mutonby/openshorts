@@ -19,6 +19,16 @@ export async function initBundle(): Promise<void> {
 
   bundleLocation = await bundle({
     entryPoint,
+    publicDir: path.resolve(remotionRoot, "../dashboard/public"),
+    webpackOverride: (config) => ({
+      ...config,
+      resolve: {
+        ...config.resolve,
+        // Resolve renderer internals against their own packages first.
+        // Shared dashboard source can fall back to the Remotion project.
+        modules: [...(config.resolve?.modules ?? ["node_modules"]), path.join(remotionRoot, "node_modules")],
+      },
+    }),
     onProgress: (progress: number) => {
       if (progress % 10 === 0) {
         console.log(`[bundle] Progress: ${progress}%`);

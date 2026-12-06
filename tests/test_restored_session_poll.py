@@ -26,8 +26,8 @@ def _decide(cases):
     script = (
         "const m = await import(process.argv[1]);"
         "const cases = JSON.parse(process.argv[2]);"
-        "console.log(JSON.stringify(cases.map(([s, n]) => m.pollFailureAction("
-        "  s === null ? new Error('network') : new m.JobPollError(s), n))));"
+        "console.log(JSON.stringify(cases.map(([s]) => m.pollFailureAction("
+        "  s === null ? new Error('network') : new m.JobPollError(s)))));"
     )
     out = subprocess.run(
         [node, "--input-type=module", "-e", script, "file://" + MODULE, json.dumps(cases)],
@@ -40,19 +40,20 @@ def test_purged_or_foreign_job_stops_the_poll_at_once():
     assert _decide([[404, 1], [403, 1], [410, 1]]) == ["gone", "gone", "gone"]
 
 
-def test_transient_failures_keep_polling_until_the_ceiling():
-    assert _decide([[502, 1], [500, 5], [None, 1], [None, 59]]) == ["retry"] * 4
-    assert _decide([[502, 60], [None, 60]]) == ["gone", "gone"]
+def test_transient_failures_keep_polling():
+    # A restart or network drop keeps the job id, however long it lasts, so
+    # progress reconnects to the same job (the screen says "Reconnecting").
+    assert _decide([[502, 1], [500, 5], [None, 1], [None, 600]]) == ["retry"] * 4
 
 
 def test_app_ends_the_poll_and_drops_the_saved_session():
     src = open(APP).read()
     poll = src[src.index("const pollJob"):src.index("function App()")]
     assert "throw new JobPollError(res.status)" in poll
-    effect = src[src.index("pollFailureAction(e, failures)") - 400:
-                 src.index("pollFailureAction(e, failures)") + 600]
-    assert "failures += 1" in effect
+    effect = src[src.index("pollFailureAction(e)") - 400:
+                 src.index("pollFailureAction(e)") + 600]
     assert "stop();" in effect     # ends the self-scheduling poll
+    assert "setJobReconnecting(true)" in effect
     # handleReset sets status to idle, which removes the saved session.
     assert "handleResetRef.current()" in effect
     assert "setActiveTab('history')" in effect

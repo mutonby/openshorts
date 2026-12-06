@@ -25,7 +25,8 @@ COPY render-service/src/ ./src/
 COPY remotion/package.json remotion/package-lock.json /app/remotion/
 COPY remotion/tsconfig.json /app/remotion/tsconfig.json
 COPY remotion/src/ /app/remotion/src/
-COPY remotion/public/ /app/remotion/public/
+COPY dashboard/src/remotion/ /app/dashboard/src/remotion/
+COPY dashboard/public/fonts/ /app/dashboard/public/fonts/
 
 # Install remotion deps
 RUN cd /app/remotion && npm ci --no-audit --no-fund

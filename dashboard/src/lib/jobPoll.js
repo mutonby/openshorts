@@ -3,16 +3,13 @@
 // A session restored from localStorage can point at a job the server no longer
 // has: the Cloud sweep drops finished jobs after JOB_RETENTION_SECONDS (its
 // clips live on in History), and a job the caller does not own answers 404 by
-// design. Retrying those forever left the screen on "processing" with empty
-// logs, so a gone job ends the poll at once. Any other failure (network drop,
-// 5xx during a deploy) is retried, up to a ceiling of consecutive misses.
+// design. A gone job ends the poll. A network drop or 5xx during a restart
+// leaves the job id intact so progress can reconnect to the same job.
 
 // 404 = purged or not yours, 403 = not yours, 410 = gone.
 export const JOB_GONE_STATUSES = [403, 404, 410];
 
-// Consecutive non-"gone" failures before giving up: ~2 minutes at 2 s a poll,
-// longer than a deploy handover takes to answer again.
-export const MAX_POLL_FAILURES = 60;
+export const JOB_POLL_TIMEOUT = 15000;
 
 export class JobPollError extends Error {
   constructor(status) {
@@ -24,9 +21,23 @@ export class JobPollError extends Error {
 
 // 'gone'  → stop polling, clear the saved session, point the user at History.
 // 'retry' → keep polling.
-export function pollFailureAction(error, consecutiveFailures) {
+export function pollFailureAction(error) {
   const status = error && typeof error.status === 'number' ? error.status : null;
   if (status !== null && JOB_GONE_STATUSES.includes(status)) return 'gone';
-  if (consecutiveFailures >= MAX_POLL_FAILURES) return 'gone';
   return 'retry';
+}
+
+export function waitForPoll(delay, signal) {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+        const cancel = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', cancel);
+            resolve();
+        }, delay);
+        signal?.addEventListener('abort', cancel, { once: true });
+    });
 }

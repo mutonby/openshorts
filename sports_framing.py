@@ -5,7 +5,7 @@ import math
 import os
 import threading
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import lru_cache
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -50,15 +50,6 @@ def _installed_model():
         return _load_model(weights)
 
 
-def ball_detector():
-    """Return a ball-only predictor for an installed model."""
-    loaded = _installed_model()
-    if loaded and loaded[1]:
-        model, balls, _ = loaded
-        return partial(_predict_balls, model, balls)
-    return None
-
-
 @lru_cache(maxsize=1)
 def _load_model(weights):
     try:
@@ -72,23 +63,6 @@ def _load_model(weights):
         return None
     return (model, [index for index, label in labels.items() if label in _BALL_LABELS],
             [index for index, label in labels.items() if label in _PERSON_LABELS])
-
-
-def _predict_balls(model, classes, frame):
-    with _MODEL_LOCK:
-        results = model(frame, classes=classes, conf=MIN_CONFIDENCE,
-                        max_det=4, verbose=False, save=False)
-    found = []
-    for result in results:
-        for box in result.boxes:
-            left, top, right, bottom = map(float, box.xyxy[0])
-            height, width = frame.shape[:2]
-            x, y = (left + right) / (2 * width), (top + bottom) / (2 * height)
-            confidence = float(box.conf[0])
-            if (0 <= x <= 1 and 0 <= y <= 1 and right > left and bottom > top
-                    and MIN_CONFIDENCE <= confidence <= 1):
-                found.append(Ball(x, y, confidence))
-    return found
 
 
 def _predict_scene(model, ball_classes, athlete_classes, frame):

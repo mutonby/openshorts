@@ -8,7 +8,7 @@ import {
   interpolate,
 } from "remotion";
 import type { SubtitleConfig } from "../lib/types";
-import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
+import { groupCaptionsIntoBlocks, getActiveWordIndex, speakerCaptionStyle } from "../lib/captions";
 import { getFontStack, antonFontFace, montserratFontFace } from "../lib/fonts";
 
 interface SubtitlesProps {
@@ -27,7 +27,9 @@ const POSITION_MAP: Record<string, React.CSSProperties> = {
 };
 
 export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
-  const { fps } = useVideoConfig();
+  const { fps, width, height } = useVideoConfig();
+  // Caption styles use 1080-pixel units. Scale the layout and its text together.
+  const scale = Math.min(width, height) / 1080;
   const blocks = groupCaptionsIntoBlocks(
     config.captions,
     config.maxChars ?? 20,
@@ -37,7 +39,8 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
   );
 
   return (
-    <AbsoluteFill>
+    <AbsoluteFill style={{ width: width / scale, height: height / scale, right: "auto", bottom: "auto",
+      transform: `scale(${scale})`, transformOrigin: "top left" }}>
       <style>{antonFontFace + montserratFontFace}</style>
       {blocks.map((block, i) => {
         if (block.override?.hidden) return null;
@@ -79,11 +82,15 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const { style, position } = config;
+  const speaker = block.override?.speaker;
+  const speakerColor = speaker ? config.speakers?.[speaker]?.color : undefined;
+  const style = speakerCaptionStyle(config.style, speakerColor);
+  const { position } = config;
 
   // Current time relative to composition start (sequence-relative frame)
   const currentTimeMs = blockStartMs + (frame / fps) * 1000;
-  const activeIndex = getActiveWordIndex(block.words, currentTimeMs);
+  const activeIndex = style.mode === "classic" ? -1
+    : getActiveWordIndex(block.words, currentTimeMs, !!(block.override?.group || speaker));
 
   const positionStyle = block.override?.y != null
     ? { top: `${block.override.y * 100}%`, bottom: "auto", transform: "translateY(-50%)" }
@@ -139,6 +146,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
               style={style}
               fontStack={fontStack}
               animation={style.animation}
+              speakerColor={speakerColor}
               frame={frame}
               fps={fps}
               wordStartMs={word.startMs}
@@ -158,6 +166,7 @@ interface WordSpanProps {
   style: SubtitleConfig["style"];
   fontStack: string;
   animation: SubtitleConfig["style"]["animation"];
+  speakerColor?: string;
   frame: number;
   fps: number;
   wordStartMs: number;
@@ -171,6 +180,7 @@ const WordSpan: React.FC<WordSpanProps> = ({
   style,
   fontStack,
   animation,
+  speakerColor,
   frame,
   fps,
   wordStartMs,
@@ -225,6 +235,7 @@ const WordSpan: React.FC<WordSpanProps> = ({
         break;
       }
       case "word-highlight": {
+        if (speakerColor) color = "#FFFFFF";
         extraStyle = {
           textShadow: `0 0 12px ${style.highlightColor}, 0 0 24px ${style.highlightColor}40`,
         };

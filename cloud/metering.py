@@ -389,8 +389,12 @@ def _keep_extraction(url, info, proxy, authed, extractor_args):
             if f.get("format_id") in untested:
                 f["__needs_testing"] = True
         # Most of the result's size, and nothing a download reads.
-        for key in ("automatic_captions", "subtitles", "thumbnails", "heatmap"):
+        for key in ("automatic_captions", "subtitles", "thumbnails"):
             clean.pop(key, None)
+        from highlight_signals import normalize_replay
+        replay = normalize_replay(clean.pop("heatmap", None))
+        if replay:
+            clean["heatmap"] = replay
         source_cache.info_put(url, clean, proxy, authed, extractor_args)
     except Exception:
         pass
@@ -825,11 +829,15 @@ async def record_first_video(ip_hash: str, job_id: str):
             session.add(FirstVideoGrant(ip_hash=ip_hash, job_id=job_id))
 
 
-async def _topups_fifo(session, user_id):
-    return list((await session.execute(
-        select(CreditTopup).where(CreditTopup.user_id == user_id)
-        .order_by(CreditTopup.created_at.asc())
-    )).scalars())
+async def _topups_fifo(session, user_id, *, with_spent=False):
+    """The user's top-ups, oldest first. Spent ones are left out unless asked
+    for: they count for nothing in the balance or the FIFO drain, and every
+    pack ever bought was loaded on each user load and reservation. Refunds
+    find their top-up by id, so they never need this list."""
+    query = select(CreditTopup).where(CreditTopup.user_id == user_id)
+    if not with_spent:
+        query = query.where(CreditTopup.minutes_total > CreditTopup.minutes_consumed)
+    return list((await session.execute(query.order_by(CreditTopup.created_at.asc()))).scalars())
 
 
 async def _balance(session, user_id, user=None):
@@ -888,10 +896,6 @@ async def get_balance(user_id) -> dict:
     async with database.session() as session:
         b = await _balance(session, user_id)
     return {k: v for k, v in b.items() if not k.startswith("_")}
-
-
-def has_topup_credit_sync(remaining: float) -> bool:
-    return remaining > 0
 
 
 # --------------------------------------------------------------------------- #

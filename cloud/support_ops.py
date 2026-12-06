@@ -241,7 +241,7 @@ def _sub_snapshot(row) -> Optional[dict]:
 
 
 async def _credits(session, user_id) -> float:
-    topups = await metering._topups_fifo(session, user_id)
+    topups = await metering._topups_fifo(session, user_id, with_spent=True)
     return _num(sum((Decimal(t.minutes_total) - Decimal(t.minutes_consumed) for t in topups),
                     Decimal(0)))
 
@@ -568,7 +568,7 @@ async def _set_credits(ctx, target: Decimal):
     the oldest top-ups first, the order metering spends them in."""
     if target < 0:
         raise _Bad("Credits cannot go below 0.")
-    topups = await metering._topups_fifo(ctx.session, ctx.user.id)
+    topups = await metering._topups_fifo(ctx.session, ctx.user.id, with_spent=True)
     current = sum((Decimal(t.minutes_total) - Decimal(t.minutes_consumed) for t in topups),
                   Decimal(0))
     delta = target - current

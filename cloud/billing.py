@@ -15,13 +15,13 @@ import httpx
 import stripe
 from fastapi import APIRouter, Request, HTTPException, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .config import (settings, PLAN_MINUTES, TRIAL_DAYS, SUBSCRIPTION_LOOKUP_KEYS,
                      TOPUP_LOOKUP_KEYS, new_subscriber_label)
 from . import analytics, config, database, evidence
 from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution
-from .auth import get_current_user_required, get_session_user_required
+from .auth import get_session_user_required
 
 router = APIRouter()
 
@@ -93,16 +93,27 @@ def plan_info_for_price(price_id: str):
 # Customer helper
 # --------------------------------------------------------------------------- #
 async def ensure_stripe_customer(user_id, email) -> str:
+    # Two checkouts at once (a double click, two tabs) each made a customer,
+    # the user paid on the one that was then overwritten, and its subscription
+    # matched no user. The idempotency key makes both calls return the same
+    # customer, and the write below only fills an empty column, so no lock is
+    # held while Stripe answers (a users row lock there blocked the user's
+    # reservations and every insert that references the row).
+    async with database.session() as s:
+        existing = (await s.execute(
+            select(User.stripe_customer_id).where(User.id == user_id))).scalar_one()
+    if existing:
+        return existing
+    cust = await asyncio.to_thread(
+        lambda: stripe.Customer.create(email=email, metadata={"user_id": str(user_id)},
+                                       idempotency_key=f"customer-{user_id}")
+    )
     async with database.session() as s:
         async with s.begin():
-            u = await s.get(User, user_id)
-            if u.stripe_customer_id:
-                return u.stripe_customer_id
-            cust = await asyncio.to_thread(
-                lambda: stripe.Customer.create(email=email, metadata={"user_id": str(user_id)})
-            )
-            u.stripe_customer_id = cust.id
-            return cust.id
+            await s.execute(update(User).where(User.id == user_id, User.stripe_customer_id.is_(None))
+                            .values(stripe_customer_id=cust.id))
+            return (await s.execute(
+                select(User.stripe_customer_id).where(User.id == user_id))).scalar_one()
 
 
 async def _blocking_sub_status(user_id):
@@ -162,7 +173,10 @@ class CheckoutRequest(BaseModel):
 
 @router.post("/api/billing/checkout")
 async def create_checkout(body: CheckoutRequest, request: Request):
-    user = await get_current_user_required(request)
+    # Session only, like the portal and invoices: an API key or an OAuth token
+    # (whose consent screen promises no billing) never creates a customer or
+    # a checkout.
+    user = await get_session_user_required(request, "API keys cannot manage billing. Sign in to the dashboard.")
     cat = await get_catalog()
     entry = cat["by_id"].get(body.price_id)
     if not entry:
@@ -384,6 +398,9 @@ async def list_invoices(request: Request):
 # --------------------------------------------------------------------------- #
 # Webhook
 # --------------------------------------------------------------------------- #
+_events_in_flight: set = set()
+
+
 @router.post("/api/stripe/webhook")
 async def stripe_webhook(request: Request):
     payload = await request.body()
@@ -401,7 +418,19 @@ async def stripe_webhook(request: Request):
         if await s.get(StripeEvent, event["id"]):
             return {"ok": True, "dedup": True}
 
-    await handle_event(event)
+    # A redelivery that arrives while the first delivery is still being
+    # handled (Stripe timed it out) would run the payment alert and revenue
+    # tracking twice. Refused, not acked: Stripe tries again later and finds
+    # the recorded event, and if this delivery fails the retry still runs.
+    # The event is recorded only after handling, so a crash mid-way is retried
+    # instead of lost.
+    if event["id"] in _events_in_flight:
+        raise HTTPException(status_code=409, detail="Event already being handled")
+    _events_in_flight.add(event["id"])
+    try:
+        await handle_event(event)
+    finally:
+        _events_in_flight.discard(event["id"])
     # A plan or a top-up may have changed: nobody's remembered snapshot stands.
     from .auth import forget_current_user
     forget_current_user()

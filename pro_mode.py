@@ -537,17 +537,25 @@ def _ask_model(prompt, api_key):
     import llm_backend
     if llm_backend.active():
         return llm_backend.generate_json(prompt, Titles)[0]
-    from google import genai
-    from google.genai import types as genai_types
-    # Keep the client in a name: one built inline is closed before its call
-    # is sent ("client has been closed").
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite",
-        contents=[prompt],
-        config=genai_types.GenerateContentConfig(
-            response_mime_type="application/json", response_schema=Titles))
-    return json.loads(response.text) or {}
+
+    def gemini():
+        from google import genai
+        from google.genai import types as genai_types
+        # Keep the client in a name: one built inline is closed before its call
+        # is sent ("client has been closed").
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite",
+            contents=[prompt],
+            config=genai_types.GenerateContentConfig(
+                response_mime_type="application/json", response_schema=Titles))
+        return json.loads(response.text) or {}
+
+    # LLM_ROUTE_TITLES=xai: xAI first, this Gemini call as the fallback. This
+    # runs in an API thread: the spending guard reads the cached balance only.
+    import llm_route
+    return llm_route.run("titles", prompt, Titles, lambda: (gemini(), None),
+                         refresh=False)[0]
 
 
 def _plain(text):
@@ -986,7 +994,7 @@ def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seco
 # What a conversion replaces on the clip, kept under ``pro_before`` so going
 # back to normal is putting these back.
 _REPLACED = ("start", "end", "recipe", "layout_ranges", "crop_overrides", "caption_words",
-             "caption_overrides", "caption_language")
+             "caption_overrides", "caption_language", "graphics")
 
 
 def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
@@ -1039,6 +1047,9 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
         "caption_overrides": caption_overrides or None,
         "caption_language": clip.get("caption_language") if caption_words else None,
     }
+    if clip.get('graphics'):
+        from contextual_graphics import retime
+        updates['graphics'] = retime(clip['graphics'], kept)
     if caption_style and not clip.get("caption_style"):
         updates["caption_style"] = dict(caption_style)
         before["caption_style_set"] = dict(caption_style)

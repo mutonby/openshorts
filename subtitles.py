@@ -190,6 +190,7 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
 
     overrides = transcript.get('caption_overrides') or []
     cue_starts = [cue['startMs'] for cue in overrides]
+    pinned_starts = [cue['startMs'] for cue in overrides if cue.get('group') or cue.get('speaker')]
     offset = caption_offset_seconds() if apply_offset else 0.0
     duration = max(0.0, clip_end - clip_start)
     words = []
@@ -209,6 +210,13 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
             index = bisect_right(cue_starts, start_ms) - 1
             if index >= 0 and start_ms < overrides[index]['endMs']:
                 word['cue'] = overrides[index]
+                if overrides[index].get('group') or overrides[index].get('speaker'):
+                    word['end'] = min(word['end'], overrides[index]['endMs'] / 1000 + offset)
+            next_boundary = bisect_right(pinned_starts, start_ms)
+            if next_boundary < len(pinned_starts):
+                word['end'] = min(word['end'], pinned_starts[next_boundary] / 1000 + offset)
+            if word['end'] <= word['start']:
+                continue
             words.append(word)
 
     blocks = []
@@ -224,6 +232,9 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
         if not current_block:
             current_block = [word]
             block_start = word['start']
+            continue
+        if (word.get('cue') or {}).get('group'):
+            current_block.append(word)
             continue
 
         current_text_len = sum(len(w['word']) + 1 for w in current_block)
@@ -256,7 +267,7 @@ def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, ma
     srt_content = ""
     for index, block in enumerate(blocks, 1):
         text = " ".join(w['word'] for w in block).strip()
-        srt_content += format_srt_block(index, block[0]['start'], block[-1]['end'], text)
+        srt_content += format_srt_block(index, block[0]['start'], _caption_block_end(block), text)
 
     # Write UTF-8 with BOM so Windows/FFmpeg subtitle readers reliably detect Unicode text.
     with open(output_path, 'w', encoding='utf-8-sig') as f:
@@ -272,6 +283,12 @@ def _format_vtt_time(seconds):
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
+def _caption_block_end(block):
+    if (block[0].get('cue') or {}).get('group'):
+        return max(word['end'] for word in block)
+    return block[-1]['end']
+
+
 def clip_subtitle_text(transcript, clip_start, clip_end, fmt="srt",
                        max_chars=20, max_duration=2.0):
     """Clip captions as an SRT or WebVTT string, grouped the same way the
@@ -284,7 +301,7 @@ def clip_subtitle_text(transcript, clip_start, clip_end, fmt="srt",
     out = ["WEBVTT\n\n"] if is_vtt else []
     for index, block in enumerate(blocks, 1):
         text = " ".join(w['word'] for w in block).strip()
-        start, end = block[0]['start'], block[-1]['end']
+        start, end = block[0]['start'], _caption_block_end(block)
         if is_vtt:
             out.append(f"{index}\n{_format_vtt_time(start)} --> "
                        f"{_format_vtt_time(end)}\n{text}\n\n")
@@ -656,42 +673,40 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     if not blocks and not transcript.get('caption_overrides'):
         return False
 
-    # Inline override tags for the active word; {\r} after it resets to the
-    # (dimmed) style so the rest of the block stays untouched.
-    if effect == "glow":
-        glow_bord = max(3, int(outline_width) + 2)
-        active_prefix = (f"{{\\c&HFFFFFF&\\3c{highlight_inline}"
-                         f"\\bord{glow_bord}\\blur4}}")
-    elif effect == "box":
-        box_bord = max(4, int(outline_width) + 3)
-        active_prefix = (f"{{\\c&HFFFFFF&\\3c{highlight_inline}"
-                         f"\\bord{box_bord}\\blur0}}")
-    elif effect == "highlight":
-        # A second style with BorderStyle 3 draws an opaque box around just
-        # the active word (libass boxes each style run separately). The text
-        # on it flips to black when the box is light, or yellow would carry
-        # white text nobody can read.
-        active_prefix = "{\\rActive}"
-    elif effect == "pop":
-        # Gentle pop. The old 75->112 range started the word so small that any
-        # frame caught mid-animation read as a sizing bug rather than a beat.
-        active_prefix = (f"{{\\c{highlight_inline}"
-                         f"\\fscx90\\fscy90\\t(0,110,\\fscx108\\fscy108)}}")
-    else:
-        active_prefix = f"{{\\c{highlight_inline}}}"
-
-    active_style = ""
-    if effect == "highlight":
-        box_colour = hex_to_ass_color(highlight_color, 1.0, fallback="FFD700")
-        on_box = "#000000" if _luminance(highlight_color) > 0.6 else font_color
-        # Padding scales with the text so the box keeps its shape at any size.
+    def active_look(name, color, inline, text_color):
+        # {\r} resets the active word's overrides for the rest of the block.
+        if effect == "glow":
+            return f"{{\\c&HFFFFFF&\\3c{inline}\\bord{max(3, int(outline_width) + 2)}\\blur4}}", ""
+        if effect == "box":
+            return f"{{\\c&HFFFFFF&\\3c{inline}\\bord{max(4, int(outline_width) + 3)}\\blur0}}", ""
+        if effect == "pop":
+            return f"{{\\c{inline}\\fscx90\\fscy90\\t(0,110,\\fscx108\\fscy108)}}", ""
+        if effect != "highlight":
+            return f"{{\\c{inline}}}", ""
+        # BorderStyle 3 draws an opaque box around just this style run.
+        box_colour = hex_to_ass_color(color, 1.0, fallback="FFD700")
+        on_box = hex_to_ass_color("#000000" if _luminance(color) > 0.6 else text_color, 1.0)
         pad = max(2, round(final_fontsize * 0.12))
-        active_style = (
-            f"Style: Active,{safe_font},{final_fontsize},"
-            f"{hex_to_ass_color(on_box, 1.0)},{hex_to_ass_color(on_box, 1.0)},"
+        return f"{{\\r{name}}}", (
+            f"Style: {name},{safe_font},{final_fontsize},{on_box},{on_box},"
             f"{box_colour},{box_colour},1,0,0,0,100,100,0,0,3,{pad},0,"
             f"{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},1\n"
         )
+
+    from caption_controls import CaptionControlError, normalize_speakers
+
+    active_prefix, active_style = active_look("Active", highlight_color, highlight_inline, font_color)
+    try:
+        speaker_profiles = normalize_speakers(transcript.get('caption_speakers'))
+    except CaptionControlError:
+        speaker_profiles = {}
+    speaker_colors = {ident: _hex_to_ass_inline_color(profile['color']) for ident, profile in speaker_profiles.items()}
+    speaker_prefixes = {}
+    if karaoke:
+        for ident, profile in speaker_profiles.items():
+            prefix, extra_style = active_look(f"Speaker{ident}", profile['color'], speaker_colors[ident], "#FFFFFF")
+            speaker_prefixes[ident] = prefix
+            active_style += extra_style
 
     header = (
         "[Script Info]\n"
@@ -718,7 +733,13 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
     events = []
     for block in blocks:
-        cue_y = (block[0].get('cue') or {}).get('y')
+        cue = block[0].get('cue') or {}
+        cue_y = cue.get('y')
+        speaker = cue.get('speaker')
+        inline = speaker_colors.get(speaker)
+        # Let authored groups wrap if the selected font needs more room.
+        wrap = r"{\q0}" if cue.get('group') else ""
+        block_end = _caption_block_end(block)
         # A single word wider than the frame (a URL, a German compound) cannot
         # be split and no longer wraps: it is narrowed to fit instead.
         squeeze = ""
@@ -727,22 +748,23 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             wide = line_width(font_name, final_fontsize, lone.upper() if uppercase else lone)
             if wide > fits.budget:
                 pct = max(40, int(100 * fits.budget / wide))
-                squeeze = f"{{\\c{highlight_inline}\\fscx{pct}\\fscy{pct}}}"
+                squeeze = f"{{\\c{inline or highlight_inline}\\fscx{pct}\\fscy{pct}}}"
         if not karaoke:
-            ev_start, ev_end = block[0]['start'], block[-1]['end']
+            ev_start, ev_end = block[0]['start'], block_end
             y = seam_at(ev_start) if cue_y is None else cue_y
-            text = ' '.join(_escape_ass_text(word['word']) for word in block)
+            color_prefix = f"{{\\c{inline}}}" if inline else ""
+            text = color_prefix + ' '.join(_escape_ass_text(word['word']) for word in block)
             if ev_end > ev_start:
                 events.append(
                     f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
-                    f"{cue_margin(y)},,{cue_prefix(y)}{text}"
+                    f"{cue_margin(y)},,{wrap}{cue_prefix(y)}{text}"
                 )
             continue
         for i, word in enumerate(block):
             # Event runs until the next word starts (no flicker in gaps);
             # the last word holds until the block ends.
             ev_start = block[0]['start'] if i == 0 else word['start']
-            ev_end = block[i + 1]['start'] if i < len(block) - 1 else block[-1]['end']
+            ev_end = block[i + 1]['start'] if i < len(block) - 1 else block_end
             if ev_end <= ev_start:
                 continue
 
@@ -752,7 +774,8 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                 if uppercase:
                     text = text.upper()
                 if j == i:
-                    parts.append(f"{squeeze or active_prefix}{text}{{\\r}}")
+                    prefix = squeeze or speaker_prefixes.get(speaker, active_prefix)
+                    parts.append(f"{prefix}{text}{{\\r}}")
                 elif reveal and j > i:
                     parts.append(f"{{\\alpha&HFF&}}{text}{{\\r}}")
                 elif emphasis_inline and is_emphasis(other['word']):
@@ -763,7 +786,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             y = seam_at(ev_start) if cue_y is None else cue_y
             events.append(
                 f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,"
-                f"{cue_margin(y)},,{cue_prefix(y)}{' '.join(parts)}"
+                f"{cue_margin(y)},,{wrap}{cue_prefix(y)}{' '.join(parts)}"
             )
 
     if not events and not transcript.get('caption_overrides'):

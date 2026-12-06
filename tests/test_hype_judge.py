@@ -30,7 +30,7 @@ def _verdict(**over):
             "outcome": "Wins the round", "title": "Impossible 1v4 clutch", "opening_title": "HE ACTUALLY DID IT",
             "description": "No way. #clutch #gaming #fyp", "hook": "strong", "visual_action": "strong",
             "reaction": "strong", "clarity": "clear", "payoff": "strong", "best_start": 4.0, "best_end": 40.0,
-            "is_alert_or_ad": False, "source_captions": False}
+            "peak_at": 22.0, "is_alert_or_ad": False, "source_captions": False}
     return {**base, **over}
 
 
@@ -60,6 +60,58 @@ def test_transcribe_ranges_puts_words_on_the_recording_timeline(monkeypatch):
     assert [s["start"] for s in out["segments"]] == [993.0, 4993.0]
     assert out["coverage"] == [[992.0, 1038.0], [4992.0, 5053.0]]
     assert calls == [None, "en"]
+
+
+def test_focused_transcript_reuses_completed_ranges_after_an_interruption(tmp_path, monkeypatch):
+    media = tmp_path / "audio.m4a"
+    media.write_bytes(b"first source")
+    decoded = []
+
+    def decode(path, start, duration):
+        decoded.append(start)
+        if len(decoded) == 2:
+            raise RuntimeError("worker interrupted")
+        return b"audio"
+
+    monkeypatch.setattr(tb, "_decode_whisper_audio", decode)
+    monkeypatch.setattr(tb, "run_whisper_transcription",
+                        lambda *_a, **_kw: ([], SimpleNamespace(language="en")))
+    ranges = [(100, 130), (500, 540)]
+    with pytest.raises(RuntimeError, match="interrupted"):
+        tb.transcribe_ranges(media, ranges, pad=0, checkpoint_dir=tmp_path)
+    restored = tb.transcribe_ranges(media, ranges, pad=0, checkpoint_dir=tmp_path)
+    assert restored["coverage"] == [[100, 130], [500, 540]]
+    assert restored["language"] == "en" and decoded == [100, 500, 500]
+    media.write_bytes(b"other source")
+    tb.transcribe_ranges(media, ranges, pad=0, checkpoint_dir=tmp_path)
+    assert decoded[-2:] == [100, 500]
+
+
+def test_priority_transcription_reorders_work_without_changing_output_or_checkpoints(tmp_path, monkeypatch):
+    media = tmp_path / "audio.m4a"
+    media.write_bytes(b"recording")
+    decoded, language, published = [], [], []
+
+    def decode(_path, start, duration):
+        decoded.append((start, duration))
+        return start
+
+    def whisper(start, **params):
+        language.append(params.get("language"))
+        return [SimpleNamespace(start=1, end=2, text=str(start), words=[])], SimpleNamespace(language="en")
+
+    monkeypatch.setattr(tb, "_decode_whisper_audio", decode)
+    monkeypatch.setattr(tb, "run_whisper_transcription", whisper)
+    ranges = [(15, 40), (100, 130), (320, 350)]
+    transcript = tb.transcribe_ranges(media, ranges, pad=0, checkpoint_dir=tmp_path, priority=[ranges[2]],
+                                      on_piece=lambda lo, hi, words: published.append((lo, hi, words)))
+    assert decoded == [(15, 25), (320, 30), (100, 30)]
+    assert language == [None, "en", "en"]
+    assert [start for start, _, _ in published] == [15, 320, 100]
+    assert published[1][2]["coverage"] == [[320, 350]]
+    assert transcript["text"] == "15.0 100.0 320.0"
+    assert transcript == tb.transcribe_ranges(media, ranges, pad=0, checkpoint_dir=tmp_path)
+    assert len(decoded) == 3
 
 
 # --- alert filter -------------------------------------------------------------
@@ -282,6 +334,7 @@ class _Quota(Exception):
 
 def test_a_daily_quota_switches_to_the_fallback_model(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_MODEL_JUDGE", "judge-model")
+    monkeypatch.setenv("GEMINI_MODEL_JUDGE_FALLBACKS", "")
     monkeypatch.setenv("GEMINI_MODEL", "fallback-model")
     asked = []
 
@@ -306,6 +359,36 @@ def test_a_daily_quota_switches_to_the_fallback_model(tmp_path, monkeypatch):
     assert all(s["assessment"]["virality"] == 88 for s in shorts)
 
 
+@pytest.mark.parametrize(("status", "failed_calls"), [(404, 1), (503, 2)])
+def test_unavailable_judge_switches_to_the_fallback_model(tmp_path, monkeypatch, status, failed_calls):
+    monkeypatch.setenv("GEMINI_MODEL_JUDGE", "judge-model")
+    monkeypatch.setenv("GEMINI_MODEL_JUDGE_FALLBACKS", "")
+    monkeypatch.setenv("GEMINI_MODEL", "fallback-model")
+    asked = []
+
+    class ProviderError(RuntimeError):
+        code = status
+
+    def gemini(video, prompt, key, model):
+        asked.append(model)
+        if model == "judge-model":
+            raise ProviderError()
+        return _verdict(virality=88), None
+
+    def proxy(index, cand):
+        path = tmp_path / f"judge{index}.mp4"
+        path.write_bytes(bytes([index]))
+        return path
+
+    monkeypatch.setattr(hj, "ask_gemini", gemini)
+    cands = [_cand(i * 100, i * 100 + 40) for i in range(1, 4)]
+    shorts, _ = hj.review(cands, _transcript(), 600, proxy=proxy, cache_dir=str(tmp_path / "cache"),
+                          gameplay=False, min_secs=30, max_secs=60, api_key="k", workers=1)
+
+    assert asked == ["judge-model"] * failed_calls + ["fallback-model"] * (4 - failed_calls)
+    assert sum(s["assessment"]["verdict"] == "supported" for s in shorts) == 4 - failed_calls
+
+
 def test_quota_errors_are_classified():
     daily = _Quota("429 RESOURCE_EXHAUSTED quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier "
                    "{'retryDelay': '82785s'}")
@@ -323,3 +406,68 @@ def test_the_stream_title_reaches_the_judge(tmp_path, monkeypatch):
     hj.judge(clip, _cand(0, 40), language="en", api_key="k", cache_dir=str(tmp_path / "c"),
              min_secs=30, max_secs=60, context="BEATING GTA 6 (ALL ENDINGS) — Kreek")
     assert "BEATING GTA 6 (ALL ENDINGS) — Kreek" in prompts[0]
+
+
+# --- scroll-stop opening, repeats and long streams -------------------------------
+
+def test_the_judges_peak_inside_the_cut_is_where_the_short_opens():
+    # The audio peak (start + 20) is the chat-lagged tail; the judge saw the play at 12 s.
+    short = hj.to_short(_cand(100, 140), _verdict(best_start=2.0, best_end=38.0, peak_at=12.0),
+                        _transcript(), 600, gameplay=True, min_secs=30, max_secs=60)
+    assert short["hype"]["peak"] == 112.0 and short["hype"]["peak_source"] == "judge"
+
+
+@pytest.mark.parametrize("peak_at", [-3.0, 39.5, float("nan"), None])
+def test_a_peak_outside_the_cut_falls_back_to_the_audio_peak(peak_at):
+    short = hj.to_short(_cand(100, 140), _verdict(best_start=2.0, best_end=38.0, peak_at=peak_at),
+                        _transcript(), 600, gameplay=True, min_secs=30, max_secs=60)
+    assert short["hype"]["peak"] == 120 and short["hype"]["peak_source"] == "audio"
+
+
+def _ranked(start, end, virality, event, verdict="supported", hook="clear"):
+    return {"start": start, "end": end, "hype": {"score": 0.5},
+            "assessment": {"verdict": verdict, "virality": virality, "event": event,
+                           "ratings": {"hook": hook}, "reasons": []}}
+
+
+def test_the_same_incident_twice_keeps_the_better_clip_and_sends_the_other_to_review():
+    play = _ranked(100, 140, 90, "He clutches a 1v4 with the last bullet")
+    laugh = _ranked(150, 190, 70, "He keeps laughing about the 1v4 clutch")
+    other = _ranked(160, 200, 60, "A bear chases him off the cliff")   # close, but another event
+    far = _ranked(5000, 5040, 80, "He clutches another 1v4")           # same words, hours apart
+    ranked = hj.rank([laugh, other, play, far])
+    assert ranked[0] is play
+    assert laugh["assessment"]["verdict"] == "review"
+    assert hj.REPEAT_REASON in laugh["assessment"]["reasons"]
+    assert other["assessment"]["verdict"] == far["assessment"]["verdict"] == "supported"
+    assert ranked[-1] is laugh
+    # Ranking again (the scout's extra clip, a final pass) changes nothing.
+    assert hj.rank(ranked) == ranked and laugh["assessment"]["reasons"].count(hj.REPEAT_REASON) == 1
+
+
+def test_overlapping_cuts_are_one_moment_whatever_the_description():
+    a, b = _ranked(100, 140, 80, "x"), _ranked(130, 170, 70, "y")
+    hj.rank([a, b])
+    assert b["assessment"]["verdict"] == "review"
+
+
+def test_between_equally_viral_moments_the_stronger_hook_goes_first():
+    weak = _ranked(100, 140, 75, "a", hook="weak")
+    strong = _ranked(1000, 1040, 75, "b", hook="strong")
+    assert hj.rank([weak, strong])[0] is strong
+
+
+def test_the_judge_is_asked_for_the_opening_frame():
+    assert "peak_at" in hj.HypeVerdict.model_fields
+    assert "stop someone scrolling" in hj.JUDGE_PROMPT and "peak_at" in hj.JUDGE_PROMPT
+
+
+def test_a_busy_judge_falls_back_to_a_full_model_before_the_lite_one(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL_JUDGE", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL_JUDGE_FALLBACKS", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "lite-model")
+    assert hj.judge_models() == [hj.DEFAULT_JUDGE_MODEL, hj.DEFAULT_JUDGE_FALLBACKS, "lite-model"]
+    monkeypatch.setenv("GEMINI_MODEL_JUDGE_FALLBACKS", " a, b ,a,")
+    assert hj.judge_models() == [hj.DEFAULT_JUDGE_MODEL, "a", "b", "lite-model"]
+    monkeypatch.setenv("GEMINI_MODEL_JUDGE_FALLBACKS", "")
+    assert hj.judge_models() == [hj.DEFAULT_JUDGE_MODEL, "lite-model"]

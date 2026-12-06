@@ -12,6 +12,7 @@ from local_store import Store, require_local_admin
 PROVIDERS = {
     "gemini": ("Gemini", {"api_key": ("GEMINI_API_KEY", "API key", True, True)}),
     "upload_post": ("Upload-Post", {"api_key": ("UPLOAD_POST_API_KEY", "API key", True, True), "profile": ("UPLOAD_POST_USER", "Profile username", False, True)}),
+    "postiz": ("Postiz", {"api_key": ("POSTIZ_API_KEY", "API key", True, True), "base_url": ("POSTIZ_URL", "Instance API URL (empty: Postiz Cloud)", False, False)}),
     "elevenlabs": ("ElevenLabs", {"api_key": ("ELEVENLABS_API_KEY", "API key", True, True)}),
     "fal": ("fal.ai", {"api_key": ("FAL_KEY", "API key", True, True)}),
     "pexels": ("Pexels", {"api_key": ("PEXELS_API_KEY", "API key", True, True)}),

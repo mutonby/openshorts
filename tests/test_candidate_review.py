@@ -43,8 +43,25 @@ def test_uncertain_moments_require_review_and_get_neutral_copy(monkeypatch):
     assert kept[0]["video_title_for_youtube_short"] == "Gameplay moment"
     assert kept[0]["viral_hook_text"] == ""
     assert kept[0]["assessment"]["verdict"] == "review"
+    # A moment the model looked at and was unsure of is not passed off as a
+    # highlight without a person's review...
+    import gemini_worker
+    unsure = gemini_worker.MomentReview.model_construct(
+        decision="keep", evidence="uncertain", event="", outcome="", title="", opening_title="",
+        source_captions=False, **{k: "clear" for k in candidate_review.RATINGS})
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(candidate_review, "_assessment", lambda *a, **k: unsure)
     assert candidate_review.assess("source.mp4", clips, {}, 45,
                                    gameplay=True, manual_review=False) == []
+    # ...but one that could not be checked at all (no key, provider down) is
+    # kept unassessed with the neutral copy: dropping those ended every such
+    # job as "no highlights".
+    def down(*a, **k):
+        raise RuntimeError("503 UNAVAILABLE")
+    monkeypatch.setattr(candidate_review, "_assessment", down)
+    kept = candidate_review.assess("source.mp4", clips, {}, 45, gameplay=True, manual_review=False)
+    assert len(kept) == 1 and kept[0]["assessment"]["checked"] is False
+    assert kept[0]["video_title_for_youtube_short"] == "Gameplay moment"
 
 
 def test_review_takes_the_best_suggestions_across_the_source(monkeypatch):
@@ -76,7 +93,8 @@ def test_approval_restores_a_review_from_disk_and_queues_only_selected_ids(tmp_p
             "transcript": {"segments": [{"text": "Private test transcript"}]}}
     candidate_review.write(directory, plan)
     app._write_resume_manifest(job_id, ["main.py", "--review-candidates"], 2, None, None, False,
-                               generation_options={"AUTO_HOOK": "0"})
+                               generation_options={"AUTO_HOOK": "0", "CLIP_EXPORT_RESOLUTION": "720p",
+                                                   "CLIP_CAPTION_PRESET": "pill", "CLIP_CAPTION_ACCENT": "#22CC88"})
     app.jobs[job_id] = {"cmd": ["main.py", "--review-candidates"], "logs": app._TimedLog()}
     app._finish_job(job_id, 0, str(directory))
     assert app.jobs.pop(job_id)["status"] == "review"
@@ -103,12 +121,15 @@ def test_approval_restores_a_review_from_disk_and_queues_only_selected_ids(tmp_p
         assert job["cmd"][-2:] == ["--render-candidates", "2"]
         assert job["cmd"][job["cmd"].index("-i") + 1] == str(source)
         assert job["env"]["AUTO_HOOK"] == "0"
+        assert job["env"]["CLIP_EXPORT_RESOLUTION"] == "720p"
+        assert job["env"]["CLIP_CAPTION_PRESET"] == "pill"
+        assert job["env"]["CLIP_CAPTION_ACCENT"] == "#22CC88"
         assert "stage" not in app._read_manifest(job_id)
     finally:
         app.jobs.pop(job_id, None)
 
 
-@pytest.mark.parametrize("slot", ["../../escape", 0, 16, 2.0, True, None])
+@pytest.mark.parametrize("slot", ["../../escape", 0, candidate_review.MAX_REVIEW_CLIPS + 1, 2.0, True, None])
 def test_a_deferred_review_with_an_unsafe_preview_slot_is_not_read(tmp_path, slot):
     """preview_slot names a file (source-<slot>.mkv): a review whose slot is
     anything but a small integer is refused, not turned into a path."""

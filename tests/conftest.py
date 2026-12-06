@@ -9,6 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # variable, so this must be set here — before any test module imports app — or
 # the suite's behavior would depend on the developer's personal .env.
 os.environ["BILLING_ENABLED"] = "0"
+# Tests share a synthetic client address. The traffic-policy tests opt into
+# real limits with their own temporary store.
+os.environ["RATE_LIMIT_ENABLED"] = "0"
 
 # The shared YouTube-account state (yt_account) lives in files: give the suite
 # its own directory and no pacing delay, so a test never waits on, or leaves a
@@ -17,6 +20,17 @@ import tempfile  # noqa: E402
 
 os.environ["YT_ACCOUNT_STATE_DIR"] = tempfile.mkdtemp(prefix="yt-account-tests-")
 os.environ.setdefault("YT_ACCOUNT_MIN_INTERVAL", "0")
+
+# Stores that resolve under the OUTPUT_DIR *environment variable* (learning,
+# chat recordings, media library, geoip state) and the ASR / pro-mode lock
+# files default to the developer's real output/: the suite gets its own. A
+# learning update from an approval test used to write output/.learning (or
+# fail with PermissionError where output/ belongs to the container's user).
+# app.OUTPUT_DIR is a constant and tests patch it per test, unaffected.
+_SUITE_OUTPUT = tempfile.mkdtemp(prefix="openshorts-tests-output-")
+os.environ["OUTPUT_DIR"] = _SUITE_OUTPUT
+os.environ.setdefault("ASR_LOCK_DIR", _SUITE_OUTPUT)
+os.environ.setdefault("PRO_LOCK_DIR", _SUITE_OUTPUT)
 
 
 # Probes run in a thread in the suite: tests replace metering.probe_url_minutes,

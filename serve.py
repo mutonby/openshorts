@@ -20,10 +20,15 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 PORT = os.environ.get("PORT", "8000")
-UVICORN_COMMON = ["--proxy-headers", "--forwarded-allow-ips", "*",
-                  "--timeout-graceful-shutdown", "15"]
+UVICORN_COMMON = ["--proxy-headers", "--timeout-graceful-shutdown", "15"]
+DEFAULT_FORWARDED_IPS = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 FRONT_STOP_SECONDS = 20
 # uvicorn's supervisor kills a worker that does not answer its ping within
 # this many seconds and starts another one, dropping that worker's requests.
@@ -41,7 +46,8 @@ def _workers() -> int:
 
 def _single():
     os.execvp(sys.executable, [sys.executable, "-m", "uvicorn", "app:app",
-                               "--host", "0.0.0.0", "--port", PORT, *UVICORN_COMMON])
+                               "--host", "0.0.0.0", "--port", PORT, *UVICORN_COMMON,
+                               "--forwarded-allow-ips", os.getenv("FORWARDED_ALLOW_IPS", DEFAULT_FORWARDED_IPS)])
 
 
 def main():
@@ -49,7 +55,16 @@ def main():
     if workers == 0:
         _single()
         return
-    socket_path = os.environ.setdefault("ENGINE_SOCKET", "/tmp/openshorts-engine.sock")
+    configured_socket = os.environ.get("ENGINE_SOCKET")
+    if configured_socket:
+        _split(workers, configured_socket)
+    else:
+        with tempfile.TemporaryDirectory(prefix="openshorts-engine-") as directory:
+            _split(workers, os.path.join(directory, "api.sock"))
+
+
+def _split(workers, socket_path):
+    os.environ["ENGINE_SOCKET"] = socket_path
     # Every process clears its user caches when another one forgets someone
     # (cloud/owner_cache.py): a file on the disk both containers share.
     os.environ.setdefault("CACHE_EPOCH_FILE", os.path.abspath(os.path.join("output", ".cache_epoch")))
@@ -59,12 +74,13 @@ def main():
         pass
 
     engine = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app:app", "--uds", socket_path, *UVICORN_COMMON],
+        [sys.executable, "-m", "uvicorn", "app:app", "--uds", socket_path,
+         *UVICORN_COMMON, "--forwarded-allow-ips", "*"],
         env={**os.environ, "API_ROLE": "engine"})
     fronts = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "front:app", "--host", "0.0.0.0", "--port", PORT,
          "--workers", str(workers), "--timeout-worker-healthcheck", FRONT_HEALTHCHECK_SECONDS,
-         *UVICORN_COMMON],
+         *UVICORN_COMMON, "--forwarded-allow-ips", os.getenv("FORWARDED_ALLOW_IPS", DEFAULT_FORWARDED_IPS)],
         env={**os.environ, "API_ROLE": "front"})
     print(f"🚦 API split: engine pid {engine.pid} on {socket_path}, "
           f"{workers} front processes (pid {fronts.pid}) on :{PORT}", flush=True)

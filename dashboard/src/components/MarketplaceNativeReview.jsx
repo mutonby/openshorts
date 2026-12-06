@@ -57,6 +57,7 @@ function NativePostReview({ post, creator, busy, onUpdate }) {
                 {marketplaceProviderUrl(post.post_url) && <a className="text-brass hover:underline" href={post.post_url} target="_blank" rel="noreferrer">Open {platformLabel(post.platform)} post</a>}
                 <p>{creator?.display_name || creator?.username || 'Creator'} · Eligibility: {post.eligibility}</p>
                 <p>{Number(post.latest_views || 0).toLocaleString()} observed views · {Number(post.eligible_views || 0).toLocaleString()} eligible views · {money(post.accrued_cents, post.currency)} accrued</p>
+                {post.metrics_error && <p className="text-xs text-warn" role="status">{post.metrics_error}</p>}
                 <p className="text-xs text-muted">Tracking ends {new Date(post.tracking_ends_at).toLocaleString()}. {post.review_note}</p>
             </div>
             <div className="flex flex-wrap gap-2">

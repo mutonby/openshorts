@@ -1,11 +1,13 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Upload, Image, Loader2, Send, Check, Download, ArrowRight, ArrowLeft, Sparkles, Video, Type, X, Plus, MessageSquare, FileText, Youtube, AlertCircle, Settings } from 'lucide-react';
 import { getApiUrl } from '../config';
-import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
+import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
+import { waitForPoll } from '../lib/jobPoll';
 import StepIndicator from './ui/StepIndicator';
 import SegmentedControl from './ui/SegmentedControl';
 
 const STEPS = ['Input', 'Titles', 'Generate', 'Description', 'Publish'];
+const PUBLISH_UNCONFIRMED = 'Check the publishing provider before trying again.';
 
 // The server's reason ("This video is 240 minutes long...") instead of raw JSON.
 function errorDetail(text) {
@@ -20,6 +22,15 @@ function DragDropZone({ label, accept, onFile, file, onClear, icon }) {
   const Icon = icon;
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef(null);
+  const imageRef = useRef(null);
+
+  useEffect(() => {
+    const image = imageRef.current;
+    if (!file || !image) return;
+    const url = URL.createObjectURL(file);
+    image.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
 
   const handleDrop = useCallback((e) => {
     e.preventDefault();
@@ -38,7 +49,7 @@ function DragDropZone({ label, accept, onFile, file, onClear, icon }) {
       <div className="relative border border-rule2 rounded-card p-3 bg-paper3">
         <div className="flex items-center gap-3">
           {file.type?.startsWith('image/') ? (
-            <img src={URL.createObjectURL(file)} className="w-12 h-12 rounded-input object-cover" alt="" />
+            <img ref={imageRef} className="w-12 h-12 rounded-input object-cover" alt="" />
           ) : (
             <div className="w-12 h-12 rounded-input bg-paper2 border border-rule flex items-center justify-center">
               <Icon size={18} className="text-muted" />
@@ -79,7 +90,7 @@ function DragDropZone({ label, accept, onFile, file, onClear, icon }) {
   );
 }
 
-export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUserId, managed = false, onCreateClips = null }) {
+export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUserId, managed = false, onCreateClips = null, onSettings }) {
   // Managed (hosted plan): Gemini runs server-side via the bearer token, no BYOK key.
   // Only send X-Gemini-Key for self-host BYOK. apiFetch attaches the bearer token.
   const keyHeader = geminiApiKey ? { 'X-Gemini-Key': geminiApiKey } : {};
@@ -111,6 +122,8 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
   const [burnText, setBurnText] = useState(true); // crisp PIL text vs model-rendered text
   const [frames, setFrames] = useState(null); // null = not fetched yet
   const [framesLoading, setFramesLoading] = useState(false);
+  const [framesError, setFramesError] = useState('');
+  const [framesRetry, setFramesRetry] = useState(0);
   const [selectedFrame, setSelectedFrame] = useState(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedThumbnails, setGeneratedThumbnails] = useState([]);
@@ -123,6 +136,8 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
   const [selectedThumbnail, setSelectedThumbnail] = useState(null);
   const [isPublishing, setIsPublishing] = useState(false);
   const [publishResult, setPublishResult] = useState(null);
+  const publishRequest = useRef(null);
+  useEffect(() => () => publishRequest.current?.abort(), []);
 
   // Background preprocessing state
   const [preprocessSessionId, setPreprocessSessionId] = useState(null);
@@ -323,19 +338,28 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
   useEffect(() => {
     if (step !== 2 || mode !== 'video' || !sessionId) return;
     if (framesRequestedFor.current === sessionId) return;
-    framesRequestedFor.current = sessionId;
+    const controller = new AbortController();
     setFrames([]);
     setFramesLoading(true);
-    apiFetch(`/api/thumbnail/frames/${sessionId}`)
-      .then(res => (res.ok ? res.json() : { frames: [] }))
-      .then(data => setFrames(data.frames || []))
-      .catch(() => setFrames([]))
-      .finally(() => setFramesLoading(false));
-  }, [step, mode, sessionId]);
+    setFramesError('');
+    apiJson(`/api/thumbnail/frames/${sessionId}`, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        framesRequestedFor.current = sessionId;
+        setFrames(data.frames || []);
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) setFramesError(error.detail || 'Could not load frames from the video.');
+      })
+      .finally(() => { if (!controller.signal.aborted) setFramesLoading(false); });
+    return () => controller.abort();
+  }, [step, mode, sessionId, framesRetry]);
 
   const handleDownload = async (url) => {
     try {
       const response = await fetch(getApiUrl(url));
+      // An expired link answers with an error page: never save it as the image.
+      if (!response.ok) throw new Error(`Download failed (${response.status})`);
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -385,12 +409,22 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
 
   // --- Publish to YouTube ---
   const handlePublish = async () => {
+    if (publishRequest.current) return;
     if (!managed && (!uploadPostKey || !uploadUserId)) return alert('Please configure your Upload-Post API key and user in Settings first.');
     const finalTitle = selectedTitle || manualTitle;
     if (!finalTitle) return alert('No title selected.');
     if (!selectedThumbnail) return alert('Please select a thumbnail first.');
     if (!description) return alert('Please generate or write a description first.');
 
+    const controller = new AbortController();
+    const { signal } = controller;
+    let submitted = false;
+    let timedOut = false;
+    publishRequest.current = controller;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 12 * 60 * 1000 + 15000);
     setIsPublishing(true);
     setPublishResult(null);
     try {
@@ -399,55 +433,48 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
       formData.append('title', finalTitle);
       formData.append('description', description);
       formData.append('thumbnail_url', selectedThumbnail);
-      formData.append('api_key', uploadPostKey);
-      formData.append('user_id', uploadUserId);
+      if (uploadPostKey) formData.append('api_key', uploadPostKey);
+      if (uploadUserId) formData.append('user_id', uploadUserId);
 
-      // Submit the publish job — returns immediately with a publish_id
-      const res = await apiFetch('/api/thumbnail/publish', {
+      const { publish_id } = await apiJson('/api/thumbnail/publish', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal,
       });
-
-      if (!res.ok) {
-        const err = await res.text();
-        throw new Error(err);
+      submitted = true;
+      if (!publish_id) throw new Error(PUBLISH_UNCONFIRMED);
+      while (!signal.aborted) {
+        await waitForPoll(2000, signal);
+        let status;
+        try {
+          status = await apiJson(`/api/thumbnail/publish/status/${encodeURIComponent(publish_id)}`, { signal });
+        } catch (error) {
+          if (!signal.aborted && (error instanceof TypeError || error.status === 429 || error.status >= 500)) continue;
+          throw error;
+        }
+        if (status.status !== 'uploading') {
+          setPublishResult(status);
+          break;
+        }
       }
-
-      const { publish_id } = await res.json();
-
-      // Poll for status every 2 seconds (upload can take minutes for large videos)
-      await new Promise((resolve, reject) => {
-        const interval = setInterval(async () => {
-          try {
-            const statusRes = await apiFetch(`/api/thumbnail/publish/status/${publish_id}`);
-            if (!statusRes.ok) { clearInterval(interval); reject(new Error('Status check failed')); return; }
-            const statusData = await statusRes.json();
-
-            if (statusData.status === 'done') {
-              clearInterval(interval);
-              setPublishResult({ success: true, data: statusData.result });
-              resolve();
-            } else if (statusData.status === 'failed') {
-              clearInterval(interval);
-              reject(new Error(statusData.error || 'Upload failed'));
-            }
-            // 'uploading' → keep polling
-          } catch (e) {
-            clearInterval(interval);
-            reject(e);
-          }
-        }, 2000);
-      });
-
     } catch (e) {
+      if (signal.aborted && !timedOut) return;
       if (e instanceof QuotaError) { openQuotaWall(e, 'thumbnail_publish'); return; }
-      setPublishResult({ success: false, error: e.message });
+      setPublishResult(submitted || timedOut || e instanceof TypeError
+        ? { status: 'unconfirmed', error: PUBLISH_UNCONFIRMED }
+        : { status: 'failed', error: e.detail || 'The upload could not be started.' });
     } finally {
-      setIsPublishing(false);
+      clearTimeout(deadline);
+      if (publishRequest.current === controller) {
+        publishRequest.current = null;
+        if (!signal.aborted || timedOut) setIsPublishing(false);
+      }
     }
   };
 
   const handleReset = () => {
+    publishRequest.current?.abort();
+    publishRequest.current = null;
     setStep(0);
     setMode(null);
     setVideoFile(null);
@@ -459,6 +486,7 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
     setChatHistory([]);
     setFaceImage(null);
     setFrames(null);
+    setFramesError('');
     framesRequestedFor.current = null;
     setSelectedFrame(null);
     setThumbnailTexts([]);
@@ -769,7 +797,12 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
               {mode === 'video' && frames !== null && (
                 <div className="card p-6 space-y-3">
                   <p className="eyebrow">YOUR FACE FROM THE VIDEO</p>
-                  {frames.length === 0 ? (
+                  {framesError ? (
+                    <div role="alert" className="space-y-2">
+                      <p className="text-xs text-danger">{framesError}</p>
+                      <button className="btn-quiet text-xs" onClick={() => setFramesRetry(value => value + 1)}>Retry frames</button>
+                    </div>
+                  ) : frames.length === 0 ? (
                     <p className="text-xs text-muted lowercase">{framesLoading ? 'Looking for sharp frames with a face...' : 'No usable face found in the video.'}</p>
                   ) : (
                     <>
@@ -1155,12 +1188,12 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
                   <p className="text-xs text-muted">
                     To publish directly to YouTube, configure your Upload-Post API key and connect a profile in Settings.
                   </p>
-                  <button
-                    onClick={() => { }}
+                  {onSettings && <button
+                    onClick={onSettings}
                     className="text-xs lowercase text-brass hover:underline flex items-center gap-1"
                   >
                     <Settings size={12} /> Go to Settings
-                  </button>
+                  </button>}
                 </div>
               ) : (
                 <button
@@ -1186,18 +1219,16 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
               {isPublishing && (
                 <div className="readout flex items-center gap-2">
                   <Loader2 size={12} className="animate-spin text-brass" />
-                  UPLOADING — POLLING STATUS EVERY 2S
+                  Waiting for the upload provider
                 </div>
               )}
 
               {/* Publish Result */}
               {publishResult && (
                 <div className="glass-panel p-4">
-                  {publishResult.success ? (
+                  {publishResult.status === 'done' ? (
                     <div className="space-y-2">
-                      <span className="badge-ok">PUBLISHED</span>
-                      <p className="text-sm lowercase font-medium text-ink">Published successfully!</p>
-                      <p className="text-xs text-muted">Your video is being uploaded to YouTube asynchronously.</p>
+                      <p className="text-sm font-medium text-ink">Submitted for publishing to YouTube</p>
                       {onCreateClips && sessionId && (
                         <button
                           onClick={() => onCreateClips(sessionId)}
@@ -1210,10 +1241,9 @@ export default function ThumbnailStudio({ geminiApiKey, uploadPostKey, uploadUse
                       )}
                     </div>
                   ) : (
-                    <div className="space-y-2">
-                      <span className="badge-danger">FAILED</span>
-                      <p className="text-sm lowercase font-medium text-danger">Publish failed</p>
-                      <p className="text-xs text-muted">{publishResult.error}</p>
+                    <div role="alert" className="space-y-2">
+                      <p className="text-sm font-medium text-danger">{publishResult.status === 'failed' ? 'Publish failed' : 'Publish status unconfirmed'}</p>
+                      <p className="text-xs text-muted">{publishResult.error || PUBLISH_UNCONFIRMED}</p>
                     </div>
                   )}
                 </div>

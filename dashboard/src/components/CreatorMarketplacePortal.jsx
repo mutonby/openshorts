@@ -272,7 +272,10 @@ export default function CreatorMarketplacePortal() {
     useEffect(() => {
         if (!account?.creator?.id || !native?.capabilities?.enabled || busy) return;
         const controller = new AbortController();
-        const timer = setInterval(() => refresh(controller.signal), 15000);
+        const timer = setInterval(() => {
+            // Nobody is looking at a hidden tab; the next tick after it shows catches up.
+            if (!document.hidden) refresh(controller.signal);
+        }, 15000);
         return () => { clearInterval(timer); controller.abort(); };
     }, [account?.creator?.id, native?.capabilities?.enabled, busy, refresh]);
 

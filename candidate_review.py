@@ -5,11 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 from clip_selection import trim_to_best
 from jsonfile import write_json_atomic
+import review_transcript
 
 
 PLAN_FILE = ".clip-review.json"
 STATUS = "review"
 MAX_CANDIDATES = 15
+MAX_REVIEW_CLIPS = MAX_CANDIDATES + 5
 RATINGS = ("hook", "visual_action", "reaction", "clarity", "payoff")
 
 
@@ -36,13 +38,13 @@ def read(directory):
     source, duration, shorts = (data.get(key) for key in ("source_video", "source_duration", "shorts"))
     if (not isinstance(source, str) or not source or os.path.basename(source) != source
             or type(duration) not in (int, float) or not 0 < duration < float("inf")
-            or not isinstance(shorts, list) or len(shorts) > MAX_CANDIDATES
+            or not isinstance(shorts, list) or len(shorts) > MAX_REVIEW_CLIPS
             or not all(_valid_span(clip, duration) for clip in shorts)):
         return None
     # An audio-first review names each candidate's range files by its slot
     # (livestream.preview_file / original_file): a small integer, nothing else.
     if data.get("deferred") and not all(
-            type(clip.get("preview_slot")) is int and 1 <= clip["preview_slot"] <= MAX_CANDIDATES
+            type(clip.get("preview_slot")) is int and 1 <= clip["preview_slot"] <= MAX_REVIEW_CLIPS
             for clip in shorts):
         return None
     return data
@@ -59,6 +61,11 @@ def _preview_offset(clip):
     return round(clip["start"] - origin, 3)
 
 
+def revision(clip, key="edit_revision"):
+    value = clip.get(key)
+    return value if type(value) is int and 1 <= value <= 1_000_000_000 else 0
+
+
 def _gameplay_like(method):
     import framing
     return framing.gameplay_like(method) if isinstance(method, str) else False
@@ -66,14 +73,18 @@ def _gameplay_like(method):
 
 def public_result(data, *, directory=None):
     """Expose candidate descriptions and timestamps without the full transcript."""
-    from livestream import preview_file
+    from livestream import preview_file, retained_audio
+    import llm_backend
 
     deferred = bool(data.get("deferred"))
+    transcript = data.get("transcript") or {}
+    duration = data["source_duration"]
+    known = sum(end - start for start, end in review_transcript.coverage(transcript, duration))
 
     def preview_available(clip):
         slot = clip.get("preview_slot")
-        return (deferred and type(slot) is int and 1 <= slot <= MAX_CANDIDATES
-                and (directory is None or preview_file(directory, slot).is_file()))
+        return (deferred and type(slot) is int and 1 <= slot <= MAX_REVIEW_CLIPS
+                and (directory is None or preview_file(directory, slot, revision(clip, "preview_revision")).is_file()))
 
     return {
         "candidates": [
@@ -81,8 +92,11 @@ def public_result(data, *, directory=None):
              "title": text(clip.get("video_title_for_youtube_short"), 100),
              "assessment": clip.get("assessment") or {},
              "signals": clip.get("supporting_signals") or {},
+             **({"marker": clip["manual_marker"]} if isinstance(clip.get("manual_marker"), dict) else {}),
              "hype": clip.get("hype") if isinstance(clip.get("hype"), dict) else None,
              "preview": preview_available(clip),
+             "revision": revision(clip),
+             **({"original_bounds": clip["original_bounds"]} if isinstance(clip.get("original_bounds"), dict) else {}),
              # A judged clip can start after the window its preview file
              # begins at: the page seeks the preview by this much.
              "preview_offset": _preview_offset(clip)}
@@ -96,11 +110,19 @@ def public_result(data, *, directory=None):
         "layout_preview": bool(_gameplay_like(data.get("framing_method"))
                                and data.get("output_format") != "horizontal"),
         "signals": data.get("signals"),
+        **({"obs_replay": data["obs_replay"]} if isinstance(data.get("obs_replay"), dict) else {}),
         "engine": "hype" if data.get("hype") is True else "transcript",
+        "moment_brief": text(data.get("moment_brief"), 240),
         "performance": data.get("performance"),
         "analysis_usage": data.get("analysis_usage"),
         "cost_analysis": data.get("cost_analysis"),
-        "transcript_segments": len((data.get("transcript") or {}).get("segments") or []),
+        "transcript_segments": len(transcript.get("segments") or []),
+        "transcript_seconds": round(known, 3),
+        "transcript_complete": known >= duration - 0.001,
+        "transcript_semantic": bool(known >= duration - 0.001 and transcript.get("segments")
+                                    and llm_backend.embedding_model()),
+        "transcript_can_index": bool(deferred and directory is not None and known < duration - 0.001
+                                     and retained_audio(directory, data["deferred"])),
     }
 
 
@@ -166,7 +188,10 @@ def assess_clip(video, clip, transcript, api_key, gameplay=False, frame_origin=0
         "assessment": {"verdict": verdict, "event": event, "payoff": payoff, "ratings": ratings,
                        "excerpt": excerpt,
                        "evidence": answer.evidence if answer else "uncertain",
-                       "source_captions": bool(answer and answer.source_captions)},
+                       "source_captions": bool(answer and answer.source_captions),
+                       # False when the check could not run (no key, too few
+                       # frames, the provider failing): no verdict at all.
+                       "checked": answer is not None},
     }
     return assessed
 
@@ -204,6 +229,15 @@ def assess(video, shorts, transcript, duration, *, gameplay, manual_review, sign
         assessed = list(pool.map(lambda clip: assess_clip(video, clip, transcript, key, gameplay), items))
     for clip in assessed:
         clip["supporting_signals"] = highlight_signals.related(clip["start"], clip["end"], signals)
+    # A moment the model was unsure of is dropped (no filler in an empty
+    # quota) unless a person reviews them. One that could not be checked at
+    # all is kept unassessed, with the neutral title: with no Gemini key (a
+    # local model) or a provider outage, dropping those ended every gameplay
+    # job as "no highlights".
     kept = [clip for clip in assessed if clip["assessment"]["verdict"] == "supported"
-            or (manual_review and clip["assessment"]["verdict"] == "review")]
+            or (clip["assessment"]["verdict"] == "review"
+                and (manual_review or not clip["assessment"]["checked"]))]
+    unchecked = sum(not clip["assessment"]["checked"] for clip in assessed)
+    if unchecked:
+        print(f"   ⚠️ {unchecked} moment(s) kept without a source check.")
     return rank(kept)

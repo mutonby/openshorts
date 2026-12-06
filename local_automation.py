@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import fcntl
 import json
+import logging
 import os
 import re
 import time
@@ -15,12 +16,13 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from local_store import Store, require_local_admin
+from local_store import QUEUE_ORDER, RECORD_STATUS, WORKFLOW_ID, Store, require_local_admin
 from security_utils import assert_public_url
 
 CLIP_FIELDS = {"exact_range", "framing_method", "captions", "auto_hook",
     "auto_hook_style", "auto_hook_design",
     "endcard_settings", "intro_id", "color_filter", "source_audio_language"}
+logger = logging.getLogger(__name__)
 
 
 def now_iso():
@@ -419,7 +421,11 @@ class Runner:
         return {"queue": result}
 
     async def reconcile(self):
-        for run in self.store.all("runs", None):
+        runs = await asyncio.to_thread(
+            self.store.all, "runs", None,
+            where=f"{RECORD_STATUS} IN ('publishing', 'submitting', 'processing')",
+        )
+        for run in runs:
             if run["status"] == "publishing":
                 run.update(status="publish_unconfirmed", message="The app restarted while publishing. Reconcile the social calendar before retrying.")
                 self.store.put("runs", run["id"], run)
@@ -465,9 +471,11 @@ class Runner:
 
     async def process_queue(self):
         while self.is_active():
-            pending = sorted((entry for entry in self.store.all("queue", None)
-                if entry["status"] == "approved" and entry["scheduled_date"] <= now_iso()),
-                key=lambda value: (value.get("order", 0), value["created_at"]))
+            pending = await asyncio.to_thread(
+                self.store.all, "queue", 1,
+                where=f"{RECORD_STATUS}='approved' AND json_extract(data, '$.scheduled_date') <= ?",
+                params=(now_iso(),), order=QUEUE_ORDER,
+            )
             if not pending:
                 break
             entry = pending[0]
@@ -508,9 +516,9 @@ class Runner:
         # Keep startup recovery from reclaiming a render still owned by another
         # process. Project leases alone only reject the duplicate encoder after
         # its durable queue state has already been changed.
-        with self.store.transaction():
-            pass
-        descriptor = os.open(self.store.directory / "automation-worker.lock",
+        store = self.store
+        store.get("settings", "desktop")
+        descriptor = os.open(store.directory / "automation-worker.lock",
                              os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         handle = os.fdopen(descriptor, "ab")
         try:
@@ -518,12 +526,15 @@ class Runner:
         except BlockingIOError:
             handle.close()
             return None
+        except BaseException:
+            handle.close()
+            raise
         return handle
 
     def _recover_queue(self):
         # Only the process holding the worker lease may recover these claims.
         # Rendering is idempotent by job ID; external posting is not replayed.
-        for entry in self.store.all("queue", None):
+        for entry in self.store.all("queue", None, where=f"{RECORD_STATUS} IN ('rendering', 'publishing')"):
             if entry["status"] == "rendering":
                 entry.update(status="approved", message="Resuming the interrupted local render")
                 self.store.put("queue", entry["id"], entry)
@@ -533,34 +544,31 @@ class Runner:
 
     async def run(self):
         while True:
-            if not self.is_active():
-                await asyncio.sleep(5)
-                continue
-            lease = self._worker_lease()
-            if lease is None:
-                await asyncio.sleep(5)
-                continue
             try:
-                if not self.is_active():
-                    continue
-                self._recover_queue()
-                while self.is_active():
-                    try:
-                        await self.reconcile()
-                        for workflow in self.store.all("workflows", None):
-                            if workflow["enabled"] and workflow.get("next_run_at", 0) <= time.time():
+                lease = await asyncio.to_thread(self._worker_lease) if self.is_active() else None
+                if lease is not None:
+                    with lease:
+                        if self.is_active():
+                            await asyncio.to_thread(self._recover_queue)
+                        while self.is_active():
+                            await self.reconcile()
+                            due = await asyncio.to_thread(
+                                self.store.all, "workflows", None,
+                                where="json_extract(data, '$.enabled') = 1 AND "
+                                      "COALESCE(json_extract(data, '$.next_run_at'), 0) <= ?",
+                                params=(time.time(),),
+                            )
+                            for workflow in due:
                                 try:
                                     await self.check(workflow["id"])
                                 except Exception as error:
-                                    self._runtime_update(workflow, last_error=type(error).__name__, next_run_at=time.time()+300)
-                        await self.process_queue()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        pass
-                    await asyncio.sleep(15)
-            finally:
-                lease.close()
+                                    await asyncio.to_thread(self._runtime_update, workflow,
+                                        last_error=type(error).__name__, next_run_at=time.time() + 300)
+                            await self.process_queue()
+                            await asyncio.sleep(15)
+            except Exception as error:
+                logger.warning("Local automation will retry after %s", type(error).__name__)
+            await asyncio.sleep(5)
 
 
 def build_router(runner):
@@ -593,7 +601,7 @@ def build_router(runner):
                 return value
 
     @router.get("/automation")
-    async def overview(request: Request):
+    def overview(request: Request):
         require_local_admin(request)
         return {"workflows": runner.store.all("workflows"), "runs": runner.store.all("runs"),
             "queue": runner.store.all("queue"), "templates": runner.templates(),
@@ -623,15 +631,17 @@ def build_router(runner):
         return await asyncio.to_thread(save_workflow, ident=ident, changes=changes)
 
     @router.delete("/automation/workflows/{ident}")
-    async def delete_workflow(ident: str, request: Request):
+    def delete_workflow(ident: str, request: Request):
         require_local_admin(request)
         with runner.store.transaction() as connection:
             connection.execute("DELETE FROM records WHERE collection='workflows' AND id=?", (ident,))
-            for entry in connection.execute("SELECT id,data FROM records WHERE collection='queue'").fetchall():
+            for entry in connection.execute(
+                f"SELECT id,data FROM records WHERE collection='queue' AND {WORKFLOW_ID}=? "
+                f"AND {RECORD_STATUS} IN ('draft', 'approved')", (ident,),
+            ).fetchall():
                 value = json.loads(entry["data"])
-                if value.get("workflow_id") == ident and value["status"] in ("draft", "approved"):
-                    value.update(status="cancelled", message="Automation deleted")
-                    Store.write(connection, "queue", entry["id"], value)
+                value.update(status="cancelled", message="Automation deleted")
+                Store.write(connection, "queue", entry["id"], value)
         return {"deleted": True}
 
     @router.post("/automation/workflows/{ident}/run")
@@ -640,9 +650,9 @@ def build_router(runner):
         return await runner.check(ident, manual=True)
 
     @router.get("/automation/workflows/{ident}/runs")
-    async def runs(ident: str, request: Request):
+    def runs(ident: str, request: Request):
         require_local_admin(request)
-        return {"runs": [row for row in runner.store.all("runs") if row["workflow_id"] == ident]}
+        return {"runs": runner.store.all("runs", where=f"{WORKFLOW_ID}=?", params=(ident,))}
 
     @router.post("/automation/generated/preview")
     async def preview(body: PreviewRequest, request: Request):
@@ -650,12 +660,12 @@ def build_router(runner):
         return await runner.make_preview(body)
 
     @router.post("/automation/generated/queue")
-    async def queue(body: QueueRequest, request: Request):
+    def queue(body: QueueRequest, request: Request):
         require_local_admin(request)
         return runner.enqueue(body)
 
     @router.post("/automation/generated/queue/{ident}/approve")
-    async def approve(ident: str, body: Approval, request: Request):
+    def approve(ident: str, body: Approval, request: Request):
         require_local_admin(request)
         with runner.store.transaction() as connection:
             entry = Store.read(connection, "queue", ident)
@@ -668,7 +678,7 @@ def build_router(runner):
         return entry
 
     @router.patch("/automation/generated/queue/{ident}")
-    async def edit(ident: str, body: QueueEdit, request: Request):
+    def edit(ident: str, body: QueueEdit, request: Request):
         require_local_admin(request)
         with runner.store.transaction() as connection:
             entry = Store.read(connection, "queue", ident)
@@ -687,7 +697,7 @@ def build_router(runner):
         return entry
 
     @router.put("/automation/generated/queue/order")
-    async def order(body: QueueOrder, request: Request):
+    def order(body: QueueOrder, request: Request):
         require_local_admin(request)
         if len(set(body.entry_ids)) != len(body.entry_ids):
             raise HTTPException(400, "Queue IDs must be unique")

@@ -4,6 +4,7 @@ Twitch serves VODs as muxed HLS whose clock starts near 62 s, not 0. These
 tests pin the URL and host checks, the variant choice, the HLS range command
 (its timeline arithmetic and protocol whitelist) and the viewer-clip boost.
 No network: yt-dlp and FFmpeg are stubbed."""
+from contextlib import contextmanager
 import json
 import subprocess
 from pathlib import Path
@@ -60,7 +61,7 @@ def test_twitch_tracks_must_be_https_cdn_playlists(url):
         livestream._twitch_track_url({"url": url})
 
 
-def _stub_ydl(monkeypatch, info):
+def _stub_ydl(monkeypatch, info, expected_url="https://www.twitch.tv/videos/1234567890"):
     class FakeYDL:
         def __init__(self, opts):
             self.opts = opts
@@ -72,7 +73,7 @@ def _stub_ydl(monkeypatch, info):
             return False
 
         def extract_info(self, url, download=False, process=True):
-            assert url == "https://www.twitch.tv/videos/1234567890"
+            assert url == expected_url
             return json.loads(json.dumps(info))
 
     # CI installs no yt-dlp: the stand-in module is all these tests need.
@@ -89,6 +90,71 @@ def test_inspect_twitch_picks_best_preview_and_audio(monkeypatch):
     assert source.preview["format_id"] == "480p"
     assert source.audio["format_id"] == "Audio Only"
     assert source.summary["video_format"] == "1080p60" and source.summary["height"] == 1080
+
+
+def test_twitch_metadata_retries_a_temporary_name_lookup(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+
+    class Downloader:
+        def __init__(self, _options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def extract_info(self, url, **_options):
+            calls.append(url)
+            if len(calls) == 1:
+                raise OSError("Temporary failure in name resolution")
+            return VOD_INFO
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(
+        YoutubeDL=Downloader, utils=SimpleNamespace(DownloadError=RuntimeError)))
+    url = "https://www.twitch.tv/videos/1234567890"
+    assert livestream.inspect_source(url).duration == 27395
+    assert calls == [url, url]
+
+
+def test_twitch_high_resolution_keeps_preview_small(monkeypatch):
+    high = {**VOD_INFO, "formats": [*VOD_INFO["formats"], _fmt("1440p60", 1440, 60, 17000)]}
+    _stub_ydl(monkeypatch, high)
+    url = "https://www.twitch.tv/videos/1234567890"
+    normal = livestream.inspect_source(url)
+    requested = livestream.inspect_source(url, source_short_edge=2160)
+    assert normal.best["format_id"] == "1080p60"
+    assert requested.best["format_id"] == "1440p60"
+    assert requested.preview["format_id"] == normal.preview["format_id"] == "480p"
+    assert livestream.inspect_source(url, requested.summary).best == requested.best
+
+
+def test_youtube_high_resolution_prefers_native_short_edge_and_pins_webm(monkeypatch):
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    def video(ident, width, height, ext="mp4", fps=60):
+        return {"format_id": ident, "width": width, "height": height, "ext": ext,
+                "url": f"https://cdn.googlevideo.com/{ident}", "protocol": "https",
+                "vcodec": "vp9" if ext == "webm" else "avc1", "acodec": "none", "fps": fps}
+
+    formats = [video("preview", 480, 854), video("hd", 1080, 1920), video("qhd", 1440, 2560, "webm"),
+               video("uhd", 2160, 3840, "webm"), video("above", 2700, 4800, "webm"),
+               {"format_id": "audio", "ext": "m4a", "protocol": "https", "vcodec": "none",
+                "acodec": "aac", "url": "https://cdn.googlevideo.com/audio"}]
+    info = {"id": "dQw4w9WgXcQ", "duration": 120, "formats": formats}
+    _stub_ydl(monkeypatch, info, url)
+    qhd = livestream.inspect_source(url, source_short_edge=1440)
+    uhd = livestream.inspect_source(url, source_short_edge=2160)
+    assert qhd.best["format_id"] == "qhd"
+    assert uhd.best["format_id"] == "uhd"
+    assert uhd.preview["format_id"] == "preview"
+    assert livestream.inspect_source(url, qhd.summary).best == qhd.best
+    _stub_ydl(monkeypatch, {**info, "formats": [f for f in formats if f["format_id"] != "qhd"]}, url)
+    with pytest.raises(livestream.DiscoveryUnavailable, match="approved source formats"):
+        livestream.inspect_source(url, qhd.summary)
 
 
 def test_inspect_twitch_refuses_a_live_or_changed_vod(monkeypatch):
@@ -150,22 +216,64 @@ def test_twitch_section_fetches_an_hls_range_on_the_source_clock(tmp_path, monke
 def test_fetch_hls_cuts_on_the_packet_clock_with_a_tight_whitelist(tmp_path, monkeypatch):
     calls = []
 
+    @contextmanager
+    def relay(url, maximum):
+        assert url == "https://d1.cloudfront.net/v/index-dvr.m3u8"
+        assert maximum > 10
+        yield "http://127.0.0.1:7654/private/recording.m3u8", {"bytes": 10}
+
     def fake_run(cmd, **kw):
         calls.append(cmd)
         Path(cmd[-1]).write_bytes(b"x" * 10)
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(range_media.subprocess, "run", fake_run)
+    monkeypatch.setattr(range_media, "hls_media", relay)
     monkeypatch.setattr(range_media, "inspect",
                         lambda path, start, end, height=None, base=0.0: range_media.Span(Path(path), 2992.0, 3031.05, 1920, 1080))
     span, size = range_media.fetch_hls("https://d1.cloudfront.net/v/index-dvr.m3u8", tmp_path / "s.mkv",
                                        3000.0, 3030.0, base=62.033, height=1080)
     cmd = calls[0]
     whitelist = cmd[cmd.index("-protocol_whitelist") + 1].split(",")
-    assert "http" not in whitelist and "file" not in whitelist and "https" in whitelist
+    assert "http" in whitelist and "file" not in whitelist and "https" not in whitelist
+    assert cmd[cmd.index("-i") + 1] == "http://127.0.0.1:7654/private/recording.m3u8"
     assert cmd[cmd.index("-ss") + 1] == "2997.0000"
     assert cmd[cmd.index("-to") + 1] == f"{62.033 + 3031:.4f}"      # absolute: -copyts
     assert span.offset == 2992.0 and size == 10 and (tmp_path / "s.mkv").is_file()
+
+
+def test_optional_hls_range_caps_attempts_and_reports_spent_bytes(tmp_path, monkeypatch):
+    calls, spent = [], []
+
+    @contextmanager
+    def relay(_url, maximum, *, socket_timeout):
+        assert maximum == 8000 and socket_timeout == 4
+        yield "http://127.0.0.1:7654/private/recording.m3u8", {"bytes": 7000, "limited": True}
+
+    def fake_run(cmd, **kw):
+        calls.append(kw["timeout"])
+        Path(cmd[-1]).write_bytes(b"partial")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(range_media, "hls_media", relay)
+    monkeypatch.setattr(range_media.subprocess, "run", fake_run)
+    dest = tmp_path / "sample.mkv"
+    with pytest.raises(range_media.RangeUnavailable, match="transfer budget"):
+        range_media.fetch_hls("https://d1.cloudfront.net/v/index-dvr.m3u8", dest, 21, 33,
+                              base=62.033, height=480, timeout=10, bytes_limit=8000,
+                              attempts=1, socket_timeout=4, on_transfer=spent.append)
+    assert calls == [10] and spent == [7000]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hls_relay_only_rewrites_same_origin_media_references():
+    origin = "https://d1.example.net/v/index-dvr.m3u8"
+    template = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n{}\n#EXT-X-ENDLIST\n"
+    manifest, refs = range_media._media_playlist(template.format("12.ts"), origin, "/relay")
+    assert refs == {"/relay/0.ts": "https://d1.example.net/v/12.ts"}
+    assert b"0.ts" in manifest and b"example.net" not in manifest
+    with pytest.raises(range_media.RangeUnavailable, match="outside its media origin"):
+        range_media._media_playlist(template.format("https://other.example.net/v/12.ts"), origin, "/relay")
 
 
 def test_inspect_with_a_base_reports_source_seconds(tmp_path, monkeypatch):
@@ -190,8 +298,10 @@ def test_viewer_clips_raise_the_hype_where_people_clipped():
     assert np.isfinite(curve).all()
 
 
-def test_audio_format_matches_after_yt_dlp_renames_it():
-    """yt-dlp rewrites "Audio Only" to "Audio_Only" while processing: the
-    selector must still find it (a live run failed on exactly this)."""
-    assert livestream._format_key("Audio Only") == livestream._format_key("Audio_Only")
-    assert livestream._format_key("140") == "140"
+@pytest.mark.parametrize(("original", "renamed"), [("Audio Only", "Audio_Only"), ("140", "140-19")])
+def test_audio_track_survives_yt_dlp_format_renaming(original, renamed):
+    wanted = {"format_id": original, "url": "https://example.com/selected", "acodec": "aac"}
+    other = {"format_id": original, "url": "https://example.com/different", "acodec": "aac"}
+    selected = {**wanted, "format_id": renamed}
+    assert livestream._select_audio_track([other, selected], wanted) == selected
+    assert livestream._select_audio_track([other], wanted) is None

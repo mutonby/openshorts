@@ -164,6 +164,12 @@ def detail_plan(shortlist):
     bands = [clip_count_targets(len(g)) for g in groups]
     if len(groups) == 1:
         return groups, bands, bands[0][0], bands[0][1]
+    if targets_pinned():
+        # The user's number (or the free plan's cap) is the job's, not each
+        # group's: summing the bands of a shortlist long enough to split
+        # delivered twice the pinned count.
+        low, high = clip_count_targets(len(shortlist))
+        return groups, bands, low, high
     cap = max_clips_per_job()
     low = min(cap, sum(b[0] for b in bands))
     high = max(low, min(cap, sum(b[1] for b in bands)))
@@ -342,18 +348,6 @@ def clip_duration_bounds():
     if hi < lo + 5.0:  # keep a real band: degenerate ranges starve the model
         hi = lo + 5.0
     return round(lo, 3), round(hi, 3)
-
-
-def compact_words(words, precision=2):
-    """Round word timestamps for prompts — full float precision wastes tokens."""
-    return [
-        {
-            "w": w.get("w", ""),
-            "s": round(float(w.get("s", 0)), precision),
-            "e": round(float(w.get("e", 0)), precision),
-        }
-        for w in words
-    ]
 
 
 def build_transcript_windows(transcript_result, video_duration,

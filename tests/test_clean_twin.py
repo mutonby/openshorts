@@ -242,15 +242,19 @@ class TestWalkBacks:
 
 
 class TestLibrary:
-    def test_the_recipe_rides_to_r2_instead_of_the_twin(self, tmp_path):
+    def test_the_recipe_rides_to_r2_instead_of_the_twin(self, tmp_path, monkeypatch):
         videos = pytest.importorskip("cloud.videos")
         _recipe_job(tmp_path)
-        assert videos._archived_twins(str(tmp_path), "wm_subtitled_3_t_clip_1.mp4", "t", 0) == [
-            os.path.basename(p) for p in
-            clean_twin.recipe_paths(str(tmp_path), "subtitled_3_t_clip_1.mp4")]
-        (tmp_path / "subtitled_3_t_clip_1.mp4").write_bytes(b"x")
-        assert videos._archived_twins(str(tmp_path), "wm_subtitled_3_t_clip_1.mp4", "t", 0) == [
-            "subtitled_3_t_clip_1.mp4"]
+        uploads = []
+        monkeypatch.setattr(videos.storage, "object_size", lambda _: None)
+        monkeypatch.setattr(videos.storage, "upload_fileobj", lambda handle, key, kind: uploads.append(key))
+        name = "subtitled_3_t_clip_1.mp4"
+        videos._ensure_archive_object(str(tmp_path), name, f"project/{name}")
+        assert [key.split("/")[-1] for key in uploads] == clean_twin.archive_names(str(tmp_path), name)
+        uploads.clear()
+        (tmp_path / name).write_bytes(b"x")
+        videos._ensure_archive_object(str(tmp_path), name, f"project/{name}")
+        assert uploads == [f"project/{name}"]
 
     def test_an_upgrade_encodes_a_twin_r2_does_not_hold(self, monkeypatch):
         videos = pytest.importorskip("cloud.videos")

@@ -8,6 +8,7 @@ import {
   spring,
   interpolate,
 } from "remotion";
+import { inlineHookArtwork } from "../lib/artwork";
 import type { HookArtwork, HookConfig } from "../lib/types";
 import {
   notoSerifFontFace,
@@ -94,7 +95,9 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames, artwork }) => 
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   if (config.design) {
-    if (!artwork) return null;
+    if (!artwork || !inlineHookArtwork.test(artwork.src) ||
+        !Number.isFinite(artwork.width) || !Number.isFinite(artwork.height) ||
+        artwork.width <= 0 || artwork.height <= 0) return null;
     const y = config.position === "center"
       ? Math.floor((height - artwork.height) / 2)
       : Math.floor(height * (config.position === "bottom" ? 0.7 : 0.2));

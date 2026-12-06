@@ -117,6 +117,11 @@ ARG LOCAL_VOICE=0
 RUN if [ "$LOCAL_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
       -r /tmp/local-voice/requirements-local-voice.txt -c /tmp/local-voice/requirements-cpu.lock \
       && /opt/venv/bin/pip check; fi
+COPY requirements-obs-voice.txt /tmp/obs-voice/requirements.txt
+ARG OBS_VOICE=0
+RUN if [ "$OBS_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/obs-voice/requirements.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
 # Empty on CPU builds.
 COPY --from=osrender /out/ /usr/local/bin/
 ENV PATH="/opt/venv/bin:$PATH"

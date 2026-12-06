@@ -240,12 +240,15 @@ class TestYoutubeTitle:
         assert out.endswith("word")
 
 
-def test_post_status_only_answers_the_account_that_posted(monkeypatch):
-    monkeypatch.setattr(app_module, "_post_request_owners", {"req-1": "someone-else"})
+def test_post_status_only_answers_the_account_that_posted(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+    registry = app_module.operation_status
+    registry.save(tmp_path, registry.SOCIAL_POST, "req-1", {"user_id": "someone-else"})
 
     async def _owner(request):
-        return "me"
-    monkeypatch.setattr(app_module, "_owner_id", _owner)
+        return type("User", (), {"id": "me"})()
+    monkeypatch.setattr(app_module, "_user_from_request", _owner)
 
     async def _get(path):
         transport = httpx.ASGITransport(app=app_module.app)

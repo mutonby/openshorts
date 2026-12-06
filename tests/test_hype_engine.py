@@ -97,6 +97,32 @@ def test_windows_respect_the_recording_edges():
         assert 0 <= w["start"] and w["end"] <= 100 and w["end"] - w["start"] >= 30
 
 
+def test_long_recording_keeps_replay_peaks_and_rejects_flat_bins(monkeypatch):
+    from highlight_signals import replay_points
+
+    monkeypatch.setattr(he, "voice_features", lambda _: None)
+    entries = [{"start_time": t, "end_time": t + 20, "value": 0.1}
+               for t in range(0, 10_800, 25)]
+    entries[400]["value"] = 0.9
+    points = replay_points(entries, 10_800)
+    assert [point["time"] for point in points] == [10_010]
+    base = he.scan("vod", 10_800)
+    improved = he.scan("vod", 10_800, replay_points=points)
+    assert base["candidates"] == []
+    assert len(improved["candidates"]) == 1
+    best = improved["candidates"][0]
+    assert best["start"] <= 10_010 < best["end"] and best["signals"]["replay_interest"] == 0.8
+    assert replay_points(entries, 100, offset=9_950)[0]["time"] == 60
+
+
+def test_long_reaction_does_not_trim_its_peak_out_of_the_clip():
+    hype = np.zeros(300, dtype="float32")
+    hype[120:185] = np.linspace(1.0, 0.6, 65)
+    result = he.windows(hype, 300, max_secs=30, min_secs=20)
+    assert len(result) == 1
+    assert result[0]["start"] <= 120 < result[0]["end"]
+
+
 def test_fuse_rewards_agreement_over_either_alone():
     chat = np.zeros(300, dtype="float32")
     voice = np.zeros(300, dtype="float32")

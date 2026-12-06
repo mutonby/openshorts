@@ -147,7 +147,7 @@ Videos generated with OpenShorts AI Shorts — no camera, no studio, no actors:
 
 | | | |
 |:---:|:---:|:---:|
-| [![Biohacking for Investors](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/cdceec1b/actor.png)](https://openshorts.app/video/cdceec1b) | [![Secret Weapon for Devs](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/d3a80b6b/actor.png)](https://openshorts.app/video/d3a80b6b) | [![El Secreto de los Agentes de IA](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/8ab7de92/actor.png)](https://openshorts.app/video/8ab7de92) |
+| [![Biohacking for Investors](https://cdn.openshorts.app/gallery/videos/cdceec1b/actor.png)](https://openshorts.app/video/cdceec1b) | [![Secret Weapon for Devs](https://cdn.openshorts.app/gallery/videos/d3a80b6b/actor.png)](https://openshorts.app/video/d3a80b6b) | [![El Secreto de los Agentes de IA](https://cdn.openshorts.app/gallery/videos/8ab7de92/actor.png)](https://openshorts.app/video/8ab7de92) |
 | **Biohacking for Investors** · LOW COST | **Secret Weapon for Devs** · LOW COST | **El Secreto de los Agentes de IA** · PREMIUM |
 
 > Browse all videos at [openshorts.app/gallery](https://openshorts.app/gallery)
@@ -459,12 +459,13 @@ lives in [`examples/n8n/`](examples/n8n/).
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key |
 | `AWS_REGION` | AWS region (default: us-east-1) |
 | `AWS_S3_BUCKET` | Private bucket for clip backup |
-| `AWS_S3_PUBLIC_BUCKET` | Public bucket for gallery/avatars |
+| `AWS_S3_PUBLIC_BUCKET` | Public bucket for gallery/avatars. With the R2 media bucket configured (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BASE`) the galleries live there under `gallery/` instead |
 | `MAX_CONCURRENT_JOBS` | Concurrent processing limit (default: 5) |
 | `LLM_BASE_URL` | OpenAI-compatible server for the moment picker (Ollama, vLLM, LM Studio...). Set it and the Gemini key becomes optional |
 | `LLM_MODEL` | Model name on that server (default `llama3.1:8b`) |
 | `LLM_API_KEY` | Bearer token for that server, if it checks one |
-| `LLM_SCORE_BATCH` | Transcript windows per scoring call (default 3 local, 8 Gemini) |
+| `LLM_SCORE_BATCH` | Transcript windows per scoring call (default 3 local, 24 Gemini) |
+| `LLM_ROUTE_CLIPS` / `LLM_ROUTE_TITLES` / `LLM_ROUTE_TEXT` | `xai` tries xAI (`XAI_API_KEY`, `XAI_MODEL`) first for that stage's text calls, with Gemini answering anything it does not; default `gemini`. Spending guard: `XAI_BALANCE_FLOOR_USD` (+ `XAI_MANAGEMENT_KEY`, `XAI_TEAM_ID`), `XAI_MONTHLY_BUDGET_USD`, `XAI_DAILY_BUDGET_USD` |
 
 **Client-side (encrypted in localStorage):**
 | Key | Description |

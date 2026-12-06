@@ -140,7 +140,7 @@ def delete_keys(keys) -> int:
     return len(keys)
 
 
-def presigned_get(key, expires=3600, download_name=None) -> str:
+def presigned_get(key, expires=3600, download_name=None, *, use_public_base=True) -> str:
     """A URL a client can GET. Signed against the S3 endpoint by default; a plain
     URL on the bucket's custom domain when R2_PUBLIC_BASE is set.
 
@@ -150,12 +150,12 @@ def presigned_get(key, expires=3600, download_name=None) -> str:
     equivalent of ResponseContentDisposition, so a download keeps the object's
     own name, which is already the clip filename.
     """
-    base = settings.r2_public_base
+    base = settings.r2_public_base if use_public_base else None
     if base:
         return f"{base}/{quote(key, safe='/')}"
     params = {"Bucket": settings.r2_bucket, "Key": key}
     if download_name:
-        params["ResponseContentDisposition"] = f'attachment; filename="{download_name}"'
+        params["ResponseContentDisposition"] = f"attachment; filename*=UTF-8''{quote(download_name, safe='')}"
     return client().generate_presigned_url("get_object", Params=params, ExpiresIn=expires)
 
 

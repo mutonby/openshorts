@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, Trash2 } from 'lucide-react';
+import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, Trash2, Radio } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
 import CandidateReview from './components/CandidateReview';
+import DiscoveryPreview, { EarlyPreviewCard } from './components/DiscoveryPreview';
 import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
+import ClipCollections from './components/ClipCollections';
 import ProcessingAnimation from './components/ProcessingAnimation';
 import { clipProgress, lastJobError, FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from './lib/clipProgress';
-// import Gallery from './components/Gallery';
 import ThumbnailStudio from './components/ThumbnailStudio';
 import SaaShortsTab from './components/SaaShortsTab';
 import UGCGallery from './components/UGCGallery';
@@ -16,6 +17,7 @@ import ContentCalendar from './components/ContentCalendar';
 import DesktopPublishingTab from './components/DesktopPublishingTab';
 import LocalProviderSetup from './components/LocalProviderSetup';
 import LocalRetentionSettings from './components/LocalRetentionSettings';
+import LocalCaptionVocabulary from './components/LocalCaptionVocabulary';
 import SelfHostedAutomationTab from './components/SelfHostedAutomationTab';
 import LocalMarketplaceTab from './components/LocalMarketplaceTab';
 import LocalGenerationTab from './components/LocalGenerationTab';
@@ -23,6 +25,7 @@ import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
+import BillingNotice from './components/BillingNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import PlanChoiceModal from './components/PlanChoiceModal';
@@ -33,6 +36,7 @@ import LoginModal from './components/LoginModal';
 import TrialGate from './components/TrialGate';
 import AdvancedBanner from './components/AdvancedBanner';
 import HistoryTab from './components/HistoryTab';
+import LiveReplaysTab from './components/LiveReplaysTab';
 import DeleteProjectDialog from './components/DeleteProjectDialog';
 import AutopilotTab from './components/AutopilotTab';
 import ProfileMenu from './components/ProfileMenu';
@@ -43,11 +47,13 @@ import { SOCIAL_PLATFORMS } from './lib/socialPlatforms';
 import { track } from './lib/analytics';
 import { readConnectReturn, stripConnectReturn } from './lib/connectReturn';
 import { rememberTabAfterLogin } from './lib/tabAfterLogin';
-import { JobPollError, pollFailureAction } from './lib/jobPoll';
+import { JOB_POLL_TIMEOUT, JobPollError, pollFailureAction, waitForPoll } from './lib/jobPoll';
 import { captionStylePayload } from './lib/captionStyle';
+import { createProjectEdits, mergeProjectEdits } from './lib/projectEdits';
 
-// Enhanced "Encryption" using XOR + Base64 with a Salt
-// This is better than plain Base64 but still client-side.
+// Obfuscation, NOT encryption: XOR with a key compiled into the public bundle,
+// then Base64. It only keeps the keys from being readable at a glance in
+// localStorage; anything that can run script on this origin can reverse it.
 const SECRET_KEY = import.meta.env.VITE_ENCRYPTION_KEY || "OpenShorts-Static-Salt-Change-Me";
 const ENCRYPTION_PREFIX = "ENC:";
 
@@ -288,14 +294,29 @@ const readableError = (raw) => {
 // poll, which clears the saved session (see lib/jobPoll.js).
 const SESSION_MAX_AGE = 86400000; // 24 hours
 
-const pollJob = async (jobId, options) => {
-  const res = await apiFetch(`/api/status/${jobId}`, options);
+const pollJob = async (jobId, options = {}) => {
+  const timeout = AbortSignal.timeout(JOB_POLL_TIMEOUT);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const res = await apiFetch(`/api/status/${jobId}`, { ...options, signal });
   if (!res.ok) throw new JobPollError(res.status);
   return res.json();
 };
 
 function clipIndexAt(clip, position) {
   return Number.isInteger(clip.clip_index) ? clip.clip_index : position;
+}
+
+/** A state updater that keeps the current value when ``next`` has the same
+ * content, so polling the same job state does not re-render its subtree. */
+function keepIfSame(next) {
+  return (prev) => {
+    if (prev === next || prev == null || next == null) return next;
+    try {
+      return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+    } catch {
+      return next;
+    }
+  };
 }
 
 function App() {
@@ -318,6 +339,7 @@ function App() {
   const [firstVideoJob, setFirstVideoJob] = useState(false);
   // {position, ahead, eta_seconds} while the job waits in line, else null.
   const [queueInfo, setQueueInfo] = useState(null);
+  const [jobReconnecting, setJobReconnecting] = useState(false);
   // A free video far back in a saturated queue: the server says later
   // arrivals can still pass it (eta_is_minimum) and its minimum wait is long.
   // The first seconds of a new video are never this (it enters at the front
@@ -373,6 +395,9 @@ function App() {
   const localUploadPostConfigured = localMode && Boolean(
     uploadPostProvider?.fields?.find((field) => field.name === 'api_key')?.configured,
   );
+  const localPostizConfigured = localMode && Boolean(
+    localProviders.items.find((provider) => provider.id === 'postiz')?.configured,
+  );
   const localUploadProfile = uploadPostProvider?.fields?.find((field) => field.name === 'profile')?.value;
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
   // Post-generation social nudge: shown at the results peak until the user
@@ -394,6 +419,21 @@ function App() {
   const [jobId, setJobId] = useState(null);
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
   const [results, setResults] = useState(null);
+  const [transcriptIndexJob, setTranscriptIndexJob] = useState(null);
+  const [firstPreview, setFirstPreview] = useState(null);
+  const [openDiscoveryPreview, setOpenDiscoveryPreview] = useState(null);
+  const discoveryPreview = firstPreview?.jobId === jobId ? firstPreview : null;
+  const [firstExportLink, setFirstExportLink] = useState(null);
+  const [firstExportStatus, setFirstExportStatus] = useState(null);
+  const exportLink = firstExportLink?.parentId === jobId ? firstExportLink : null;
+  const earlyExport = exportLink && (firstExportStatus?.link === exportLink ? firstExportStatus : { status: 'queued' });
+  const syncFirstPreview = useCallback((data, id) => {
+    setFirstPreview(keepIfSame(data.first_preview ? { ...data.first_preview, jobId: id } : null));
+    if (data.first_export_id) {
+      setFirstExportLink((link) => link?.parentId === id && link.exportId === data.first_export_id
+        ? link : { parentId: id, exportId: data.first_export_id });
+    }
+  }, []);
   const [canPauseDiscovery, setCanPauseDiscovery] = useState(false);
   const [discoveryAction, setDiscoveryAction] = useState('');
   const [discoveryActionError, setDiscoveryActionError] = useState('');
@@ -431,6 +471,7 @@ function App() {
   // results panel can say "3/5" instead of an open-ended wait.
   const progress = useMemo(() => clipProgress(logs), [logs]);
   const clipsMaking = status === 'processing' && progress.total > 0;
+  const indexingTranscript = status === 'processing' && jobId && transcriptIndexJob === jobId;
   // Collapsed on phones: the log tail is the least useful thing on a 360px
   // screen and it was pushing the actual clips a full scroll down.
   const [logsVisible, setLogsVisible] = useState(() => {
@@ -481,35 +522,40 @@ function App() {
     setIsSyncedPlaying(false);
   };
 
-  // --- Project persistence (paid mode) ---
-  // Debounced sync of each clip's browser-only edit state (Remotion layers +
-  // current server file) to the backend, so a reopened project resumes intact.
-  const clipStateSync = useRef({ jobId: null, pending: {}, files: {}, timer: null });
+  const [projectSaveErrors, setProjectSaveErrors] = useState({});
+  const editedFiles = useRef({ jobId: null, files: {} });
+  const projectEdits = useMemo(() => createProjectEdits({
+    storage: localStorage,
+    storageKey: `${sessionKey}:pending-edits:`,
+    save: (id, clips, signal) => apiJson(`/api/projects/${encodeURIComponent(id)}/state`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clips }), signal,
+    }),
+    onError: (id, error) => setProjectSaveErrors((previous) => {
+      if (error) return { ...previous, [id]: error };
+      if (!previous[id]) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    }),
+  }), [sessionKey]);
   // Read by in-flight async chases to notice that the user moved on to another job.
   const jobIdRef = useRef(jobId);
   useEffect(() => { jobIdRef.current = jobId; }, [jobId]);
-
-  const flushClipState = () => {
-    const s = clipStateSync.current;
-    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-    const entries = Object.entries(s.pending);
-    if (!s.jobId || entries.length === 0) return;
-    const clips = entries.map(([i, v]) => ({
-      index: Number(i),
-      active_layers: v.activeLayers,
-      server_file: v.serverVideoFile,
-    }));
-    s.pending = {};
-    apiFetch(`/api/projects/${s.jobId}/state`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clips }),
-    }).catch(() => {});
-  };
+  useEffect(() => {
+    if (authLoading || (!localMode && !isManaged)) return undefined;
+    projectEdits.resume();
+    const retry = () => {
+      const current = jobIdRef.current;
+      if (current) { projectEdits.load(current); void projectEdits.flush(current, true); }
+    };
+    retry();
+    window.addEventListener('online', retry);
+    return () => { window.removeEventListener('online', retry); projectEdits.pause(); };
+  }, [authLoading, localMode, isManaged, projectEdits]);
 
   // One /api/history read, reduced to this job's clips.
   const fetchDurableMap = async () => {
-    const d = await apiJson('/api/history');
+    const d = await apiJson(`/api/history?job_id=${encodeURIComponent(jobId)}`);
     const map = {};
     for (const v of (d.videos || [])) {
       if (v.job_id === jobId && v.clip_index != null) map[v.clip_index] = { url: v.view_url, filename: v.filename };
@@ -625,26 +671,30 @@ function App() {
       else if (mounted[index] !== value) restoredCompletion.current = null;
     }
     if ((!isManaged && !localMode) || !jobId) return;
-    const s = clipStateSync.current;
-    if (s.jobId !== jobId) { s.pending = {}; s.files = {}; s.jobId = jobId; }
-    s.pending[index] = state;
+    const edit = { index, active_layers: state.activeLayers, server_file: state.serverVideoFile };
+    projectEdits.queue(jobId, edit);
+    setProjectState((previous) => mergeProjectEdits(previous, [edit]));
     // Cards report on mount too, so only an actual change of server file means an
     // edit just landed. The first report per clip is the mount, never a chase.
-    const files = s.files || (s.files = {});
+    if (editedFiles.current.jobId !== jobId) editedFiles.current = { jobId, files: {} };
+    const files = editedFiles.current.files;
     const file = state?.serverVideoFile;
     if (file && files[index] !== file) {
       const isMount = files[index] === undefined;
       files[index] = file;
       if (!isMount && isManaged) chaseDurableFile(index, file);
     }
-    if (s.timer) clearTimeout(s.timer);
-    s.timer = setTimeout(flushClipState, 2000);
   };
 
   // A recut replaced the clip's server file with a fresh render (burned layers
   // reset), so update the results, the reopened-project state and the synced
   // per-clip edit state, and let the ResultCard remount from the new file.
   const handleClipRerendered = (index, data) => {
+    // A recut keeps running after its editor closes: if another project is open
+    // by the time it answers, its file belongs to that other job, never to the
+    // clip with the same index here.
+    const forJob = /^\/videos\/([^/]+)\//.exec(data?.new_video_url || '')?.[1];
+    if (forJob && decodeURIComponent(forJob) !== jobIdRef.current) return;
     const newFile = (data.new_video_url || '').split('/').pop();
     setResults((prev) => {
       const position = prev?.clips?.findIndex((clip, i) => clipIndexAt(clip, i) === index);
@@ -719,12 +769,15 @@ function App() {
   // Reopen an archived project from the History tab: the backend re-downloads
   // its files from R2 into the server's working dir and returns the full state.
   const restoreProject = async (projectJobId) => {
+    if (jobId && jobId !== projectJobId) void projectEdits.flush(jobId);
+    projectEdits.load(projectJobId);
+    await projectEdits.flush(projectJobId, true);
     const data = await apiJson(`/api/projects/${projectJobId}/restore`, { method: 'POST' });
-    flushClipState();
-    setProjectState(data.project_state || null);
+    setProjectState(mergeProjectEdits(data.project_state || null, projectEdits.pending(projectJobId)));
     setNoSource(true);
     setJobId(data.job_id);
     setResults(data.result || null);
+    syncFirstPreview(data, data.job_id);
     setLogs(['♻️ Project restored from your library.']);
     setLogTimes([Date.now() / 1000]);
     setProcessingMedia(null);
@@ -745,16 +798,22 @@ function App() {
     const clips = results?.clips || [];
     const total = clips.length;
     if (!total) return;
+    const forJob = jobId;
     setBulkSub({ running: true, current: 0, total, errors: 0 });
     let errors = 0;
     for (let i = 0; i < total; i++) {
+      // Another project opened meanwhile: stop, and leave its screen alone.
+      if (jobIdRef.current !== forJob) {
+        setBulkSub({ running: false, current: i, total, errors });
+        return;
+      }
       setBulkSub({ running: true, current: i + 1, total, errors });
       try {
         const res = await apiFetch('/api/subtitle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            job_id: jobId,
+            job_id: forJob,
             clip_index: clipIndexAt(clips[i], i),
             ...captionStylePayload(options),
             // Chain from the clip's current server file (its video_url basename).
@@ -770,8 +829,8 @@ function App() {
     refreshMe();
     // Refresh results so each ResultCard picks up its new subtitled video_url.
     try {
-      const data = await pollJob(jobId);
-      if (data.result) setResults(data.result);
+      const data = await pollJob(forJob);
+      if (data.result && jobIdRef.current === forJob) setResults(data.result);
     } catch { /* keep current results */ }
   };
 
@@ -811,7 +870,7 @@ function App() {
         return;
       }
       if (session.jobId && session.status && session.status !== 'idle') {
-        const restoredStatus = session.status === 'review' ? 'processing'
+        const restoredStatus = ['review', 'paused'].includes(session.status) ? 'processing'
           : session.status === 'completed' ? 'complete' : session.status;
         const restoredResults = session.results || null;
         if (restoredStatus === 'complete') {
@@ -825,7 +884,9 @@ function App() {
         if (session.processingMedia) setProcessingMedia(session.processingMedia);
         else if (!session.noSource) setProcessingMedia({ type: 'server', payload: `/api/source/${session.jobId}` });
         if (session.noSource) setNoSource(true);
-        if (session.projectState) setProjectState(session.projectState);
+        const pendingEdits = projectEdits.pending(session.jobId);
+        setProjectState(mergeProjectEdits(session.projectState || null, pendingEdits));
+        if (pendingEdits.length) void projectEdits.flush(session.jobId);
         if (session.activeTab) setActiveTab(session.activeTab);
         setStatus(restoredStatus);
         setSessionRecovered(true);
@@ -848,6 +909,7 @@ function App() {
       if (controller.signal.aborted || restoredCompletion.current !== restored) return;
       if (data.status === 'completed' && Array.isArray(data.result?.clips)) {
         setResults((current) => current === restored.results ? data.result : current);
+        syncFirstPreview(data, jobId);
       }
     }).catch(() => {
       // An expired server copy may still have playable clips in the library.
@@ -855,7 +917,7 @@ function App() {
       if (!controller.signal.aborted && restoredCompletion.current === restored) restoredCompletion.current = null;
     });
     return () => controller.abort();
-  }, [authLoading, billingEnabled, isSignedIn, jobId, status]);
+  }, [authLoading, billingEnabled, isSignedIn, jobId, status, syncFirstPreview]);
 
   // Session Recovery: Save state changes
   useEffect(() => {
@@ -887,31 +949,32 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, status, results, activeTab, noSource, projectState, sessionKey]);
 
+  // A key cleared in Settings is removed from storage too: it used to stay
+  // there, come back on the next load and keep being sent. The keys are read
+  // from storage synchronously on the first render, so an empty value here is
+  // always the user's own choice.
   useEffect(() => {
-    // Encrypt Gemini Key too for consistency if desired, but user asked specifically about Social integration not saving well.
-    // For now keeping gemini plain for compatibility unless requested.
+    // Gemini stays plain for compatibility with existing installs.
     if (apiKey) localStorage.setItem('gemini_key', apiKey);
+    else localStorage.removeItem('gemini_key');
   }, [apiKey]);
 
   useEffect(() => {
-    if (uploadPostKey) {
-      localStorage.setItem('uploadPostKey_v3', encrypt(uploadPostKey));
-    }
+    if (uploadPostKey) localStorage.setItem('uploadPostKey_v3', encrypt(uploadPostKey));
+    else localStorage.removeItem('uploadPostKey_v3');
     if (uploadUserId) {
       localStorage.setItem('uploadUserId', uploadUserId);
     }
   }, [uploadPostKey, uploadUserId]);
 
   useEffect(() => {
-    if (elevenLabsKey) {
-      localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
-    }
+    if (elevenLabsKey) localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
+    else localStorage.removeItem('elevenLabsKey_v1');
   }, [elevenLabsKey]);
 
   useEffect(() => {
-    if (falKey) {
-      localStorage.setItem('falKey_v1', encrypt(falKey));
-    }
+    if (falKey) localStorage.setItem('falKey_v1', encrypt(falKey));
+    else localStorage.removeItem('falKey_v1');
   }, [falKey]);
 
   const refreshLocalProviders = useCallback(async (updatedProvider) => {
@@ -985,14 +1048,14 @@ function App() {
   useEffect(() => {
     let timer;
     let stopped = false;
-    let failures = 0;
+    const controller = new AbortController();
     // One poll at a time (the next is scheduled when this one answers, so a
     // slow server never gets a pile of them), and at the pace the job needs:
     // every 2 s while it renders, 5 s while it waits in the queue, 15 s in a
     // tab nobody is looking at.
     let nextDelay = 2000;
     let inFlight = false;
-    const stop = () => { stopped = true; clearTimeout(timer); };
+    const stop = () => { stopped = true; clearTimeout(timer); controller.abort(); };
     const schedule = () => {
       if (stopped) return;
       const delay = (typeof document !== 'undefined' && document.hidden) ? 15000 : nextDelay;
@@ -1008,22 +1071,26 @@ function App() {
         if (stopped || inFlight) return;
         inFlight = true;
         try {
-          const data = await pollJob(jobId);
+          const data = await pollJob(jobId, { signal: controller.signal });
           if (stopped) return;
-          failures = 0;
+          setJobReconnecting(false);
 
           // Update results if available (real-time)
+          // The same content keeps the same object: a new one every 2 s
+          // re-rendered every result card and the log view for nothing.
           if (data.result) {
-            setResults(data.result);
+            setResults(keepIfSame(data.result));
           }
 
+          syncFirstPreview(data, jobId);
+          setTranscriptIndexJob(data.operation === 'index_transcript' ? jobId : null);
           setCanPauseDiscovery(data.can_pause === true);
-          if (data.partial) setPartialJob(data.partial);
-          setQueueInfo(data.status === 'queued' && data.queue ? data.queue : null);
+          if (data.partial) setPartialJob(keepIfSame(data.partial));
+          setQueueInfo(keepIfSame(data.status === 'queued' && data.queue ? data.queue : null));
           nextDelay = data.status === 'queued' ? 5000 : 2000;
           if (data.logs) {
-            setLogs(data.logs);
-            setLogTimes(data.log_times || []);
+            setLogs(keepIfSame(data.logs));
+            setLogTimes(keepIfSame(data.log_times || []));
           }
 
           if (data.status === 'completed') {
@@ -1046,9 +1113,7 @@ function App() {
           }
         } catch (e) {
           if (stopped) return;
-          console.error("Polling error", e);
-          failures += 1;
-          if (pollFailureAction(e, failures) === 'gone') {
+          if (pollFailureAction(e) === 'gone') {
             stop();
             // Back to idle (which drops the saved session) and on to History,
             // where a finished job's clips are kept.
@@ -1056,6 +1121,9 @@ function App() {
             setSessionRecovered(false);
             setJobGone(true);
             if (historyAvailableRef.current) setActiveTab('history');
+          } else {
+            setJobReconnecting(true);
+            nextDelay = 5000;
           }
         }
         inFlight = false;
@@ -1069,7 +1137,32 @@ function App() {
       stop();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [status, jobId, refreshMe]);
+  }, [status, jobId, refreshMe, syncFirstPreview]);
+
+  // An approved export keeps running after the parent finishes or pauses discovery.
+  useEffect(() => {
+    if (!exportLink) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const observe = async () => {
+      while (!signal.aborted) {
+        try {
+          const data = await pollJob(exportLink.exportId, { signal, cache: 'no-store' });
+          if (signal.aborted) return;
+          setFirstExportStatus({ link: exportLink, status: data.status, result: data.result });
+          if (data.status === 'completed' || data.status === 'failed') return;
+        } catch (error) {
+          if (signal.aborted) return;
+          const gone = pollFailureAction(error) === 'gone';
+          setFirstExportStatus({ link: exportLink, status: gone ? 'failed' : 'reconnecting' });
+          if (gone) return;
+        }
+        try { await waitForPoll(document.hidden ? 15000 : 2000, signal); } catch { return; }
+      }
+    };
+    void observe();
+    return () => controller.abort();
+  }, [exportLink]);
 
 
   // silent: background auto-fetch — never alert(), just log. Managed users need
@@ -1168,13 +1261,14 @@ function App() {
   // dropped so a reload does not keep forcing the tab.
   const [autopilotConnected, setAutopilotConnected] = useState(null); // connect outcome, see lib/connectReturn.js
   useEffect(() => {
-    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
+    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts', 'live-replays'];
     const apply = () => {
       const hash = window.location.hash || '';
       if (!hash.startsWith('#app?')) return;
       const params = new URLSearchParams(hash.slice(5));
       const tab = params.get('tab');
       if (!tab || !DEEP_LINK_TABS.includes(tab)) return;  // e.g. #app?tutorial=1
+      if (tab === 'live-replays' && billingEnabled) return;
       setActiveTab(tab);
       // The connect outcome rides in the query string, not in the hash
       // (lib/connectReturn.js): a cancel also comes back with connected=1.
@@ -1188,7 +1282,7 @@ function App() {
     apply();
     window.addEventListener('hashchange', apply);
     return () => window.removeEventListener('hashchange', apply);
-  }, []);
+  }, [billingEnabled]);
 
   // Signed out on a tab that needs a session (the clips-ready email links to
   // #app?tab=history): remember it, so the sign-in comes back here instead of
@@ -1327,6 +1421,10 @@ function App() {
     // Past every gate, so this request is really running: nothing left to resume.
     restoredCompletion.current = null;
     clearPendingJob();
+    // The previous job's id must go with it: the status poll restarts on
+    // 'processing' + jobId, and would otherwise poll the old job (showing its
+    // clips again, or resetting the screen on its 404) until this one's id arrives.
+    setJobId(null);
     setStatus('processing');
     setJobError('');
     setLogs(["Starting process..."]);
@@ -1354,12 +1452,20 @@ function App() {
         target_clips: data.targetClips || null,
         clip_min_seconds: data.clipMinSeconds || null,
         clip_max_seconds: data.clipMaxSeconds || null,
+        moment_brief: data.momentBrief || null,
+        content_type: data.contentType || null,
+        visual_discovery: data.visualDiscovery ? 'true' : null,
+        export_detail: data.exportDetail ? 'true' : null,
+        export_resolution: data.exportResolution || null,
         // Sent explicitly both ways: absent means off for raw API callers,
         // but the dashboard always states the user's choice.
         auto_hook: data.autoHook ? '1' : '0',
         auto_hook_style: data.autoHook ? (data.autoHookStyle || 'pill') : null,
         auto_hook_design: data.autoHook ? data.autoHookDesign ?? null : null,
         captions: typeof data.captions === 'boolean' ? String(data.captions) : null,
+        caption_preset: data.captionPreset || null,
+        caption_accent: data.captionAccent || null,
+        color_filter: data.colorFilter || null,
         endcard_settings: JSON.stringify(data.endcard || null),
         intro_id: data.introId || null,
         framing_method: data.framingMethod || null,
@@ -1518,7 +1624,9 @@ function App() {
           reapply_captions: true,
         }),
       });
-      const updated = await pollJob(jobId);
+      const forJob = jobId;
+      const updated = await pollJob(forJob);
+      if (jobIdRef.current !== forJob) return;  // another project is open now
       setResults(updated.result);
       setStatus(updated.status === 'completed' ? 'complete' : 'error');
     } catch (error) {
@@ -1528,14 +1636,40 @@ function App() {
     }
   };
 
-  const handleApproveCandidates = async (candidateIds) => {
+  const handleApproveCandidates = async (candidateIds, candidateRevisions) => {
     await apiJson(`/api/jobs/${jobId}/render-candidates`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(apiKey ? { 'X-Gemini-Key': apiKey } : {}) },
-      body: JSON.stringify({ candidate_ids: candidateIds }),
+      body: JSON.stringify({ candidate_ids: candidateIds, candidate_revisions: candidateRevisions }),
     });
     setProcessingMedia({ type: 'server', payload: `/api/source/${jobId}` });
+    setFirstPreview(null);
+    setTranscriptIndexJob(null);
     setResults(null);
+    setStatus('processing');
+  };
+
+  const handleApproveEarlyPreview = async () => {
+    const data = await apiJson(`/api/jobs/${jobId}/render-first-preview`, {
+      method: 'POST',
+      headers: apiKey ? { 'X-Gemini-Key': apiKey } : {},
+    });
+    if (jobIdRef.current !== jobId) return;
+    setFirstExportLink({ parentId: jobId, exportId: data.job_id });
+    setOpenDiscoveryPreview(null);
+  };
+
+  const handleIndexTranscript = async () => {
+    const response = await apiJson(`/api/jobs/${jobId}/index-transcript`, { method: 'POST' });
+    if (response.status === 'review') {
+      const latest = await pollJob(jobId);
+      setResults(latest.result);
+      return;
+    }
+    setProcessingMedia(null);
+    setTranscriptIndexJob(jobId);
+    setLogs(['Queued the remaining source audio for transcription.']);
+    setLogTimes([]);
     setStatus('processing');
   };
 
@@ -1565,7 +1699,7 @@ function App() {
     setJobGone(false);
     // Flush any pending edit-state sync before dropping the project: the clips
     // themselves are already archived to R2 as they were edited.
-    flushClipState();
+    if (jobId) void projectEdits.flush(jobId);
     setStatus('idle');
     setJobId(null);
     setResults(null);
@@ -1586,10 +1720,31 @@ function App() {
 
   const handleProjectDeleted = (deletedJobId) => {
     setDeleteTarget(null);
+    projectEdits.discard(deletedJobId);
+    if (firstExportLink?.exportId === deletedJobId) {
+      setFirstExportLink(null);
+      setFirstPreview((preview) => preview?.jobId === firstExportLink.parentId ? { ...preview, can_export: false } : preview);
+    }
     if (deletedJobId !== jobIdRef.current) return;
-    clearTimeout(clipStateSync.current.timer);
-    clipStateSync.current = { jobId: null, pending: {}, files: {}, timer: null };
     handleReset();
+  };
+
+  const handleOpenObsReplay = async (id) => {
+    await apiJson(`/api/local/obs-replays/${id}/review`, { method: 'POST' });
+    const data = await pollJob(id);
+    if (data.status === 'completed') {
+      await restoreProject(id);
+      return;
+    }
+    handleReset();
+    setJobId(id);
+    setResults(data.result || null);
+    setLogs(data.logs || []);
+    setLogTimes(data.log_times || []);
+    setProcessingMedia({ type: 'server', payload: `/api/source/${id}` });
+    setQualityGate(null);
+    setStatus(data.status === 'review' ? 'review' : 'processing');
+    setActiveTab('dashboard');
   };
 
   // --- UI Components ---
@@ -1601,6 +1756,7 @@ function App() {
     { id: 'dashboard', ord: '01', icon: LayoutDashboard, label: 'Clip Generator', short: 'clips', primary: true },
     // Cloud only: it runs on the managed pipeline and the Upload-Post connection.
     ...(billingEnabled ? [{ id: 'autopilot', ord: '02', icon: Rocket, label: 'Autopilot', short: 'autopilot', isNew: true }] : []),
+    ...(localMode ? [{ id: 'live-replays', icon: Radio, label: 'Live Replays', short: 'live' }] : []),
     ...(localMode ? [{ id: 'automation', icon: Rocket, label: 'Automation', short: 'automation' }] : []),
     { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: !localMode, primary: true },
     { id: 'ai-agent', ord: '04', icon: Bot, label: 'AI Agent', short: 'agent', byok: true },
@@ -1784,7 +1940,7 @@ function App() {
     const tabs = navItems.filter((n) => n.primary);
     const moreActive = !tabs.some((t) => t.id === activeTab);
     return (
-      <nav className="md:hidden shrink-0 border-t border-rule bg-paper2/95 backdrop-blur-sm safe-bottom">
+      <nav className="md:hidden shrink-0 border-t border-rule bg-paper2 safe-bottom">
         <div className="flex items-stretch">
           {tabs.map((item) => {
             const NavIcon = item.icon;
@@ -1817,6 +1973,11 @@ function App() {
       </nav>
     );
   };
+
+  const earlyPreviewCard = (discoveryPreview || earlyExport) ? (
+    <EarlyPreviewCard preview={discoveryPreview} earlyExport={earlyExport} discovering={canPauseDiscovery}
+      onPreview={() => setOpenDiscoveryPreview(discoveryPreview)} />
+  ) : null;
 
   return (
     /* h-dvh where supported: on mobile Safari/Chrome `100vh` is the tallest the
@@ -1901,6 +2062,9 @@ function App() {
             )}
           </div>
         </header>
+
+        {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
+        {billingEnabled && isSignedIn && <BillingNotice />}
 
         {keysMissing && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">
@@ -1989,6 +2153,7 @@ function App() {
               {localMode && <LocalProviderSetup providers={localProviders.items} loading={localProviders.loading}
                 error={localProviders.error} onRefresh={refreshLocalProviders} />}
               {localMode && <LocalRetentionSettings onChange={setLocalRetention} />}
+              {localMode && <LocalCaptionVocabulary />}
               {isManaged ? (
                 <div className="card p-6 mb-2">
                   <div className="flex items-center justify-between mb-3">
@@ -2407,6 +2572,8 @@ function App() {
               onSettings={() => goToTab('settings')} />
           )}
 
+          {localMode && activeTab === 'live-replays' && <LiveReplaysTab onOpenReplay={handleOpenObsReplay} />}
+
           {localMode && activeTab === 'automation' && (
             <SelfHostedAutomationTab canPublish={Boolean(uploadPostProvider?.configured)} publishProfile={localUploadProfile}
               onOpenProject={restoreProject} onSettings={() => goToTab('settings')} />
@@ -2420,6 +2587,7 @@ function App() {
               uploadPostKey={uploadPostKey}
               uploadUserId={uploadUserId}
               managed={isManaged}
+              onSettings={() => goToTab('settings')}
               onCreateClips={(sessionId) => {
                 setActiveTab('dashboard');
                 // The Studio source is the user's own upload, published to their
@@ -2428,11 +2596,6 @@ function App() {
               }}
             />
           )}
-
-          {/* View: Gallery */}
-          {/* {activeTab === 'gallery' && (
-            <Gallery />
-          )} */}
 
           {/* View: Dashboard (Idle) */}
           {activeTab === 'dashboard' && status === 'idle' && (
@@ -2470,18 +2633,21 @@ function App() {
           )}
 
           {activeTab === 'dashboard' && status === 'review' && (
-            <CandidateReview key={jobId} jobId={jobId} results={results} onApprove={handleApproveCandidates} />
+            <CandidateReview key={jobId} jobId={jobId} results={results}
+                onReviewChange={setResults} onApprove={handleApproveCandidates} onIndexTranscript={handleIndexTranscript}
+                earlyPreview={earlyPreviewCard} onBackToReplays={() => goToTab('live-replays')} />
           )}
 
           {activeTab === 'dashboard' && status === 'paused' && (
             <section className="p-4 sm:p-6">
               <div className="card p-4 max-w-lg">
                 <h2 className="text-ink font-medium">Discovery paused</h2>
-                <p className="text-sm text-muted mt-2">Resume from the audio, transcript, and analysis saved so far.</p>
+                <p className="text-sm text-muted mt-2">{logs.findLast((line) => line.startsWith('The audio connection was interrupted.')) || 'Resume from the audio, transcript, and analysis saved so far.'}</p>
                 {discoveryActionError && <p className="text-xs text-danger mt-2" role="alert">{discoveryActionError}</p>}
                 <button className="btn-primary mt-3" type="button" disabled={!!discoveryAction}
                     onClick={() => setDiscoveryRunning(true)}>Resume discovery</button>
               </div>
+              {earlyPreviewCard && <div className="max-w-lg mt-4">{earlyPreviewCard}</div>}
             </section>
           )}
 
@@ -2512,7 +2678,10 @@ function App() {
                 {status === 'processing' && (
                   <p role="status" className="flex items-center gap-2 mb-4 text-sm text-ink2">
                     <Loader2 size={16} className="animate-spin text-brass shrink-0" aria-hidden="true" />
-                    <span>{queueInfo ? 'In queue' : !jobId && processingMedia?.type === 'file' ? 'Uploading source' : progress.stage}</span>
+                    <span>{jobId && jobReconnecting ? 'Reconnecting to the job' : queueInfo ? 'In queue' : !jobId && processingMedia?.type === 'file' ? 'Uploading source' : progress.stage}</span>
+                    {jobId && !jobReconnecting && !queueInfo && progress.transfer && (
+                      <span className="text-xs text-muted">{progress.transfer}</span>
+                    )}
                   </p>
                 )}
                 {results?.validation_issues?.length > 0 && (
@@ -2647,7 +2816,9 @@ function App() {
                     "schedule week" pill under the title on a phone. */}
                 <div className="mb-4 sm:mb-6 shrink-0 space-y-3">
                   <h2 className="font-display lowercase text-lg sm:text-xl text-ink flex flex-wrap items-center gap-2">
-                    <span className="mr-auto">Rendered clips</span>
+                    <span className="mr-auto">{indexingTranscript ? 'Source transcript'
+                      : status === 'processing' && discoveryPreview && earlyExport?.status !== 'completed'
+                        ? 'Candidate preview' : 'Rendered clips'}</span>
                     {clipsMaking ? (
                       <span className="readout bg-paper3 px-2.5 py-1 rounded-full text-brass">
                         {progress.ready}/{progress.total} Clips
@@ -2842,7 +3013,19 @@ function App() {
                   </div>
                 )}
 
+                {projectSaveErrors[jobId] && (
+                  <div className="flex items-center gap-3 p-2 text-sm text-warn" role="status">
+                    <span>{projectSaveErrors[jobId]}</span>
+                    <button type="button" className="btn-quiet" onClick={() => projectEdits.flush(jobId, true)}>
+                      retry save
+                    </button>
+                  </div>
+                )}
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
+                  {earlyPreviewCard && <div className="mb-3">{earlyPreviewCard}</div>}
+                  {status === 'complete' && jobId && results?.clips?.length >= 3 && (
+                    <ClipCollections jobId={jobId} clips={results.clips} geminiApiKey={apiKey} localMode={localMode} />
+                  )}
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
                       {rankedClips.map(({ clip, index: i }) => (
@@ -2861,6 +3044,7 @@ function App() {
                           durable={durableClips[i]}
                           uploadPostKey={uploadPostKey}
                           providerConfigured={localUploadPostConfigured}
+                          postizConfigured={localPostizConfigured}
                           uploadUserId={uploadUserId}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
@@ -2876,11 +3060,11 @@ function App() {
                       ))}
                     </div>
                   ) : (
-                    status === 'processing' ? (
+                    status === 'processing' && !earlyPreviewCard ? (
                       <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-muted space-y-3 text-center px-4">
                         <Loader2 size={28} className="animate-spin text-brass" />
                         <p className="text-sm lowercase">
-                          Waiting for the first clip
+                          {indexingTranscript ? 'Review will reopen when transcription finishes' : 'Waiting for the first clip'}
                         </p>
                       </div>
                     ) : results?.no_highlights ? (
@@ -3041,9 +3225,17 @@ function App() {
           jobId={jobId}
           clipIndex={reframingClip}
           clipTitle={reframingClipData.video_title_for_youtube_short || ''}
+          showLayoutPresets={localMode}
           onClose={() => setReframingClip(null)}
           onReframed={handleClipRerendered}
         />
+      )}
+      {openDiscoveryPreview?.jobId === jobId && (
+        <Modal isOpen onClose={() => setOpenDiscoveryPreview(null)} size="lg" title="Early candidate preview">
+          <DiscoveryPreview key={jobId} preview={openDiscoveryPreview} retry={earlyExport?.status === 'failed'}
+            onExport={openDiscoveryPreview.can_export && (!earlyExport || earlyExport.status === 'failed')
+              ? handleApproveEarlyPreview : undefined} />
+        </Modal>
       )}
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} queued={typeof peekPendingJob()?.data?.payload === 'string'} />}
       {showSurvey && <OnboardingSurvey onDone={() => setSurveyDone(true)} />}

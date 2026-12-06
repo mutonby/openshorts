@@ -39,7 +39,7 @@ def test_a_session_passes_through(monkeypatch):
 def test_billing_endpoints_are_session_only():
     billing = pytest.importorskip("cloud.billing")
     cancellation = pytest.importorskip("cloud.cancellation")
-    for fn in (billing.end_trial, billing.create_portal, billing.list_invoices,
+    for fn in (billing.create_checkout, billing.end_trial, billing.create_portal, billing.list_invoices,
                cancellation.retention_offer, cancellation.accept_retention_offer,
                cancellation.resume_subscription, cancellation.cancel_subscription):
         src = inspect.getsource(fn)

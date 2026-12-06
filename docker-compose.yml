@@ -4,6 +4,8 @@ services:
     container_name: openshorts-backend
     ports:
       - "${OPENSHORTS_BIND_IP:-127.0.0.1}:8000:8000"
+    environment:
+      - RENDER_SERVICE_TOKEN=${RENDER_SERVICE_TOKEN:-}
     volumes:
       - .:/app
       - /app/__pycache__
@@ -37,6 +39,7 @@ services:
       - REMOTION_BUNDLE_PATH=/app/remotion
       - OUTPUT_DIR=/output
       - PORT=3100
+      - RENDER_SERVICE_TOKEN=${RENDER_SERVICE_TOKEN:-}
     restart: unless-stopped
     depends_on:
       - backend

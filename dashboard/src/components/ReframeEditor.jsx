@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { X, Loader2, Crosshair, RotateCcw, AlertCircle, Play, Pause, Columns2 } from 'lucide-react';
+import { Loader2, RotateCcw, AlertCircle, Play, Pause, Columns2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
+import Modal from './ui/Modal';
+import LayoutPresetEditor from './LayoutPresetEditor';
 
 // Manual reframing: the automatic crop is right most of the time and grossly
 // wrong occasionally, and until now there was no way to say "frame it here".
@@ -27,13 +29,15 @@ export default function ReframeEditor(props) {
     return <ReframeSession key={`${props.jobId}:${props.clipIndex}`} {...props} />;
 }
 
-function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
+function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed, showLayoutPresets }) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [data, setData] = useState(null);
     const [overrides, setOverrides] = useState({});   // idx -> number | {top,bottom}
     const [playing, setPlaying] = useState(null);     // scene index being played
     const [saving, setSaving] = useState(false);
+    const [mode, setMode] = useState('scenes');
+    const [panelLayout, setPanelLayout] = useState(null);
     const active = useRef(false);
 
     useEffect(() => {
@@ -44,6 +48,10 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
                 const res = await apiJson(`/api/clip/${jobId}/${clipIndex}/scenes`);
                 if (!alive) return;
                 setData(res);
+                if (showLayoutPresets && res.panel_layout) {
+                    setPanelLayout(res.panel_layout);
+                    setMode('panels');
+                }
                 // Start from what is already applied. A re-render rebuilds
                 // from source with only what it receives, so opening blank
                 // would quietly discard every earlier adjustment on the next
@@ -59,7 +67,7 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
             }
         })();
         return () => { alive = false; active.current = false; };
-    }, [jobId, clipIndex]);
+    }, [jobId, clipIndex, showLayoutPresets]);
 
     const half = (data?.crop_width_fraction ?? 0.5) / 2;
     const clamp = useCallback((v) => Math.min(1 - half, Math.max(half, v)), [half]);
@@ -116,57 +124,80 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
 
     const adjusted = Object.keys(overrides).length;
 
-    const handleSave = async () => {
-        if (!adjusted || saving) return;
+    const saveFraming = async (edits) => {
+        if (saving) return;
         setSaving(true);
         setError(null);
         try {
-            const payload = Object.fromEntries(Object.entries(overrides).map(([k, v]) => [
-                String(k),
-                typeof v === 'object'
-                    ? { top: { x: Number(v.top.x.toFixed(4)), y: Number(v.top.y.toFixed(4)) },
-                        bottom: { x: Number(v.bottom.x.toFixed(4)), y: Number(v.bottom.y.toFixed(4)) } }
-                    : Number(v.toFixed(4)),
-            ]));
             const res = await apiJson('/api/clip/reframe', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ job_id: jobId, clip_index: clipIndex, crop_overrides: payload }),
+                body: JSON.stringify({ job_id: jobId, clip_index: clipIndex, ...edits }),
             });
             if (!active.current) return;
             if (onReframed) onReframed(clipIndex, res);
             onClose();
         } catch (e) {
-            if (active.current) setError(e?.message || 'The re-render failed.');
+            if (active.current) setError(e.detail || 'The re-render failed.');
         } finally {
             if (active.current) setSaving(false);
         }
     };
 
-    return (
-        /* Bottom sheet on a phone, centred dialog from sm — same shape as the
-           shared Modal so the app has one overlay idiom, not two. */
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-end sm:items-center justify-center p-0 sm:p-4">
-            <div className="card w-full max-w-3xl max-h-[92vh] sm:max-h-[90vh] flex flex-col rounded-b-none sm:rounded-card animate-sheet-up sm:animate-none">
-                <div className="flex items-center justify-between p-4 border-b border-rule">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                        <Crosshair size={18} className="text-brass shrink-0" />
-                        <div className="min-w-0">
-                            <h2 className="text-base font-medium text-ink lowercase truncate">reframing</h2>
-                            {clipTitle && <p className="text-xs text-muted truncate">{clipTitle}</p>}
-                        </div>
-                    </div>
-                    <button onClick={onClose} className="p-1.5 hover:bg-paper3 rounded-input transition-colors">
-                        <X size={18} className="text-muted" />
-                    </button>
-                </div>
+    const panels = mode === 'panels';
+    const handleSave = () => {
+        if (panels) return saveFraming({ panel_layout: panelLayout });
+        const payload = Object.fromEntries(Object.entries(overrides).map(([k, v]) => [
+            String(k),
+            typeof v === 'object'
+                ? { top: { x: Number(v.top.x.toFixed(4)), y: Number(v.top.y.toFixed(4)) },
+                    bottom: { x: Number(v.bottom.x.toFixed(4)), y: Number(v.bottom.y.toFixed(4)) } }
+                : Number(v.toFixed(4)),
+        ]));
+        return saveFraming({ crop_overrides: payload });
+    };
 
-                <div className="flex-1 overflow-y-auto overscroll-contain custom-scrollbar p-4 space-y-5">
-                    <p className="text-xs text-muted leading-relaxed">
+    return (
+        <Modal isOpen onClose={onClose} size="xl" title="reframing" footer={
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <span className="text-xs text-muted">
+                        {panels ? 'Applies to the whole clip.' : adjusted === 0
+                            ? 'nothing adjusted yet'
+                            : `${adjusted} scene${adjusted > 1 ? 's' : ''} reframed by hand`}
+                    </span>
+                    <div className="flex items-center gap-2 [&>button]:flex-1 sm:[&>button]:flex-none">
+                        <button onClick={onClose} className="btn-quiet py-2 px-4 text-sm">cancel</button>
+                        <button
+                            onClick={handleSave}
+                            disabled={saving || (panels ? !panelLayout : !adjusted)}
+                            className="btn-primary py-2 px-4 text-sm disabled:opacity-40"
+                        >
+                            {saving ? <Loader2 size={16} className="animate-spin" /> : null}
+                            {saving ? 're-rendering…' : panels ? 'Apply layout' : 'apply reframing'}
+                        </button>
+                    </div>
+                </div>
+        }>
+            <div className="space-y-5">
+                {clipTitle && <p className="text-xs text-muted">{clipTitle}</p>}
+                {data && showLayoutPresets && (
+                    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Framing mode">
+                        {[['scenes', 'Scene crops'], ['panels', 'Layout presets']].map(([id, label]) => (
+                            <button key={id} type="button" disabled={saving} aria-pressed={mode === id}
+                                className={mode === id ? 'btn-ghost py-2 px-4 text-sm border-brass' : 'btn-quiet text-sm'}
+                                onClick={() => setMode(id)}>{label}</button>
+                        ))}
+                        {panels && data.panel_layout && <button type="button" disabled={saving}
+                            className="btn-quiet text-xs sm:ml-auto" onClick={() => saveFraming({ panel_layout: null })}>
+                            Remove panel layout
+                        </button>}
+                    </div>
+                )}
+                {!panels && <p className="text-xs text-muted leading-relaxed">
                         Play a scene to hear who is talking, then drag the rectangle over
                         the person you want. Each scene is one camera. Scenes you leave
                         alone keep the automatic camera.
-                    </p>
+                    </p>}
 
                     {loading && (
                         <div className="flex items-center gap-2 text-sm text-muted py-8 justify-center">
@@ -182,7 +213,9 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
                         </div>
                     )}
 
-                    {data?.scenes?.map((scene) => (
+                    {panels && data && <LayoutPresetEditor jobId={jobId} clipIndex={clipIndex} data={data}
+                        layout={panelLayout} onChange={setPanelLayout} disabled={saving} />}
+                    {!panels && data?.scenes?.map((scene) => (
                         <SceneRow
                             key={scene.index}
                             scene={scene}
@@ -198,30 +231,10 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed }) {
                             onReset={() => resetScene(scene.index)}
                         />
                     ))}
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 border-t border-rule">
-                    <span className="text-xs text-muted">
-                        {adjusted === 0
-                            ? 'nothing adjusted yet'
-                            : `${adjusted} scene${adjusted > 1 ? 's' : ''} reframed by hand`}
-                    </span>
-                    <div className="flex items-center gap-2 [&>button]:flex-1 sm:[&>button]:flex-none">
-                        <button onClick={onClose} className="btn-quiet py-2 px-4 text-sm">cancel</button>
-                        <button
-                            onClick={handleSave}
-                            disabled={!adjusted || saving}
-                            className="btn-primary py-2 px-4 text-sm disabled:opacity-40"
-                        >
-                            {saving ? <Loader2 size={16} className="animate-spin" /> : null}
-                            {saving ? 're-rendering…' : 'apply reframing'}
-                        </button>
-                    </div>
-                </div>
-                <div className="sm:hidden safe-bottom" />
             </div>
-        </div>
+        </Modal>
     );
+
 }
 
 

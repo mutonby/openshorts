@@ -4,6 +4,7 @@ ElevenLabs Video Translation/Dubbing Module
 Uses ElevenLabs Dubbing API to translate video audio to different languages.
 """
 
+import contextlib
 import os
 import time
 import httpx
@@ -266,9 +267,18 @@ def download_dubbed_video(
                     response.read()
                     raise Exception(f"Failed to download dubbed video: {response.text}")
 
-                with open(output_path, "wb") as f:
-                    for chunk in response.iter_bytes(chunk_size=8192):
-                        f.write(chunk)
+                # Into a .part first: a stream that breaks must not leave a
+                # truncated video under the final name.
+                partial = output_path + ".part"
+                try:
+                    with open(partial, "wb") as f:
+                        for chunk in response.iter_bytes(chunk_size=8192):
+                            f.write(chunk)
+                    os.replace(partial, output_path)
+                except BaseException:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(partial)
+                    raise
         return output_path
 
     print(f"[ElevenLabs] Downloading dubbed video...")

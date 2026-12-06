@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
+export const isLargeCanvas = (width: number, height: number) => width * height > 1920 * 1080;
+
 export const renderRequestSchema = z.object({
   jobId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/),
   clipIndex: z.number().int().min(0).max(10000),

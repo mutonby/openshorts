@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from export_quality import validate, validate_metadata
+from export_quality import oriented_size, resolution_size, validate, validate_metadata
 
 
 def metadata(sar="1:1", width=1080, height=1920):
@@ -29,6 +29,48 @@ def test_checks_duration_and_audio_track():
     issues, _sample = validate_metadata(data, expected_duration=20, output_format="vertical", audio_expected=True)
     assert "duration" in issues[0]
     assert "audio" in issues[1]
+
+
+def test_approved_high_frame_rate_cannot_silently_drop_to_30():
+    sample = metadata()
+    track = sample["streams"][0]
+    track["avg_frame_rate"] = "30000/1001"
+    issues, report = validate_metadata(sample, expected_duration=24, output_format="vertical",
+                                       audio_expected=True, expected_fps=60)
+    assert issues == ["The export lost frame rate compared with the approved source."]
+    assert report["fps"] == 29.97
+    track["avg_frame_rate"] = "55/1"
+    issues, _ = validate_metadata(sample, expected_duration=24, output_format="vertical",
+                                  audio_expected=True, expected_fps=60)
+    assert issues == ["The export lost frame rate compared with the approved source."]
+    track["avg_frame_rate"] = "60000/1001"
+    issues, _ = validate_metadata(sample, expected_duration=24, output_format="vertical",
+                                  audio_expected=True, expected_fps=60)
+    assert not issues
+
+
+def test_export_presets_use_even_dimensions_and_source_short_edge():
+    assert resolution_size(None, "vertical", (1920, 1080)) is None
+    assert resolution_size("720p", "vertical") == (720, 1280)
+    assert resolution_size("1080p", "horizontal") == (1920, 1080)
+    assert resolution_size("1080p", "square") == (1080, 1080)
+    assert resolution_size("1440p", "vertical") == (1440, 2560)
+    assert resolution_size("2160p", "vertical") == (2160, 3840)
+    assert resolution_size("2160p", "horizontal") == (3840, 2160)
+    assert resolution_size("2160p", "square") == (2160, 2160)
+    portrait = oriented_size({"width": 1920, "height": 1080, "side_data_list": [{"rotation": -90}]})
+    assert portrait == (1080, 1920)
+    assert resolution_size("source", "vertical", (854, 481)) == (480, 854)
+    assert resolution_size("source", "horizontal", (1440, 2560)) == (1920, 1080)
+    with pytest.raises(ValueError, match="source resolution"):
+        resolution_size("source", "vertical", (0, 0))
+
+
+def test_correct_aspect_at_the_wrong_resolution_is_rejected():
+    issues, measured = validate_metadata(metadata(), expected_duration=24, output_format="vertical",
+                                         audio_expected=True, expected_size=(720, 1280))
+    assert issues == ["The export dimensions differ from the requested 720×1280 canvas."]
+    assert (measured["width"], measured["height"]) == (1080, 1920)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg is optional in unit CI")

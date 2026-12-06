@@ -99,7 +99,7 @@ async def _served_files(owner, job_id):
     return files
 
 
-async def storage_url(owner, job_id, filename, local_path=None) -> Optional[str]:
+async def storage_url(owner, job_id, filename, local_path=None, download=False) -> Optional[str]:
     """The storage link of ``filename`` of that owner's job, or None when this
     host has to serve it. ``local_path`` is where the working copy would be."""
     if not enabled() or not owner or not job_id or not filename:
@@ -126,4 +126,7 @@ async def storage_url(owner, job_id, filename, local_path=None) -> Optional[str]
             if not size or st.st_size != size:
                 return None
             version = f"{version}-{int(st.st_mtime)}"
+    if download:
+        from . import storage
+        return storage.presigned_get(key, expires=3600, download_name=filename, use_public_base=False)
     return f"{settings.r2_public_base}/{quote(key, safe='/')}?v={version}"

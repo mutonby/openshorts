@@ -139,6 +139,12 @@ def bump() -> None:
     path = _epoch_file()
     if not path:
         return
+    # Another process's forget that this one has not synced yet must not be
+    # absorbed by the "seen" stamp below: clear everything first if the file
+    # changed since we last looked (a ban there kept passing here for the
+    # whole entry TTL).
+    if _epoch["file"] == path and _stamp(path) != _epoch["seen"]:
+        _forget_here(None)
     try:
         with open(path, "a"):
             pass

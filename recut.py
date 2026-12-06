@@ -255,11 +255,12 @@ def virtual_transcript(transcript, segments):
     """
     out_segments = []
     offset = 0.0
+    source_words = transcript_words(transcript)
     for seg in segments:
         seg_start, seg_end = float(seg["start"]), float(seg["end"])
         seg_duration = seg_end - seg_start
         words = []
-        for w in transcript_words(transcript):
+        for w in source_words:
             if w["e"] <= seg_start or w["s"] >= seg_end:
                 continue
             words.append({
@@ -284,10 +285,11 @@ def virtual_transcript(transcript, segments):
     }
 
 
-def cut_commands(input_path, segments, part_paths):
+def cut_commands(input_path, segments, part_paths, *, normalize_audio=True):
     """ffmpeg argv for each segment cut. Re-encodes for frame-accurate cuts
     with uniform parameters so the parts concat cleanly."""
     commands = []
+    audio_args = audio_encode_args() if normalize_audio else audio_encode_args(normalize=False)
     for seg, part in zip(segments, part_paths):
         commands.append([
             "ffmpeg", "-y",
@@ -295,7 +297,7 @@ def cut_commands(input_path, segments, part_paths):
             "-to", str(seg["end"]),
             "-i", input_path,
             *video_encode_args(QUALITY_FAST),
-            *audio_encode_args(),
+            *audio_args,
             # Every final-artifact producer in the repo scrubs source metadata
             # and fronts the moov atom (a fast-path recut IS the delivered
             # file, and without +faststart the browser preview hangs). Also on
@@ -317,11 +319,11 @@ def concat_command(list_path, out_path):
     ]
 
 
-def run_cut_concat(input_path, segments, out_path, workdir, runner=None):
+def run_cut_concat(input_path, segments, out_path, workdir, runner=None, *, normalize_audio=True):
     """Cut every segment from ``input_path`` and join them into ``out_path``."""
     run = runner or _run_ffmpeg
     if len(segments) == 1:
-        run(cut_commands(input_path, segments, [out_path])[0])
+        run(cut_commands(input_path, segments, [out_path], normalize_audio=normalize_audio)[0])
         return out_path
 
     # Unique per invocation: two concurrent recuts in the same job dir must
@@ -333,7 +335,7 @@ def run_cut_concat(input_path, segments, out_path, workdir, runner=None):
     ]
     list_path = os.path.join(workdir, f"temp_recut_concat_{token}.txt")
     try:
-        for command in cut_commands(input_path, segments, part_paths):
+        for command in cut_commands(input_path, segments, part_paths, normalize_audio=normalize_audio):
             run(command)
         with open(list_path, "w") as f:
             for part in part_paths:
@@ -371,7 +373,8 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                   captions_transcript=None, force_strategy=None,
                   crop_overrides=None, runner=None, renderer=None,
                   watermarker=None, captioner=None, subtitle_band=None,
-                  framing_method=None, text_overlay=None, picture_layers=()):
+                  framing_method=None, text_overlay=None, picture_layers=(), output_size=None, panel_layout=None,
+                  normalize_audio=True, input_layout=None):
     """Render a recut clip. Returns (served_filename, clean_filename).
 
     - ``input_path``/``segments``: the file to cut from and the times ON THAT
@@ -404,10 +407,11 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
     out_path = os.path.join(output_dir, out_name)
     work_name = f"temp_{out_name}"
     work_path = os.path.join(output_dir, work_name)
+    made = [out_path]  # files this call creates, removed if it does not finish
 
     try:
         run_cut_concat(input_path, segments, work_path, output_dir,
-                       runner=runner)
+                       runner=runner, normalize_audio=normalize_audio)
 
         if reframe:
             if renderer is not None:
@@ -419,7 +423,8 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                     return main_render(i, o, f, force_strategy=force_strategy,
                                        crop_overrides=crop_overrides,
                                        subtitle_band=subtitle_band,
-                                       framing_method=framing_method)
+                                       framing_method=framing_method, output_size=output_size,
+                                       panel_layout=panel_layout)
             if not render(work_path, out_path, output_format):
                 raise RuntimeError("reframe failed on the recut clip")
         else:
@@ -428,20 +433,14 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
             # back to the bottom on a stacked clip. Carry the input's layout
             # ranges through the cut instead (empty when the input has none).
             import layout_ranges
+            original_layout = layout_ranges.read(input_path) if input_layout is None else input_layout
             layout_ranges.write(out_path, [
                 (r["start"], r["end"], r["layout"], r.get("content"), r)
-                for r in layout_ranges.remap(layout_ranges.read(input_path), segments)])
+                for r in layout_ranges.remap(original_layout, segments)])
 
         if picture_layers:
-            try:
-                for render_layer in picture_layers:
-                    render_layer(out_path)
-            except BaseException:
-                import layout_ranges
-                for partial in (out_path, layout_ranges.sidecar_path(out_path)):
-                    with suppress(FileNotFoundError):
-                        os.remove(partial)
-                raise
+            for render_layer in picture_layers:
+                render_layer(out_path)
 
         if watermark:
             (watermarker or _main_attr("apply_watermark"))(out_path)
@@ -449,6 +448,7 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
         has_captions = bool(captions_transcript and captions_transcript.get("segments"))
         layered_path = (text_overlay(out_path, has_captions=has_captions)
                         if text_overlay else out_path)
+        made.append(layered_path)
         served_name = os.path.basename(layered_path)
         if has_captions:
             caption = captioner or _main_attr("auto_caption_clip")
@@ -457,6 +457,16 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
             if captioned:
                 served_name = os.path.basename(captioned)
         return served_name, out_name
+    except BaseException:
+        # A recut that did not finish leaves nothing: a partial recut_ file
+        # would be taken for the newest edit (_canonical_clip_file falls back
+        # to the newest recut_*_<clean> by mtime) and served or archived.
+        import layout_ranges
+        for path in dict.fromkeys(made):
+            for partial in (path, layout_ranges.sidecar_path(path)):
+                with suppress(FileNotFoundError):
+                    os.remove(partial)
+        raise
     finally:
         if os.path.exists(work_path):
             os.remove(work_path)

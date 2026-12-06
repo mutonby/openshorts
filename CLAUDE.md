@@ -40,7 +40,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 
 - SEO pages, free tools, attribution → `docs/architecture/seo-and-tools.md`
 - Layout picker, reframing modes, hook grounding → `docs/architecture/layouts-and-reframing.md`
-- Clip count, silent-footage fallback, local LLM → `docs/architecture/clip-selection.md`
+- Clip count, silent-footage fallback, local LLM, xAI routing with Gemini fallback and its spending guard → `docs/architecture/clip-selection.md`
 - Stream highlights from chat and streamer hype, the clip judge, Twitch ranges → `docs/architecture/hype-engine.md`
 - Thumbnail Studio → `docs/architecture/thumbnails.md`
 - Pro mode (talking-head re-edit, per-clip switch) → `docs/architecture/pro-mode.md`
@@ -79,6 +79,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 **Clip selection**
 - The scoring pass ranks every window (global top N), never "choose up to K per batch". The `min_clips` floor is enforced in code.
 - `get_visual_clips` is the only stage that sends Gemini the video; past `VISION_SEGMENT_SECONDS` it watches near-equal stretches (`vision_segments`), never one upload of the whole source.
+- A text call routed to xAI (`llm_route`) always has its Gemini call as the fallback in the same call, with the same prompt and schema; nothing with frames, images, video or search grounding is routed. `LLM_ROUTE_*` default to `gemini`.
 
 **Jobs, GPU, deploys**
 - Call `transcribe_backends.release_models()` after any ASR (job processes and in-API transcriptions alike). Size `MAX_CONCURRENT_JOBS` by free VRAM first.
@@ -101,7 +102,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - A probe's extraction is kept until its media links expire and the download starts from it (`source_cache.info_put`, `main._stored_extraction`): only through the same exit (`route_key`, never the proxy URL on disk) and client list, never the per-GB proxy, and a failed one falls back to the usual attempts.
 - A ranged fetch (source far longer than the paid minutes) is never resumed (`-reconnect`) and always runs under `main.RangedFetchGuard` (time and speed limit, ffmpeg interrupted, the part kept and billed as such): one that crawls holds a slot here and the worker waiting for its source.
 - A YouTube video is fetched once per `SOURCE_CACHE_HOURS` (`source_cache.py`: source, transcript and probe by video id). Only whole sources over a free route go in (never ranged, never the per-GB proxy's 720p); a new dot entry of `output/` that holds data stays out of `app._output_jobs_size`.
-- A light-source job (`light_source.py`) renders every clip from a full-quality window, never from the light copy: the layout choice and the burned-subtitle check sample the windows, the editor cuts from them (`app._light_edit_source`, 409 outside), and anything that fails falls back to the whole download. The light copy stays the job's `source_video` (billing, transcript, preview); a light entry of the download cache is never taken for a whole source. Never for an upload (`-i` with `LIGHT_SOURCE` means a worker's light job); a worker gets a light copy only if its claim said `light_windows`. A partial job's light copy is cut exactly when its stretch starts past 0, and its windows are read at the copy's times plus that start (`offset`).
+- A light-source job (`light_source.py`) renders every clip from a full-quality window, never from the light copy: the layout choice and the burned-subtitle check sample the windows, the editor cuts from them (`app._light_edit_source`, 409 outside), and anything that fails falls back to the whole download. The light copy stays the job's `source_video` (billing, transcript, preview); a light entry of the download cache is never taken for a whole source. Never for an upload (`-i` with `LIGHT_SOURCE` means a worker's light job); a worker gets a light copy only if its claim said `light_windows`. A partial job's light copy is cut exactly when its stretch starts past 0, and its windows are read at the copy's times plus that start (`offset`). A video with no DASH stream gets its windows from the HLS segments that cover them (`fetch_window_hls`).
 - `DOWNLOAD_SKIP_STATICS` only when the probe saw every static bot-checked. `PAID_PROXY_DAILY_MB` is the hard daily ceiling. Never keep `PROXY_URL` in a local `.env`.
 
 **Agent access**

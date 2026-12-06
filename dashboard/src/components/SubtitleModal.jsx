@@ -3,11 +3,14 @@ import { Loader2 } from 'lucide-react';
 import { apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
 import CaptionCueControls from './CaptionCueControls';
+import CaptionVocabularyPreview from './CaptionVocabularyPreview';
 import RemotionPreview from './RemotionPreview';
 import Modal from './ui/Modal';
 import SegmentedControl from './ui/SegmentedControl';
 import { useAuth } from '../contexts/AuthContext';
 import { captionStyleOptions, captionStylePayload } from '../lib/captionStyle';
+import { editCaptionText } from '../lib/captionLines';
+import { captionLuminance } from '../remotion/lib/captions';
 
 const FONT_OPTIONS = [
     { value: 'Anton', label: 'Anton' },
@@ -106,14 +109,6 @@ const CAPTION_PRESETS = [
     { id: 'classic', label: 'Classic',    style: 'classic', effect: 'none', highlightColor: '#FFD700', baseOpacity: 1.0,  uppercase: false, fontName: 'Verdana', borderWidth: 2 },
 ];
 
-// Mirrors subtitles._luminance (Rec. 601).
-const luminance = (hex) => {
-    const m = /^#?([0-9a-fA-F]{6})$/.exec(hex || '');
-    if (!m) return 1;
-    const [r, g, b] = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16));
-    return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-};
-
 const swatchClass = (selected) =>
     `w-6 h-6 rounded-full transition-all ${selected
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
@@ -127,7 +122,7 @@ function readSavedStyles(storageKey) {
 }
 
 export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, mediaInfo, jobId, clipIndex, existingHook, existingStyle, bulkCount = 0, bulkProgress }) {
-    const { user } = useAuth();
+    const { user, billingEnabled, loading: authLoading } = useAuth();
     const storageKey = `os_caption_styles:${user?.id || 'local'}`;
     const [styleLibrary, setStyleLibrary] = useState(() => ({ key: storageKey, styles: readSavedStyles(storageKey) }));
     const savedStyles = styleLibrary.key === storageKey ? styleLibrary.styles : readSavedStyles(storageKey);
@@ -227,6 +222,8 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const [captionsLoading, setCaptionsLoading] = useState(false);
     const [useRemotionPreview, setUseRemotionPreview] = useState(false);
     const [captionOverrides, setCaptionOverrides] = useState([]);
+    const [captionSpeakers, setCaptionSpeakers] = useState({});
+    const [speakersEdited, setSpeakersEdited] = useState(false);
     const [controlsEdited, setControlsEdited] = useState(false);
     const [captionLanguage, setCaptionLanguage] = useState(null);
     const [originalLanguage, setOriginalLanguage] = useState(null);
@@ -235,6 +232,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const [translationBusy, setTranslationBusy] = useState(false);
     const [translationError, setTranslationError] = useState('');
     const [captionPreviewUrl, setCaptionPreviewUrl] = useState(null);
+    const [captionPreviewHasHook, setCaptionPreviewHasHook] = useState(false);
     const playerRef = useRef(null);
     const translationRequest = useRef(null);
 
@@ -255,10 +253,13 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                     setEditableText(data.captions.map(c => c.text).join(' '));
                     setDurationSec(data.durationSec || 30);
                     setCaptionOverrides(data.captionOverrides || []);
+                    setCaptionSpeakers(data.captionSpeakers || {});
+                    setSpeakersEdited(false);
                     setControlsEdited(false);
                     setCaptionLanguage(data.captionLanguage || null);
                     setOriginalLanguage(data.captionLanguage || null);
                     setCaptionPreviewUrl(data.previewUrl ? getApiUrl(data.previewUrl) : null);
+                    setCaptionPreviewHasHook(Boolean(data.previewHasHook));
                     setUseRemotionPreview(true);
                 } else {
                     setUseRemotionPreview(false);
@@ -305,26 +306,9 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
         }
     };
 
-    // When user edits text, redistribute words across original timestamps
     const handleTextEdit = (newText) => {
         setEditableText(newText);
-        const newWords = newText.split(/\s+/).filter(w => w.length > 0);
-        if (newWords.length === 0 || originalCaptions.length === 0) {
-            setCaptions([]);
-            return;
-        }
-
-        // Distribute new words across the time span of original captions
-        const totalDurationMs = originalCaptions[originalCaptions.length - 1].endMs - originalCaptions[0].startMs;
-        const startMs = originalCaptions[0].startMs;
-        const wordDurationMs = totalDurationMs / newWords.length;
-
-        const newCaptions = newWords.map((word, i) => ({
-            text: word,
-            startMs: Math.round(startMs + i * wordDurationMs),
-            endMs: Math.round(startMs + (i + 1) * wordDurationMs),
-        }));
-        setCaptions(newCaptions);
+        setCaptions((previous) => editCaptionText(previous.length ? previous : originalCaptions, newText, Math.round(durationSec * 1000)));
     };
 
     const editWord = (index, fields) => {
@@ -335,6 +319,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const invalidWords = useRemotionPreview && (!captions.length || captions.some((caption) =>
         !caption.text.trim() || caption.startMs < 0 || caption.endMs <= caption.startMs
         || caption.endMs > Math.ceil(durationSec * 1000)));
+    const invalidSpeakers = Object.values(captionSpeakers).some(speaker => !speaker.name.trim());
 
     if (!isOpen) return null;
 
@@ -342,6 +327,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const subtitleConfig = {
         captions,
         overrides: captionOverrides,
+        speakers: captionSpeakers,
         position,
         maxChars,
         maxWords: maxWords ?? undefined,
@@ -356,13 +342,14 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
             bgColor,
             bgOpacity,
             animation,
+            mode: style,
             // Karaoke look reflected live in the playable preview.
             baseOpacity: style === 'karaoke' ? baseOpacity : 1,
             uppercase: style === 'karaoke' ? uppercase : false,
             reveal: style === 'karaoke' && reveal,
             shadow: style === 'karaoke' ? shadow : 0,
             // Text on the active-word box: black on a light box, as burned.
-            highlightTextColor: luminance(highlightColor) > 0.6 ? '#000000' : fontColor,
+            highlightTextColor: captionLuminance(highlightColor) > 0.6 ? '#000000' : fontColor,
         },
     };
 
@@ -396,10 +383,11 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     };
 
     return (
-        <Modal isOpen={isOpen} onClose={onClose} size="xl" eyebrow="EDITOR · SUBTITLES" title="subtitles">
-            <div className="flex flex-col md:flex-row gap-6">
+        <Modal isOpen={isOpen} onClose={onClose} size="xl" eyebrow="EDITOR · SUBTITLES" title="subtitles" fillHeight>
+            <div className="flex min-h-0 flex-1 flex-col gap-4 md:flex-row md:gap-6">
                 {/* Left: Preview */}
-                <div className="flex-1 flex flex-col items-center justify-center bg-black rounded-card border border-rule overflow-hidden relative aspect-[9/16] max-h-[600px]">
+                <div role="region" aria-label="Caption preview"
+                    className="relative flex h-[min(32dvh,18rem)] max-h-[42%] shrink-0 items-center justify-center overflow-hidden rounded-card border border-rule bg-black md:h-full md:max-h-[600px] md:min-w-0 md:flex-1">
                     {captionsLoading ? (
                         <div className="flex items-center gap-2 text-muted">
                             <Loader2 size={16} className="animate-spin" />
@@ -412,7 +400,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                             width={mediaInfo?.width || 1080}
                             height={mediaInfo?.height || 1920}
                             subtitles={subtitleConfig}
-                            hook={existingHook || null}
+                            hook={captionPreviewHasHook ? null : existingHook || null}
                             playerRef={playerRef}
                         />
                     ) : (
@@ -432,8 +420,8 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                 </div>
 
                 {/* Right: Controls */}
-                <div className="w-full md:w-80 flex flex-col">
-                    <div className="space-y-5 flex-1 overflow-y-auto custom-scrollbar pr-1">
+                <div className="flex min-h-0 w-full flex-1 flex-col md:w-80 md:flex-none">
+                    <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain custom-scrollbar pr-1">
                         {/* Caption presets (server-side karaoke burn) */}
                         <div>
                             <p className="eyebrow mb-2">Preset</p>
@@ -572,6 +560,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                 {showTextEditor && (
                                     <div className="space-y-2">
                                     <textarea
+                                        aria-label="Caption text"
                                         value={editableText}
                                         onChange={(e) => handleTextEdit(e.target.value)}
                                         rows={5}
@@ -614,13 +603,24 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                         )}
 
                         {useRemotionPreview && (
-                            <CaptionCueControls captions={captions} overrides={captionOverrides}
+                            <CaptionCueControls captions={captions} overrides={captionOverrides} speakers={captionSpeakers}
+                                speakerScan={!authLoading && !billingEnabled ? `/api/clip/${jobId}/${clipIndex}/caption-speakers/suggest` : null}
                                 maxChars={maxChars} maxWords={maxWords ?? undefined} maxDuration={maxDuration} duration={durationSec}
-                                onChange={(next) => { setCaptionOverrides(next); setControlsEdited(true); }}
+                                disabled={invalidWords || isProcessing || translationBusy}
+                                onChange={(next, speakers) => {
+                                    setCaptionOverrides(next);
+                                    if (captionSpeakers !== speakers) { setCaptionSpeakers(speakers); setSpeakersEdited(true); }
+                                    setControlsEdited(true);
+                                }}
                                 onPreview={(time) => {
                                     playerRef.current?.seekTo(Math.ceil(time * 30 / 1000));
                                     playerRef.current?.pause();
                                 }} />
+                        )}
+                        {useRemotionPreview && !authLoading && !billingEnabled && !captionLanguage && (
+                            <CaptionVocabularyPreview jobId={jobId} clipIndex={clipIndex} captions={captions} overrides={captionOverrides}
+                                disabled={invalidWords || isProcessing || translationBusy}
+                                onUse={words => { setCaptions(words); setEditableText(words.map(word => word.text).join(' ')); }} />
                         )}
                         {useRemotionPreview && Object.keys(languageChoices).length > 0 && (
                             <details className="rounded-input border border-rule px-3 py-2">
@@ -772,13 +772,15 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                             const textEdited = originalCaptions.length > 0
                                 && JSON.stringify(captions) !== JSON.stringify(originalCaptions);
                             const languageChanged = captionLanguage !== originalLanguage;
-                            const forceServer = controlsEdited || captionOverrides.length > 0 || textEdited || languageChanged || Boolean(captionLanguage);
+                            const forceServer = controlsEdited || captionOverrides.length > 0 || Object.keys(captionSpeakers).length > 0
+                                || textEdited || languageChanged || Boolean(captionLanguage);
                             const styleOptions = {
                                 ...look,
                                 // Remotion data
                                 remotion: useRemotionPreview && !activePreset.startsWith('saved:') ? subtitleConfig : null,
                                 captions: textEdited || languageChanged ? captions : null,
                                 captionOverrides: controlsEdited ? captionOverrides : undefined,
+                                captionSpeakers: speakersEdited ? captionSpeakers : undefined,
                                 captionLanguage: languageChanged ? captionLanguage : undefined,
                                 forceServer,
                             };
@@ -791,13 +793,14 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                         </button>
                                         <button
                                             onClick={() => onGenerate(styleOptions)}
-                                            disabled={isProcessing || invalidWords || translationBusy}
+                                            disabled={isProcessing || invalidWords || invalidSpeakers || translationBusy}
                                             className="btn-primary flex-1"
                                         >
                                             {(isProcessing && !bulkRunning) && <Loader2 size={16} className="animate-spin text-brassink" />}
                                             {(isProcessing && !bulkRunning) ? 'generating...' : 'apply to this clip'}
                                         </button>
                                     </div>
+                                    {invalidSpeakers && <p role="alert" className="text-xs text-danger">Enter a name for each caption speaker.</p>}
                                     {onApplyAll && bulkCount > 1 && (
                                         <button
                                             onClick={() => onApplyAll({ ...styleOptions, captions: null })}

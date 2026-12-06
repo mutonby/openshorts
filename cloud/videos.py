@@ -9,15 +9,15 @@ import mimetypes
 import os
 import re
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import select, delete
+from fastapi import APIRouter, HTTPException, Query, Request
+from sqlalchemy import and_, or_, select, delete
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings, VIDEO_RETENTION_GRACE_DAYS, FREE_CLIP_RETENTION_DAYS
-from . import database, storage, metering, media_redirect
+from . import database, storage, metering, media_redirect, source_archive
 from .models import UserVideo, Subscription, Project, User, ClipExpiryWarning
 from .auth import get_current_user_required
 
@@ -62,37 +62,6 @@ def _twins_to_archive(served, base_name, clip_index):
     return out
 
 
-def _archived_twins(output_dir, served, base_name, clip_index):
-    """The files of ``_twins_to_archive`` that are on disk, and for a clean
-    twin kept as a recipe (clean_twin.py) the recipe's files instead: a
-    restored project, or an upgrade after the working files are gone, can
-    still encode it."""
-    out = []
-    for name in _twins_to_archive(served, base_name, clip_index):
-        if os.path.exists(os.path.join(output_dir, name)):
-            out.append(name)
-        else:
-            out += [n for n in clean_twin.archive_names(output_dir, name) if n not in out]
-    return out
-
-
-def _superseded_names(prev, original_file, new_filename, base_name, clip_index):
-    """R2 objects an edit leaves behind: the previous served file and, when
-    that was a ``wm_`` copy, its clean twin. Never the pristine original (or
-    its twin), never the canonical, never the file just written."""
-    if not prev:
-        return []
-    keep = {new_filename, watermarked.clean_name(new_filename),
-            original_file or "", watermarked.clean_name(original_file or ""),
-            _canonical_name(base_name, clip_index) or ""}
-    keep.update(_twins_to_archive(new_filename, base_name, clip_index))
-    out = []
-    for name in (prev, watermarked.clean_name(prev)):
-        if name and name not in keep and name not in out:
-            out.append(name)
-    return out
-
-
 def unmarked_clip_state(state):
     """Pure half of ``unmark_user_library``: the project state with every
     ``wm_`` name replaced by its clean twin, plus ``[(index, wm, clean)]`` for
@@ -109,6 +78,9 @@ def unmarked_clip_state(state):
         original = c.get("original_file") or ""
         if watermarked.is_marked(original):
             c["original_file"] = watermarked.clean_name(original)
+        layers = c.get("active_layers")
+        if isinstance(layers, dict) and isinstance(layers.get("sourceFile"), str) and watermarked.is_marked(layers["sourceFile"]):
+            c["active_layers"] = {**layers, "sourceFile": watermarked.clean_name(layers["sourceFile"])}
         clips.append(c)
     new_state["clips"] = clips
     return new_state, changes
@@ -422,8 +394,20 @@ async def _archive_snapshot(user_id, job_id, output_dir, metadata_name, metadata
         await asyncio.to_thread(storage.upload_fileobj, metadata_file, metadata_key, "application/json")
     uploaded = [(index, name, storage.job_key(user_id, job_id, name), title, uploaded_sizes[name])
                 for index, name, title in rows]
-    committed = await _publish_archive_revision(
-        user_id, job_id, metadata_key, revision, uploaded, attestation)
+    try:
+        committed = await _publish_archive_revision(
+            user_id, job_id, metadata_key, revision, uploaded, attestation)
+    except IntegrityError:
+        # The account was erased while these uploads ran: its purge has
+        # already listed the bucket, and no row will ever point at what was
+        # just written. Delete this job's objects now (as archive_source
+        # does), or the user's clips would outlive their erasure.
+        if not await source_archive._user_exists(user_id):
+            prefix = storage.job_key(user_id, job_id, "")
+            await asyncio.to_thread(storage.delete_prefix, prefix)
+            print(f"🗑️  Archive of {job_id} dropped: its account was deleted meanwhile.")
+            return
+        raise
     if committed:
         media_redirect.forget(job_id)
         print(f"☁️  Archived {len(uploaded)} clip(s) to R2 for user {user_id}.")
@@ -467,23 +451,56 @@ async def archive_clip_edit(user_id, job_id, clip_index, output_dir, new_filenam
     await _archive_snapshot(user_id, job_id, output_dir, metadata_name, metadata_snapshot,
                             revision, rows, dependencies)
 
-@router.get("/api/projects")
-async def list_projects(request: Request):
-    """List the signed-in user's re-openable projects."""
-    user = await get_current_user_required(request)
-    async with database.session() as s:
-        projs = list((await s.execute(
-            select(Project).where(Project.user_id == user.id)
-            .order_by(Project.created_at.desc()).limit(200)
-        )).scalars())
-    return {"projects": [{
+def _library_page(statement, model, cursor, limit):
+    if cursor:
+        try:
+            stamp, ident = cursor.split("|", 1)
+            ident = uuid.UUID(ident)
+            created = datetime.fromisoformat(stamp) if stamp else None
+            if created is not None and created.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid library cursor") from None
+        if created is None:
+            statement = statement.where(model.created_at.is_(None), model.id < ident)
+        else:
+            statement = statement.where(or_(
+                model.created_at < created,
+                and_(model.created_at == created, model.id < ident),
+                model.created_at.is_(None),
+            ))
+    return statement.order_by(model.created_at.desc().nulls_last(), model.id.desc()).limit(limit + 1)
+
+
+def _next_library_cursor(rows, limit):
+    if len(rows) <= limit:
+        return None
+    row = rows[limit - 1]
+    stamp = row.created_at.isoformat() if row.created_at else ""
+    return f"{stamp}|{row.id}"
+
+
+def _project_summary(p):
+    return {
         "job_id": p.job_id,
         "title": p.title,
         "clip_count": len((p.state or {}).get("clips", [])),
         "size_bytes": p.size_bytes,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
-    } for p in projs]}
+    }
+
+
+@router.get("/api/projects")
+async def list_projects(request: Request, limit: int = Query(200, ge=1, le=200),
+                        cursor: str | None = Query(None, max_length=128)):
+    """List the signed-in user's re-openable projects."""
+    user = await get_current_user_required(request)
+    query = _library_page(select(Project).where(Project.user_id == user.id), Project, cursor, limit)
+    async with database.session() as s:
+        projs = list((await s.execute(query)).scalars())
+    return {"projects": [_project_summary(p) for p in projs[:limit]],
+            "next_cursor": _next_library_cursor(projs, limit)}
 
 
 @router.put("/api/projects/{job_id}/state")
@@ -494,9 +511,16 @@ async def save_project_state(job_id: str, request: Request):
     layers exist nowhere but the browser, so the frontend syncs them here
     (debounced) to survive reload / reopen."""
     user = await get_current_user_required(request)
-    if int(request.headers.get("content-length") or 0) > 262144:
+    from security_utils import BodyTooLarge, read_body_capped
+    try:
+        # Counted as it arrives: a chunked body carries no Content-Length.
+        body = json.loads(await read_body_capped(request, 262144) or b"{}")
+    except BodyTooLarge:
         raise HTTPException(status_code=413, detail="State too large")
-    body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
     clips_in = body.get("clips") or []
     async with database.session() as s:
         async with s.begin():
@@ -530,16 +554,21 @@ async def save_project_state(job_id: str, request: Request):
 
 
 @router.get("/api/history")
-async def history(request: Request):
+async def history(request: Request, limit: int = Query(500, ge=1, le=500),
+                  cursor: str | None = Query(None, max_length=128),
+                  job_id: str | None = Query(None, max_length=64)):
     """List the signed-in user's saved videos with private, time-limited links."""
     user = await get_current_user_required(request)
+    query = select(UserVideo).where(UserVideo.user_id == user.id)
+    if job_id is not None:
+        query = query.where(UserVideo.job_id == job_id)
     async with database.session() as s:
-        vids = list((await s.execute(
-            select(UserVideo).where(UserVideo.user_id == user.id)
-            .order_by(UserVideo.created_at.desc()).limit(500)
-        )).scalars())
+        vids = list((await s.execute(_library_page(query, UserVideo, cursor, limit))).scalars())
+        ids = {row.job_id for row in vids[:limit]}
+        projects = list((await s.execute(select(Project).where(
+            Project.user_id == user.id, Project.job_id.in_(ids)))).scalars()) if ids else []
     items = []
-    for v in vids:
+    for v in vids[:limit]:
         safe_name = (v.title or "short").strip().replace("/", "-")[:60] + ".mp4"
         items.append({
             "id": str(v.id),
@@ -557,7 +586,8 @@ async def history(request: Request):
             "view_url": storage.presigned_get(v.r2_key, expires=3600),
             "download_url": storage.presigned_get(v.r2_key, expires=3600, download_name=safe_name),
         })
-    return {"videos": items}
+    return {"videos": items, "projects": [_project_summary(p) for p in projects],
+            "next_cursor": _next_library_cursor(vids, limit)}
 
 
 async def purge_expired():

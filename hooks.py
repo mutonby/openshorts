@@ -279,7 +279,6 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     line_spacing = 20 # Increased spacing
     cornerradius = 20
     shadow_offset = (5, 5) 
-    shadow_blur = 10
     
     # Font Size Calculation (approx 5% of width - tuned to match Noto Serif Bold metrics in browser)
     pills = bool(look.get("pills"))

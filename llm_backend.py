@@ -80,7 +80,24 @@ def _headers() -> dict:
 
 def _client(**kwargs) -> httpx.Client:
     """Factory so tests can swap in ``httpx.MockTransport``."""
-    return httpx.Client(timeout=_timeout(), **kwargs)
+    kwargs.setdefault("timeout", _timeout())
+    return httpx.Client(**kwargs)
+
+
+def embedding_model():
+    return os.environ.get("LLM_EMBEDDING_MODEL", "").strip() if active() else ""
+
+
+def embed_texts(texts, model):
+    """Request ordered vectors from the operator's configured embedding model."""
+    with _client(timeout=60.0) as client:
+        response = client.post(f"{base_url()}/embeddings", headers=_headers(),
+                               json={"model": model, "input": texts})
+        response.raise_for_status()
+        rows = sorted(response.json()["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            raise ValueError("Embedding response did not match the requested text.")
+        return [row["embedding"] for row in rows]
 
 
 def _response_formats(schema: Type[BaseModel]):
@@ -153,15 +170,25 @@ def generate_json(prompt: str, schema: Type[BaseModel], model: Optional[str] = N
     validated = schema.model_validate(parsed).model_dump()
 
     usage = data.get("usage") or {}
+    # A hosted endpoint may report what the call cost: xAI as
+    # ``cost_in_usd_ticks`` (1e-10 USD), OpenRouter as ``cost`` (USD). A local
+    # server reports nothing and costs nothing.
+    billed = None
+    if usage.get("cost_in_usd_ticks") is not None:
+        billed = float(usage["cost_in_usd_ticks"]) * 1e-10
+    elif isinstance(usage.get("cost"), (int, float)):
+        billed = float(usage["cost"])
     cost = {
         "input_tokens": int(usage.get("prompt_tokens") or 0),
+        "cached_tokens": int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
         "output_tokens": int(usage.get("completion_tokens") or 0),
         "thinking_tokens": 0,
         "input_cost": 0.0,
         "output_cost": 0.0,
-        "total_cost": 0.0,
+        "total_cost": billed or 0.0,
         "model": model,
+        "provider": "openai",
         "price_estimated": False,
-        "local": True,
+        "local": billed is None,
     }
     return validated, cost

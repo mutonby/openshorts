@@ -27,6 +27,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 from collections import Counter, defaultdict
 
 import chat_hype
@@ -94,11 +95,13 @@ def chat_curve(messages, duration, *, offset=0.0):
     author counts once per second; a non-reaction line many people type alike
     (a poll vote, a copy-paste) once per second; a command or giveaway not at
     all (chat_hype.NON_REACTION); a "!clip" request
-    is counted before that filter, since asking for a clip is the signal."""
+    is counted before that filter, with an eight-second cooldown per viewer."""
     n = max(1, int(math.ceil(duration)))
     authors = defaultdict(set)
     lines = defaultdict(set)
+    requesters = defaultdict(set)
     reactions = [0] * n
+    identified_reactors = [0] * n
     clip_requests = [0] * n
     raw = [0] * n
     categories = defaultdict(Counter)
@@ -111,7 +114,7 @@ def chat_curve(messages, duration, *, offset=0.0):
         raw[i] += 1
         text = " ".join(m.text.casefold().split())
         if _CLIP_REQUEST.search(text):
-            clip_requests[i] += 1
+            requesters[i].add(m.author or "")
         if chat_hype.NON_REACTION.search(text):
             continue
         key = m.author or f"line:{text}"
@@ -129,8 +132,16 @@ def chat_curve(messages, duration, *, offset=0.0):
         accepted += 1
         if kind:
             reactions[i] += 1
+            identified_reactors[i] += int(bool(m.author))
             categories[i][kind] += 1
+    last_request = {}
+    for i, viewers in sorted(requesters.items()):
+        for viewer in viewers:
+            if i - last_request.get(viewer, -8) >= 8:
+                clip_requests[i] += 1
+                last_request[viewer] = i
     return {"chatters": [len(authors[i]) for i in range(n)], "reactions": reactions,
+            "identified_reactors": identified_reactors,
             "clip_requests": clip_requests, "categories": categories, "messages": raw,
             "accepted": accepted}
 
@@ -165,7 +176,7 @@ def _band(freqs, lo, hi):
     return (freqs >= lo) & (freqs < hi)
 
 
-def voice_features(media_path, *, timeout=None, start=None, duration=None):
+def voice_features(media_path, *, timeout=None, start=None, duration=None, consume_audio=None):
     """0.5 s frames of the first audio stream: speech-band level (dB), the
     share of energy in the speech band, the 1.5-4 kHz share, and the 3-7 Hz
     rhythm of the speech-band envelope over the surrounding 2 s.
@@ -174,7 +185,7 @@ def voice_features(media_path, *, timeout=None, start=None, duration=None):
     the recording; ``start``/``duration`` (file seconds) read only a stretch.
     Returns None when there is no readable audio."""
     import numpy as np
-    from scipy.signal import butter, sosfilt, sosfilt_zi
+    from scipy.signal import butter, sosfilt_zi
 
     window = ["-ss", f"{float(start):.3f}"] if start else []
     length = ["-t", f"{float(duration):.3f}"] if duration else []
@@ -185,34 +196,55 @@ def voice_features(media_path, *, timeout=None, start=None, duration=None):
     window = np.hanning(_FRAME_SAMPLES).astype("float32")
     sos = butter(4, [300, 3400], btype="bandpass", fs=SAMPLE_RATE, output="sos")
     state = sosfilt_zi(sos) * 0.0
-    db, ratio, high_share, envelope = [], [], [], []
     block_bytes = _BLOCK_SECONDS * SAMPLE_RATE * 2
-    carry = np.zeros(0, dtype="float32")
+    # The loop blocks on read(): wait(timeout) after it never fired on a
+    # wedged ffmpeg. A deadline kills it instead, and the non-zero exit is the
+    # usual "no readable audio". Decoding to 16 kHz mono runs far faster than
+    # real time, so this only ever ends a hang.
+    limit = timeout or (900 + 0.5 * float(duration) if duration else 4 * 3600)
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as run:
-        while True:
-            raw = run.stdout.read(block_bytes)
-            if not raw:
-                break
-            samples = np.frombuffer(raw[:len(raw) // 2 * 2], dtype="<i2").astype("float32") / 32768.0
-            filtered, state = sosfilt(sos, samples, zi=state)
-            hops = len(filtered) // _ENV_HOP
-            if hops:
-                env = filtered[:hops * _ENV_HOP].reshape(hops, _ENV_HOP)
-                envelope.append(np.sqrt(np.mean(env * env, axis=1)))
-            data = np.concatenate([carry, samples])
-            frames = len(data) // _FRAME_SAMPLES
-            carry = data[frames * _FRAME_SAMPLES:]
-            if not frames:
-                continue
-            chunk = data[:frames * _FRAME_SAMPLES].reshape(frames, _FRAME_SAMPLES) * window
-            power = np.abs(np.fft.rfft(chunk, axis=1)) ** 2
-            e_total = power[:, total].sum(axis=1) + 1e-12
-            e_speech = power[:, speech].sum(axis=1) + 1e-12
-            db.append(10 * np.log10(e_speech / _FRAME_SAMPLES))
-            ratio.append(e_speech / e_total)
-            high_share.append(power[:, high].sum(axis=1) / e_speech)
-        if run.wait(timeout=timeout) != 0 or not db:
-            return None
+        killer = threading.Timer(limit, run.kill)
+        killer.daemon = True
+        killer.start()
+        try:
+            return _voice_frames(run, block_bytes, consume_audio, sos, state, window, total,
+                                 speech, high, timeout)
+        finally:
+            killer.cancel()
+
+
+def _voice_frames(run, block_bytes, consume_audio, sos, state, window, total, speech, high, timeout):
+    import numpy as np
+    from scipy.signal import sosfilt
+
+    db, ratio, high_share, envelope = [], [], [], []
+    carry = np.zeros(0, dtype="float32")
+    while True:
+        raw = run.stdout.read(block_bytes)
+        if not raw:
+            break
+        samples = np.frombuffer(raw[:len(raw) // 2 * 2], dtype="<i2").astype("float32") / 32768.0
+        if consume_audio is not None:
+            consume_audio(samples)
+        filtered, state = sosfilt(sos, samples, zi=state)
+        hops = len(filtered) // _ENV_HOP
+        if hops:
+            env = filtered[:hops * _ENV_HOP].reshape(hops, _ENV_HOP)
+            envelope.append(np.sqrt(np.mean(env * env, axis=1)))
+        data = np.concatenate([carry, samples])
+        frames = len(data) // _FRAME_SAMPLES
+        carry = data[frames * _FRAME_SAMPLES:]
+        if not frames:
+            continue
+        chunk = data[:frames * _FRAME_SAMPLES].reshape(frames, _FRAME_SAMPLES) * window
+        power = np.abs(np.fft.rfft(chunk, axis=1)) ** 2
+        e_total = power[:, total].sum(axis=1) + 1e-12
+        e_speech = power[:, speech].sum(axis=1) + 1e-12
+        db.append(10 * np.log10(e_speech / _FRAME_SAMPLES))
+        ratio.append(e_speech / e_total)
+        high_share.append(power[:, high].sum(axis=1) / e_speech)
+    if run.wait(timeout=timeout) != 0 or not db:
+        return None
     db, ratio, high_share = (np.concatenate(x).astype("float32") for x in (db, ratio, high_share))
     envelope = np.concatenate(envelope) if envelope else np.zeros(0, dtype="float32")
     return {"db": db, "speech_ratio": ratio, "high_share": high_share,
@@ -377,7 +409,13 @@ def windows(hype, duration, *, min_secs=30, max_secs=60, setup=18.0, tail=4.0, l
         return []
     if floor is None:
         floor = max(0.25, float(np.percentile(h, 96)))
-    peaks, props = find_peaks(h, height=floor, distance=max(1, int(min_secs)), prominence=0.08)
+    peaks, _ = find_peaks(h, height=floor, distance=max(1, int(min_secs)), prominence=0.08)
+    peaks = list(peaks)
+    if len(h) > 1:
+        if h[0] >= floor and h[0] - h[1] >= 0.08:
+            peaks.append(0)
+        if h[-1] >= floor and h[-1] - h[-2] >= 0.08:
+            peaks.append(len(h) - 1)
     out = []
     for p in sorted(peaks, key=lambda i: -h[i]):
         top = float(h[p])
@@ -389,9 +427,10 @@ def windows(hype, duration, *, min_secs=30, max_secs=60, setup=18.0, tail=4.0, l
             hi += 1
         start, end = lo - setup, hi + 1 + tail
         if end - start > max_secs:
-            start = max(start, end - max_secs)
-            if end - start > max_secs:
-                end = start + max_secs
+            start = end - max_secs
+            if start > p:
+                start = max(lo - setup, p - min(setup, max_secs / 2))
+            end = start + max_secs
         if end - start < min_secs:
             start = end - min_secs
         start, end = max(0.0, start), min(float(duration), end)
@@ -469,16 +508,76 @@ def viewer_curve(viewer_clips, seconds):
     return out
 
 
+def reaction_points(chat_raw, intensity, lag):
+    """Source seconds for bursts from distinct, identified viewers."""
+    if not chat_raw:
+        return []
+    voters = chat_raw["identified_reactors"]
+    seconds = (i for i, count in enumerate(voters) if i >= lag and count >= 3 and intensity[i] >= 1.5)
+    points = []
+    for i in sorted(seconds, key=lambda i: (voters[i], intensity[i]), reverse=True):
+        moment = round(i - lag, 3)
+        if all(abs(moment - point["time"]) > 3 for point in points):
+            points.append({"time": moment, "participants": voters[i]})
+        if len(points) == 120:
+            break
+    return sorted(points, key=lambda point: point["time"])
+
+
+def _with_context(found, points, hype, replay, duration, min_secs, max_secs, limit):
+    """Keep distinct incidents and give story evidence a route into the shortlist."""
+    drafts = [*found]
+    for point in points:
+        at = point["time"]
+        if point["kind"] == "payoff":
+            start, end = point["start"], point["end"]
+            base = .39 + .29 * point["strength"]
+        else:
+            start, end = at - 7, at + 23
+            lo, hi = max(0, round(at) - 18), min(len(replay), round(at) + 21)
+            base = .46 + .30 * point["strength"] + .29 * float(replay[lo:hi].max(initial=0))
+        end = min(duration, at + max_secs * .75, max(at + min(4, max_secs / 3), end))
+        start = max(0.0, end - max_secs, min(start, end - min_secs))
+        end = min(duration, max(end, start + min_secs))
+        if not start <= at < end or end - start < min(10.0, min_secs):
+            continue
+        local = hype[int(start):math.ceil(end)]
+        peak_strength = float(local.max(initial=0))
+        drafts.append({"start": round(start, 3), "end": round(end, 3), "peak": round(at, 3),
+                       "hype": round(max(base, peak_strength), 3), "area": round(float(local.sum()), 2),
+                       "context": point})
+
+    kept = []
+    for draft in sorted(drafts, key=lambda item: (-item["hype"], "context" not in item)):
+        for existing in kept:
+            overlap = min(draft["end"], existing["end"]) - max(draft["start"], existing["start"])
+            shorter = min(draft["end"] - draft["start"], existing["end"] - existing["start"])
+            if overlap >= .5 * shorter:
+                point = draft.get("context")
+                if point and existing["start"] <= point["time"] < existing["end"]:
+                    existing.setdefault("context", point)
+                break
+        else:
+            kept.append(draft)
+    return kept[:limit]
+
+
 def scan(media_path, duration=None, *, chat_path=None, source_id=None, chat_offset=0.0,
-         min_secs=30, max_secs=60, limit=30, viewer_clips=None):
-    """The whole stage: voice + chat -> hype curve -> candidate windows.
+         min_secs=30, max_secs=60, limit=30, viewer_clips=None, replay_points=(), visual_scan=None, scout=False,
+         context_points=()):
+    """Combine the available evidence into a hype curve and candidate windows.
 
     Returns {"candidates": [...], "lag": s, "lag_confidence": r, "chat_status",
     "voice": bool, "markers": {"voice": [...]}, "curve": [...]} where
     ``curve`` is the hype curve at 5 s resolution for the timeline."""
     import numpy as np
 
-    features = voice_features(media_path)
+    acoustic = None
+    if scout:
+        from gameplay_scout import AudioScout
+
+        acoustic = AudioScout(SAMPLE_RATE)
+    features = voice_features(media_path, consume_audio=acoustic.feed) if acoustic else voice_features(media_path)
     total = float(duration or (features or {}).get("duration") or 0)
     if total <= 0:
         return None
@@ -486,6 +585,8 @@ def scan(media_path, duration=None, *, chat_path=None, source_id=None, chat_offs
     voice = per_second(voice_excitement(features), seconds) if features else np.zeros(seconds, "float32")
 
     chat_raw, chat_z, status = None, np.zeros(seconds, dtype="float32"), "unavailable"
+    if callable(chat_path):
+        chat_path = chat_path()
     if chat_path:
         try:
             messages = chat_hype.read_messages(chat_path, source_id=source_id)
@@ -507,14 +608,62 @@ def scan(media_path, duration=None, *, chat_path=None, source_id=None, chat_offs
     viewers = viewer_curve(viewer_clips, len(hype))
     if viewers.any():
         hype = hype + 0.5 * _unit(viewers)
+    # Give replays a supporting vote. Isolated, strong replay peaks still
+    # seed candidates when there is no chat or loud audio to go on.
+    replay = np.zeros(seconds, dtype="float32")
+    for point in replay_points:
+        center = min(seconds - 1, int(point["time"]))
+        lo, hi = max(0, center - 12), min(seconds, center + 13)
+        weight = 0.48 * min(1.0, point["interest"] / 0.7)
+        replay[lo:hi] = np.maximum(replay[lo:hi], weight * (1.0 - np.abs(np.arange(lo, hi) - center) / 13))
+    hype = hype + replay
+    storyboard = visual_scan() if visual_scan else {}
+    visual_points = storyboard.get("points", [])
+    visual = np.zeros(seconds, dtype="float32")
+    for point in visual_points:
+        center = min(seconds - 1, round(point["time"]))
+        lo, hi = max(0, center - 8), min(seconds, center + 9)
+        weight = 0.25 + 0.28 * point["strength"]
+        visual[lo:hi] = np.maximum(visual[lo:hi], weight * (1 - np.abs(np.arange(lo, hi) - center) / 9))
+    hype = hype + 0.62 * visual
     found = windows(hype, total, min_secs=min_secs, max_secs=max_secs, limit=limit)
+    if visual_points:
+        # Low-speech events have a path into the shortlist even when the
+        # stream's loudest reactions set the combined curve's peak floor.
+        for lead in windows(visual, total, min_secs=min_secs, max_secs=max_secs, limit=6, floor=0.4):
+            if all(lead["start"] >= w["end"] or lead["end"] <= w["start"] for w in found):
+                lead["hype"] = round(float(hype[lead["peak"]]), 3)
+                found.append(lead)
+        found.sort(key=lambda w: -w["hype"])
+    if callable(context_points):
+        context_points = context_points()
+    if context_points:
+        found = _with_context(found, context_points, hype, replay, total, min_secs, max_secs, limit)
     for w in found:
+        # Plain Python numbers: numpy's float64 is a float subclass, and the
+        # strict number checks downstream (review_transcript, candidate_review)
+        # test the exact type, so numpy windows were silently dropped there and
+        # a stream without captions got no speech recognition at all.
+        for key in ("start", "end", "hype", "area"):
+            if isinstance(w.get(key), (int, float, np.number)) and not isinstance(w.get(key), bool):
+                w[key] = float(w[key])
+        if isinstance(w.get("peak"), (int, float, np.number)) and not isinstance(w.get("peak"), bool):
+            w["peak"] = int(w["peak"]) if float(w["peak"]).is_integer() else float(w["peak"])
         w["signals"] = describe(w, chat_raw, chat_z[int(round(lag)):] if len(chat_z) else chat_z,
                                 voice, features, lag)
+        if context := w.pop("context", None):
+            w["signals"][context["kind"]] = context
         clipped = sum(1 for c in viewer_clips or []
                       if isinstance(c, dict) and c.get("start", 0) < w["end"] and c.get("end", 0) > w["start"])
         if clipped:
             w["signals"]["viewer_clips"] = clipped
+        interest = max((p["interest"] for p in replay_points if w["start"] <= p["time"] < w["end"]), default=0)
+        if interest:
+            w["signals"]["replay_interest"] = interest
+        visual_lead = max((p for p in visual_points if w["start"] <= p["time"] < w["end"]),
+                          key=lambda p: p["strength"], default=None)
+        if visual_lead is not None:
+            w["signals"]["visual"] = visual_lead
     markers = []
     if features is not None:
         for p in np.argsort(-voice)[:400]:
@@ -528,6 +677,9 @@ def scan(media_path, duration=None, *, chat_path=None, source_id=None, chat_offs
     coarse = [round(float(hype[i:i + step].max()), 3) for i in range(0, len(hype), step)]
     return {"candidates": found, "lag": lag, "lag_confidence": confidence, "chat_status": status,
             "chat_until": chat_until,
+            "gameplay_chat": reaction_points(chat_raw, chat_z, lag),
+            "gameplay_audio": acoustic.peaks() if acoustic and features is not None else [],
             "voice": features is not None,
+            "storyboard": storyboard,
             "markers": {"voice": sorted(markers, key=lambda m: m["time"])},
             "curve": {"step": step, "values": coarse}}

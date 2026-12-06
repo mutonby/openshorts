@@ -105,6 +105,16 @@ def guarded():
         _state.depth -= 1
 
 
+def guarded_downloader(downloader_class, options):
+    """Keep yt-dlp requests guarded inside its fragment worker threads too."""
+    class GuardedDownloader(downloader_class):
+        def urlopen(self, *args, **kwargs):
+            with guarded():
+                return super().urlopen(*args, **kwargs)
+
+    return GuardedDownloader(options)
+
+
 def assert_public_urls(info) -> None:
     """Check every URL an extracted yt-dlp ``info`` would hand to an external
     downloader (ffmpeg resolves and redirects on its own, past the hook)."""

@@ -29,15 +29,31 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from queue import Full, Queue
+
+from jsonfile import write_json_atomic
+
+try:
+    import fcntl
+except ImportError:  # Native Windows still uses the process lock and atomic replace.
+    fcntl = None
 
 MIN_VIEWS = 15
 MIN_APPROVALS = 20
+MAX_TRAINING_EXAMPLES = 5000
+MAX_EXAMPLES = 20000
+MAX_POSTS_PER_EXAMPLE = 50
 LEVELS = {"weak": 0.0, "clear": 1.0, "strong": 2.0}
 FEATURES = ("hype", "chat_excitement", "chat_ratio", "clip_requests", "viewer_clips",
             "voice_excitement", "laughing", "virality", "hook", "visual_action", "reaction",
             "clarity", "payoff", "duration", "alert")
 _lock = threading.Lock()
+_fit_lock = threading.Lock()
+_queue_lock = threading.Lock()
+_updates = Queue(maxsize=128)
+_worker = None
 _model_cache = {"mtime": None, "model": None}
 
 
@@ -49,6 +65,33 @@ def enabled():
 def directory():
     configured = os.environ.get("LEARNING_DIR", "").strip()
     return Path(configured) if configured else Path(os.environ.get("OUTPUT_DIR", "output")) / ".learning"
+
+
+def enqueue(action):
+    """Accept best-effort learning updates through one bounded background queue."""
+    global _worker
+    if not enabled():
+        return
+    try:
+        _updates.put_nowait(action)
+    except Full:
+        print("[learning] Update skipped because the queue is full")
+        return
+    with _queue_lock:
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_run_updates, name="clip-learning", daemon=True)
+            _worker.start()
+
+
+def _run_updates():
+    while True:
+        action = _updates.get()
+        try:
+            action()
+        except Exception as error:
+            print(f"[learning] Update failed ({type(error).__name__})")
+        finally:
+            _updates.task_done()
 
 
 def features(clip):
@@ -86,9 +129,6 @@ def features(clip):
     }
 
 
-from contextlib import contextmanager
-
-
 @contextmanager
 def _db():
     """One connection under the module lock, committed and closed."""
@@ -105,11 +145,33 @@ def _connect():
     folder = directory()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = sqlite3.connect(folder / "learning.sqlite3", timeout=10)
-    db.execute("""CREATE TABLE IF NOT EXISTS examples (
-        key TEXT PRIMARY KEY, job_id TEXT NOT NULL, features TEXT NOT NULL,
-        approved INTEGER, views REAL, request_id TEXT, post_url TEXT, updated REAL)""")
-    db.execute("CREATE INDEX IF NOT EXISTS examples_request ON examples(request_id)")
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    db.execute("""CREATE TABLE IF NOT EXISTS examples (
+                        key TEXT PRIMARY KEY, job_id TEXT NOT NULL, features TEXT NOT NULL,
+                        approved INTEGER, views REAL, request_id TEXT, post_url TEXT, updated REAL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS example_posts (
+                        request_id TEXT NOT NULL, example_key TEXT NOT NULL REFERENCES examples(key) ON DELETE CASCADE,
+                        views REAL, created REAL NOT NULL, PRIMARY KEY (request_id, example_key))""")
+                    db.execute("CREATE INDEX IF NOT EXISTS example_posts_by_clip ON example_posts(example_key, created DESC)")
+                    db.execute("CREATE INDEX IF NOT EXISTS examples_by_update ON examples(updated DESC, key)")
+                    db.execute("""INSERT OR IGNORE INTO example_posts(request_id, example_key, views, created)
+                        SELECT request_id, key, views, COALESCE(updated, 0) FROM examples WHERE request_id IS NOT NULL""")
+                    _trim_examples(db)
+                    db.execute("PRAGMA user_version=1")
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def _trim_examples(db):
+    db.execute("""DELETE FROM examples WHERE key IN (
+        SELECT key FROM examples ORDER BY updated DESC, key LIMIT -1 OFFSET ?)""", (MAX_EXAMPLES,))
 
 
 def _key(job_id, clip):
@@ -124,6 +186,7 @@ def record_review(job_id, shorts):
         for clip in shorts or []:
             db.execute("INSERT OR IGNORE INTO examples(key, job_id, features, updated) VALUES (?,?,?,?)",
                        (_key(job_id, clip), job_id, json.dumps(features(clip)), time.time()))
+        _trim_examples(db)
 
 
 def record_approval(job_id, shorts, selected_ids):
@@ -136,17 +199,25 @@ def record_approval(job_id, shorts, selected_ids):
             db.execute("""INSERT INTO examples(key, job_id, features, approved, updated) VALUES (?,?,?,?,?)
                           ON CONFLICT(key) DO UPDATE SET approved=excluded.approved, updated=excluded.updated""",
                        (_key(job_id, clip), job_id, json.dumps(features(clip)), int(i in chosen), time.time()))
+        _trim_examples(db)
     refit()
 
 
 def record_post(job_id, clip, request_id):
-    """A clip posted through Upload-Post: its request id links the views."""
+    """Record each Upload-Post request against the clip it published."""
     if not enabled() or not request_id:
         return
     with _db() as db:
-        db.execute("""INSERT INTO examples(key, job_id, features, approved, request_id, updated) VALUES (?,?,?,1,?,?)
-                      ON CONFLICT(key) DO UPDATE SET request_id=excluded.request_id, updated=excluded.updated""",
-                   (_key(job_id, clip), job_id, json.dumps(features(clip)), str(request_id), time.time()))
+        key, now = _key(job_id, clip), time.time()
+        db.execute("""INSERT INTO examples(key, job_id, features, approved, updated) VALUES (?,?,?,1,?)
+                      ON CONFLICT(key) DO UPDATE SET updated=excluded.updated""",
+                   (key, job_id, json.dumps(features(clip)), now))
+        db.execute("INSERT OR IGNORE INTO example_posts(request_id, example_key, created) VALUES(?,?,?)",
+                   (str(request_id), key, now))
+        db.execute("""DELETE FROM example_posts WHERE example_key=? AND request_id IN (
+            SELECT request_id FROM example_posts WHERE example_key=? ORDER BY created DESC, request_id LIMIT -1 OFFSET ?)""",
+                   (key, key, MAX_POSTS_PER_EXAMPLE))
+        _trim_examples(db)
 
 
 def sync_views(rows):
@@ -165,15 +236,19 @@ def sync_views(rows):
     per_request = {}
     for (request_id, _platform, _post), views in totals.items():
         per_request[request_id] = per_request.get(request_id, 0.0) + views
-    changed = 0
+    changed = set()
     with _db() as db:
         for request_id, views in per_request.items():
-            changed += db.execute("UPDATE examples SET views=?, updated=? WHERE request_id=? AND "
-                                  "(views IS NULL OR views < ?)",
-                                  (views, time.time(), request_id, views)).rowcount
+            changed.update(row[0] for row in db.execute(
+                """UPDATE example_posts SET views=? WHERE request_id=? AND (views IS NULL OR views < ?)
+                   RETURNING example_key""", (views, request_id, views),
+            ))
+        db.executemany("""UPDATE examples SET views=(
+            SELECT SUM(views) FROM example_posts WHERE example_key=examples.key), updated=? WHERE key=?""",
+                       ((time.time(), key) for key in changed))
     if changed:
         refit()
-    return changed
+    return len(changed)
 
 
 def _matrix(rows):
@@ -201,15 +276,27 @@ def _fit_logistic(x, y, alpha=1.0, steps=800, rate=0.3):
 
 
 def refit():
-    """Refit and save the model from every outcome so far. Returns its kind
-    ("views", "approvals") or None when there is not enough to learn from."""
+    """Fit one model at a time from recent outcomes and publish it atomically."""
     if not enabled():
         return None
+    folder = directory()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _fit_lock, (folder / "model.lock").open("ab") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return _refit(folder / "model.json")
+
+
+def _refit(path):
     import numpy as np
 
     with _db() as db:
-        viewed = db.execute("SELECT features, views FROM examples WHERE views IS NOT NULL").fetchall()
-        judged = db.execute("SELECT features, approved FROM examples WHERE approved IS NOT NULL").fetchall()
+        viewed = db.execute("""SELECT features, views FROM examples WHERE views IS NOT NULL
+            ORDER BY updated DESC, key LIMIT ?""", (MAX_TRAINING_EXAMPLES,)).fetchall()
+        judged = [] if len(viewed) >= MIN_VIEWS else db.execute(
+            """SELECT features, approved FROM examples WHERE approved IS NOT NULL
+            ORDER BY updated DESC, key LIMIT ?""", (MAX_TRAINING_EXAMPLES,),
+        ).fetchall()
     kind, rows, target = None, None, None
     if len(viewed) >= MIN_VIEWS:
         kind, rows = "views", viewed
@@ -217,7 +304,6 @@ def refit():
     elif len(judged) >= MIN_APPROVALS and 0 < sum(a for _, a in judged) < len(judged):
         kind, rows = "approvals", judged
         target = np.array([float(a) for _, a in judged])
-    path = directory() / "model.json"
     if kind is None:
         return None
     x = _matrix([f for f, _ in rows])
@@ -233,9 +319,7 @@ def refit():
         scale = {}
     model = {"kind": kind, "features": list(FEATURES), "mean": mean.tolist(), "std": std.tolist(),
              "weights": weights.tolist(), "examples": len(rows), "scale": scale, "fitted_at": time.time()}
-    tmp = path.with_suffix(".partial")
-    tmp.write_text(json.dumps(model))
-    tmp.replace(path)
+    write_json_atomic(path, model)
     _model_cache["mtime"] = None
     return kind
 

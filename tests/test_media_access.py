@@ -227,15 +227,21 @@ class TestMediaToken:
 
 
 class TestRenderBody:
-    def test_media_token_is_dropped_from_the_render_video_url(self, monkeypatch):
+    def test_media_token_is_dropped_from_the_render_video_url(self, monkeypatch, tmp_path):
         monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
         monkeypatch.setattr(app_module, "_job_record", lambda job_id: {"user_id": None})
+        monkeypatch.setitem(app_module.jobs, JOB, {"user_id": None})
+        directory = tmp_path / JOB
+        directory.mkdir()
+        (directory / "clip_1.mp4").touch()
+        (directory / "fixture_metadata.json").write_text("{}")
 
         async def no_check(request, record):
             return None
         monkeypatch.setattr(app_module, "_assert_job_owner", no_check)
-        body = {"jobId": JOB, "props": {
+        body = {"jobId": JOB, "clipIndex": 0, "props": {
             "durationInFrames": 30, "fps": 30, "width": 1080, "height": 1920,
             "videoUrl": f"https://api.example.test{CLIP}?mt=abc.123.def"}}
         asyncio.run(app_module._check_render_body(None, body))
-        assert body["props"]["videoUrl"] == f"https://api.example.test{CLIP}"
+        assert body["props"]["videoUrl"] == CLIP

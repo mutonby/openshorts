@@ -12,9 +12,11 @@ Pipeline:
   7. Composite final video with subtitles (FFmpeg)
 """
 
+import contextlib
 import os
 import re
 import json
+import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import time
 import subprocess
 
@@ -147,6 +149,38 @@ Be thorough. Use REAL data from your search results, not made-up information."""
     research["grounding_sources"] = sources
     print(f"[SaaSShorts] ✅ Web research complete: {len(sources)} sources found")
     return research
+
+
+def _download_media(url: str, path: str, timeout: float) -> str:
+    """Fetch a generated image or video (a fal.ai result URL) to ``path``.
+
+    A refused or expired link used to be written out as is: the provider's
+    error page saved as the .png/.mp4, and the failure surfaced later as an
+    unreadable file in ffmpeg. The status and a non-empty body are checked,
+    the file appears only complete (temp + rename), and the fetch resolves
+    public addresses only (ssrf_guard), like every server-side fetch."""
+    import ssrf_guard
+    from security_utils import assert_public_url
+
+    assert_public_url(url)
+    tmp = f"{path}.part"
+    try:
+        with ssrf_guard.guarded(), httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with client.stream("GET", url) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"Media download failed (HTTP {response.status_code}).")
+                size = 0
+                with open(tmp, "wb") as f:
+                    for chunk in response.iter_bytes():
+                        size += len(chunk)
+                        f.write(chunk)
+        if size == 0:
+            raise RuntimeError("Media download returned an empty file.")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return path
 
 
 def scrape_website(url: str) -> dict:
@@ -363,11 +397,13 @@ Return a JSON object:
 IMPORTANT: Use REAL pain points from user reviews when available. Real frustrations make the best UGC content.
 Include 5-8 pain points, 4-6 emotional hooks, and 4+ viral angles."""
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
+    response = llm_route.respond(
+        "text", prompt,
+        lambda: client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        ))
 
     raw = response.text
     if not raw:
@@ -745,10 +781,7 @@ def generate_actor_images(
             raise Exception(f"No images in actor result: {list(result.keys())}")
         img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
         img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img_url)
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
+        _download_media(img_url, img_path, 60.0)
         print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
         return img_path
 
@@ -758,18 +791,6 @@ def generate_actor_images(
             paths.append(future.result())
 
     return sorted(paths)
-
-    paths = []
-    for i, img in enumerate(result.get("images", [])):
-        img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img["url"])
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
-        paths.append(img_path)
-        print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
-
-    return paths
 
 
 def generate_actor_image(
@@ -884,10 +905,7 @@ def generate_talking_head(
     video_url = result["video"]["url"]
 
     # Download video
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _download_media(video_url, output_path, 180.0)
 
     print(f"[SaaSShorts] ✅ Talking head: {output_path}")
     return output_path
@@ -940,10 +958,7 @@ def generate_talking_head_lowcost(
             raise Exception(f"No video in Hailuo result: {hailuo_result}")
 
         # Save Hailuo clip locally for retry cache
-        with httpx.Client(timeout=180.0) as client:
-            vid_resp = client.get(hailuo_video_url)
-            with open(hailuo_cache_path, "wb") as f:
-                f.write(vid_resp.content)
+        _download_media(hailuo_video_url, hailuo_cache_path, 180.0)
 
         print(f"[SaaSShorts]   Hailuo 2.3 Fast 6s clip ready (cached for retry).")
 
@@ -967,10 +982,7 @@ def generate_talking_head_lowcost(
     else:
         raise Exception(f"No video in VEED Lipsync result: {lipsync_result}")
 
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(lipsync_video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _download_media(lipsync_video_url, output_path, 180.0)
 
     print(f"[SaaSShorts] ✅ Talking head (low cost): {output_path}")
     return output_path
@@ -1005,10 +1017,7 @@ def generate_broll(
         raise Exception(f"No images in b-roll result: {list(result.keys())}")
     img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
 
-    with httpx.Client(timeout=60.0) as client:
-        img_resp = client.get(img_url)
-        with open(img_path, "wb") as f:
-            f.write(img_resp.content)
+    _download_media(img_url, img_path, 60.0)
 
     # Step 2: Ken Burns effect — slow zoom in with slight pan
     fps = 30
@@ -1036,7 +1045,7 @@ def generate_broll(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True, capture_output=True)
+    _encode(cmd, output_path, quiet=True)
 
     # Cleanup temp image
     if os.path.exists(img_path):
@@ -1050,22 +1059,51 @@ def generate_broll(
 # Phase 4: Compositing (FFmpeg)
 # ═══════════════════════════════════════════════════════════════════════
 
+ENCODE_TIMEOUT_SECONDS = 1800
+
+
+def _encode(cmd, output_path, timeout=ENCODE_TIMEOUT_SECONDS, quiet=False):
+    """Run an ffmpeg command whose last argument is ``output_path`` into a
+    temporary name and move it into place only once it finished.
+
+    A retry reuses the job directory and takes any non-empty file as done, so
+    an encode that died part-way used to become a permanent broken input. The
+    timeout keeps a hung ffmpeg from holding the job thread for good.
+    """
+    assert cmd[-1] == output_path
+    root, ext = os.path.splitext(output_path)
+    partial = f"{root}.part{ext}"  # same extension: ffmpeg picks the muxer from it
+    try:
+        subprocess.run([*cmd[:-1], partial], check=True, timeout=timeout,
+                       capture_output=quiet)
+        os.replace(partial, output_path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
+        raise
+    return output_path
+
+
 def _get_media_duration(path: str) -> float:
-    """Get duration of a media file using ffprobe."""
+    """Get duration of a media file using ffprobe.
+
+    Raises when the file cannot be read: a guessed 30 s used to hide a broken
+    input until the composite failed on it with a less useful error.
+    """
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         path,
     ]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        output = result.stdout.strip()
-        if output:
-            return float(output)
-    except Exception as e:
-        print(f"[SaaSShorts] ⚠️ ffprobe failed for {path}: {e}")
-    return 30.0  # Fallback to 30s estimate
+        duration = float(result.stdout.strip())
+    except ValueError:
+        duration = 0.0
+    if result.returncode != 0 or not duration > 0:
+        raise RuntimeError(f"could not read the duration of {os.path.basename(path)}")
+    return duration
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -1156,33 +1194,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return output_path
 
 
-def generate_srt_from_script(segments: list, output_path: str) -> str:
-    """Fallback: generate basic SRT from script segments (used if no audio available)."""
-    srt_content = ""
-    index = 1
-    for seg in segments:
-        text = seg.get("subtitle_text") or seg.get("narration", "")
-        if not text:
-            continue
-        words = text.split()
-        chunk_size = 3
-        start_time = seg["start"]
-        end_time = seg["end"]
-        duration = end_time - start_time
-        chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
-        chunk_dur = duration / max(len(chunks), 1)
-        for i, chunk in enumerate(chunks):
-            cs = start_time + i * chunk_dur
-            ce = min(start_time + (i + 1) * chunk_dur, end_time)
-            h, m, s, ms = int(cs//3600), int((cs%3600)//60), int(cs%60), int((cs-int(cs))*1000)
-            h2, m2, s2, ms2 = int(ce//3600), int((ce%3600)//60), int(ce%60), int((ce-int(ce))*1000)
-            srt_content += f"{index}\n{h:02d}:{m:02d}:{s:02d},{ms:03d} --> {h2:02d}:{m2:02d}:{s2:02d},{ms2:03d}\n{' '.join(chunk).upper()}\n\n"
-            index += 1
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(srt_content)
-    return output_path
-
-
 def composite_video(
     talking_head_path: str,
     broll_clips: List[Dict],
@@ -1220,7 +1231,7 @@ def composite_video(
             "-c:a", "aac", "-b:a", "128k",
             output_path,
         ]
-        subprocess.run(cmd, check=True)
+        _encode(cmd, output_path)
         print(f"[SaaSShorts] ✅ Final video (simple): {output_path}")
         return output_path
 
@@ -1311,7 +1322,7 @@ def composite_video(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True)
+    _encode(cmd, output_path)
     print(f"[SaaSShorts] ✅ Final video (composite): {output_path}")
     return output_path
 

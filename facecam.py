@@ -90,23 +90,6 @@ def _faces(detector, frame):
     return out
 
 
-def _persistent_face(per_frame, width):
-    """(x, y, w, h) median box of the face found at the same place in most
-    samples, or None. Several stable faces (a duo on camera): the largest."""
-    anchors = []
-    for faces in per_frame:
-        for face in faces:
-            cx, cy = face[0] + face[2] / 2, face[1] + face[3] / 2
-            group = next((g for g in anchors if math.hypot(g["cx"] - cx, g["cy"] - cy) < MAX_DRIFT * width
-                          and 0.6 < face[2] / g["w"] < 1.6), None)
-            if group is None:
-                anchors.append({"cx": cx, "cy": cy, "w": face[2], "faces": [face]})
-            else:
-                group["faces"].append(face)
-    stable = _stable_faces(anchors, len(per_frame))
-    return stable[0] if stable else None
-
-
 def _stable_faces(anchors, samples):
     """Median boxes of every face group found in most samples, largest first."""
     out = []
@@ -323,13 +306,6 @@ def _union(boxes):
     return x0, y0, x1 - x0, y1 - y0
 
 
-def _grow(box, k, width, height):
-    x, y, w, h = box
-    x0, y0 = max(0.0, x - k * w), max(0.0, y - k * h)
-    x1, y1 = min(float(width), x + w + k * w), min(float(height), y + h + k * h)
-    return x0, y0, x1 - x0, y1 - y0
-
-
 def _head_and_shoulders(people, face, width, height):
     """Hair or a beanie above the detected face, shoulders below."""
     x, y, w, h = people
@@ -520,15 +496,14 @@ def stack_layout(orig_w, orig_h, out_w, out_h, cam, *, focus="balanced", cam_pos
                              cam_position=cam_position)
 
 
-def stack_filtergraph(geometry, out_w, out_h, *, cam_zoom_cmds=None, scale_flags=None):
+def stack_filtergraph(geometry, out_w, out_h, *, cam_zoom_filter=None, scale_flags=None):
     """[0:v] -> [v]: the facecam band and the gameplay band, stacked (crop,
     scale, gblur, overlay and vstack only, so the GPU renderer reads it).
     A card shows the whole overlay over a blurred copy of itself; a game
     picture shorter than its band sits on a blurred fill of the game.
-    ``cam_zoom_cmds``: a sendcmd file driving ``crop@pz`` inside the facecam
-    band for the punch-in. ``scale_flags`` (e.g. "lanczos") sharpens the
-    upscales where the encoder is FFmpeg."""
-    from ffmpeg_utils import escape_filter_value, blurred_backdrop
+    ``cam_zoom_filter`` adds the punch-in within the facecam band.
+    ``scale_flags`` (e.g. "lanczos") sharpens the upscales in FFmpeg."""
+    from ffmpeg_utils import blurred_backdrop
 
     flags = f":flags={scale_flags}" if scale_flags else ""
     cw, ch, cx, cy = geometry["cam_crop"]
@@ -536,10 +511,7 @@ def stack_filtergraph(geometry, out_w, out_h, *, cam_zoom_cmds=None, scale_flags
     cam_h, game_h = geometry["cam_h"], geometry["game_h"]
     pic_h = geometry.get("game_pic_h", game_h)
     card = geometry.get("card")
-    punch = ""
-    if cam_zoom_cmds:
-        punch = (f",sendcmd=f='{escape_filter_value(cam_zoom_cmds)}',"
-                 f"crop@pz=w={out_w}:h={cam_h}:x=0:y=0,scale={out_w}:{cam_h}")
+    punch = f",{cam_zoom_filter}" if cam_zoom_filter else ""
     parts = []
     if card:
         parts.append("[0:v]split=4[camsrc][cambg][gamesrc][gamebg]" if pic_h < game_h

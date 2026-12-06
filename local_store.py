@@ -11,6 +11,23 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
+RECORD_STATUS = "json_extract(data, '$.status')"
+WORKFLOW_ID = "json_extract(data, '$.workflow_id')"
+QUEUE_ORDER = "COALESCE(json_extract(data, '$.order'), 0), json_extract(data, '$.created_at'), id"
+METRICS_ORDER = (
+    "COALESCE(json_extract(data, '$.metrics_attempted_at'), "
+    "json_extract(data, '$.metrics_checked_at'), json_extract(data, '$.registered_at'))"
+)
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS records_recent ON records(collection, updated DESC, id)",
+    f"CREATE INDEX IF NOT EXISTS records_status ON records(collection, {RECORD_STATUS})",
+    f"CREATE INDEX IF NOT EXISTS records_workflow ON records(collection, {WORKFLOW_ID}, updated DESC, id)",
+    f"CREATE INDEX IF NOT EXISTS records_queue ON records({RECORD_STATUS}, {QUEUE_ORDER}) WHERE collection='queue'",
+    f"CREATE INDEX IF NOT EXISTS records_metrics ON records({METRICS_ORDER}, id) WHERE collection='campaign_native_posts'",
+    "CREATE INDEX IF NOT EXISTS records_post_earnings ON records("
+    "json_extract(data, '$.tracked_post_id'), json_extract(data, '$.status')) WHERE collection='earnings'",
+)
+
 
 def require_local_admin(request):
     def loopback(name):
@@ -20,7 +37,12 @@ def require_local_admin(request):
             return name == "localhost"
 
     host = request.client.host if request.client else ""
-    local = loopback(host)
+    # The client address may come from X-Forwarded-For (uvicorn's proxy
+    # headers trust the private network), so a computer on the LAN could send
+    # "X-Forwarded-For: 127.0.0.1" and pass as this one. A request that went
+    # through any proxy is not local administration, whatever it claims.
+    forwarded = bool(request.headers.get("x-forwarded-for") or request.headers.get("forwarded"))
+    local = loopback(host) and not forwarded
     if not local and os.environ.get("LOCAL_ALLOW_REMOTE_ADMIN") != "1":
         raise HTTPException(403, "Local administration is only available on this computer.")
     try:
@@ -78,7 +100,7 @@ class Store:
         return directory
 
     @contextmanager
-    def transaction(self):
+    def reader(self):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         selected = self._private_directory()
         if selected != self.directory:
@@ -89,25 +111,45 @@ class Store:
             raise ValueError("The local settings store cannot be a symbolic link")
         os.chmod(self.directory, 0o700)
         connection = sqlite3.connect(self.path, timeout=20)
-        os.chmod(self.path, 0o600)
-        connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA busy_timeout=20000")
-            connection.execute("CREATE TABLE IF NOT EXISTS records (collection TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(collection,id))")
-            connection.execute("BEGIN IMMEDIATE")
+            os.chmod(self.path, 0o600)
+            connection.row_factory = sqlite3.Row
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                self._initialize(connection)
             yield connection
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
         finally:
             connection.close()
 
     @staticmethod
+    def _initialize(connection):
+        if connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("PRAGMA user_version").fetchone()[0] >= 1:
+                return
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS records (collection TEXT NOT NULL, id TEXT NOT NULL, "
+                "data TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(collection,id))"
+            )
+            for statement in _INDEXES:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version=1")
+
+    @contextmanager
+    def transaction(self):
+        with self.reader() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+
+    @staticmethod
+    def decode(row):
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
     def read(connection, collection, ident):
         row = connection.execute("SELECT data FROM records WHERE collection=? AND id=?", (collection, ident)).fetchone()
-        return json.loads(row[0]) if row else None
+        return Store.decode(row)
 
     @staticmethod
     def write(connection, collection, ident, data):
@@ -119,20 +161,26 @@ class Store:
         return data
 
     def get(self, collection, ident):
-        with self.transaction() as connection:
+        with self.reader() as connection:
             return self.read(connection, collection, ident)
 
     def put(self, collection, ident, data):
         with self.transaction() as connection:
             return self.write(connection, collection, ident, data)
 
-    def all(self, collection, limit=500):
-        with self.transaction() as connection:
-            if limit is None:
-                rows = connection.execute("SELECT data FROM records WHERE collection=? ORDER BY updated DESC", (collection,))
-            else:
-                rows = connection.execute("SELECT data FROM records WHERE collection=? ORDER BY updated DESC LIMIT ?", (collection, min(limit, 5000)))
-            return [json.loads(row[0]) for row in rows]
+    def all(self, collection, limit=500, *, where=None, params=(), order="updated DESC, id"):
+        """Filter and order in SQLite. SQL fragments come from application code."""
+        query = "SELECT data FROM records WHERE collection=?"
+        bindings = (collection, *params)
+        if where:
+            query += f" AND ({where})"
+        if order:
+            query += f" ORDER BY {order}"
+        if limit is not None:
+            query += " LIMIT ?"
+            bindings += (min(limit, 5000),)
+        with self.reader() as connection:
+            return [json.loads(row[0]) for row in connection.execute(query, bindings)]
 
     def delete(self, collection, ident):
         with self.transaction() as connection:

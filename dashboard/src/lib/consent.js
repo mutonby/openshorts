@@ -23,8 +23,6 @@
 const STORAGE_KEY = 'openshorts_consent';
 const VERSION = 1;
 
-export const CATEGORIES = ['necessary', 'analytics', 'marketing'];
-
 const DENY_ALL = { necessary: true, analytics: false, marketing: false };
 const GRANT_ALL = { necessary: true, analytics: true, marketing: true };
 
@@ -63,8 +61,6 @@ export function refineGeo() {
 }
 
 
-const listeners = new Set();
-
 const read = () => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -76,9 +72,6 @@ const read = () => {
     return null;
   }
 };
-
-/** The stored decision, or null when the visitor has never been asked. */
-export const getConsentRecord = () => read();
 
 /** Effective permissions. Nothing but `necessary` before a decision exists. */
 export const getConsent = () => {
@@ -96,11 +89,6 @@ export const getConsent = () => {
 export const hasDecided = () => read() !== null || !isEEAVisitor();
 
 export const allows = (category) => !!getConsent()[category];
-
-export function onConsentChange(fn) {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
-}
 
 /**
  * Persist a decision and act on it immediately.
@@ -122,8 +110,6 @@ export function setConsent(choice) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch (_) { /* private mode: the decision holds for this page at least */ }
-
-  listeners.forEach((fn) => { try { fn(getConsent()); } catch (_) { /* ignore */ } });
 
   applyConsent();
   return getConsent();

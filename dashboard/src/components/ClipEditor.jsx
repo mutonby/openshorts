@@ -13,6 +13,8 @@ import CueEffectsEditor from './CueEffectsEditor';
 import EndCardEditor from './EndCardEditor';
 import IntroLibraryEditor from './IntroLibraryEditor';
 import MediaLibraryPicker from './MediaLibraryPicker';
+import SpeechCleanup from './SpeechCleanup';
+import ContextualGraphics from './ContextualGraphics';
 import { brollSpans } from '../lib/brollTimeline';
 
 // Full-screen clip editor: shows WHICH source segments a clip was cut from,
@@ -136,6 +138,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const [endcardAssets, setEndcardAssets] = useState([]);
     const [renderedEndcard, setRenderedEndcard] = useState(null);
     const [renderedCueEffects, setRenderedCueEffects] = useState([]);
+    const [savedGraphics, setSavedGraphics] = useState([]);
 
     const [snapToWords, setSnapToWords] = useState(true);
     const [reapplyCaptions, setReapplyCaptions] = useState(true);
@@ -146,6 +149,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // The recipe of the currently RENDERED preview (playhead maps onto it).
     const [renderedSegments, setRenderedSegments] = useState(null);
     const [previewUrl, setPreviewUrl] = useState(null);
+    const [currentFile, setCurrentFile] = useState('');
+    const [canUndoCleanup, setCanUndoCleanup] = useState(false);
+    const [canUndoBroll, setCanUndoBroll] = useState(false);
+    const [canUndoGraphics, setCanUndoGraphics] = useState(false);
     const [rendering, setRendering] = useState(false);
     const [renderSeconds, setRenderSeconds] = useState(0);
     const [renderError, setRenderError] = useState(null);
@@ -234,6 +241,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
                 setRenderedEndcard(data.endcard || null);
                 setRenderedCueEffects(data.cue_effects || []);
+                setSavedGraphics(data.graphics || []);
                 setEndcardAssets(data.endcard_assets || []);
                 setRenderedBroll(data.broll || []);
                 setRenderedFilter(data.color_filter || 'original');
@@ -242,6 +250,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setRenderedFraming(data.framing || 'auto');
                 setReapplyCaptions(data.has_captions ?? true);
                 setRenderedCaptions(data.has_captions ?? true);
+                setCurrentFile(data.current_file);
+                setCanUndoCleanup(data.can_undo_speech_cleanup === true);
+                setCanUndoBroll(data.can_undo_contextual_broll === true);
+                setCanUndoGraphics(data.can_undo_contextual_graphics === true);
                 setPreviewUrl(getApiUrl(`/videos/${jobId}/${data.current_file}`));
             } catch (e) {
                 if (!cancelled) setLoadError(e.detail || e.message || 'could not load the clip recipe');
@@ -697,6 +709,17 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // pending) short-circuits to the old behaviour: no jumps, no bookkeeping.
     // Reaching a boundary the file cannot cross snaps currentTime BACK onto it:
     // the frame left on screen is the endpoint itself, not the overshoot.
+    // The play loop runs every frame so a trimmed endpoint is enforced to the
+    // frame, but moving the playhead state that often re-rendered the whole
+    // editor 60 times a second. While playing, the visible playhead moves at
+    // most ~15 times a second; a paused video and every jump stay exact.
+    const lastPlayheadRef = useRef(0);
+    const followPlayhead = useCallback((v, t) => {
+        if (!v.paused && Math.abs(t - lastPlayheadRef.current) < 1 / 15) return;
+        lastPlayheadRef.current = t;
+        setPlayhead(t);
+    }, []);
+
     const stepPlayback = useCallback((v) => {
         if (dragRef.current?.kind === 'scrub') return;   // seeks report a frame late
         if (v.currentTime < introOffset) { setPlayhead(0); return; }
@@ -707,7 +730,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             }
             endcardPreviewRef.current = false;
         }
-        if (!dirty) { setPlayhead(Math.min(v.currentTime - introOffset, totalOf(segments))); return; }
+        if (!dirty) { followPlayhead(v, Math.min(v.currentTime - introOffset, totalOf(segments))); return; }
 
         let i = playSpanRef.current;
         let sp = coverage[i];
@@ -715,7 +738,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
         const spEnd = sp.rendered !== null ? sp.rendered + (sp.end - sp.start) : null;
         if (spEnd !== null && v.currentTime < spEnd - COVERAGE_EPSILON) {
-            setPlayhead(sp.start + (v.currentTime - sp.rendered));
+            followPlayhead(v, sp.start + (v.currentTime - sp.rendered));
             return;
         }
 
@@ -734,7 +757,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         playSpanRef.current = i;
         setPlayhead(next.start);
         try { v.currentTime = next.rendered; } catch { /* not seekable yet */ }
-    }, [coverage, dirty, introOffset, renderedSegments, segments]);
+    }, [coverage, dirty, followPlayhead, introOffset, renderedSegments, segments]);
 
     const onClipTimeUpdate = useCallback((e) => stepPlayback(e.target), [stepPlayback]);
 
@@ -758,6 +781,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         playRafRef.current = requestAnimationFrame(tick);
     }, [stepPlayback, stopPlayLoop]);
     useEffect(() => stopPlayLoop, [stopPlayLoop]);
+    // Paused: the throttled playhead lands exactly where playback stopped.
+    const onClipPause = useCallback((e) => {
+        stopPlayLoop();
+        stepPlayback(e.target);
+    }, [stepPlayback, stopPlayLoop]);
 
     // The native controls scrub the FILE; bring that back onto the clip.
     const onClipSeeked = useCallback((e) => {
@@ -868,8 +896,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     };
 
     // ---- keyboard -----------------------------------------------------------
+    // The handler reads this render's state through a ref, so the listener is
+    // added once instead of removed and added again on every render.
+    const onKeyRef = useRef(null);
     useEffect(() => {
-        const onKey = (e) => {
+        onKeyRef.current = (e) => {
+            if (e.defaultPrevented || e.target?.closest?.('dialog[open]')) return;
             const tag = (e.target?.tagName || '').toLowerCase();
             const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
             if (e.key === 'Escape') {
@@ -909,9 +941,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 sendToClip('replace');
             }
         };
+    });
+    useEffect(() => {
+        const onKey = (e) => onKeyRef.current?.(e);
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    });
+    }, []);
 
     // ---- re-render ----------------------------------------------------------
     useEffect(() => {
@@ -920,6 +955,32 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         const t = setInterval(() => setRenderSeconds((s) => s + 1), 1000);
         return () => clearInterval(t);
     }, [rendering]);
+
+    function acceptRender(data) {
+        const savedSegments = data.recipe.segments.map((s) => ({ ...s }));
+        setRenderedSegments(savedSegments);
+        setRenderedFraming(data.framing || 'auto');
+        setFraming(data.framing || 'auto');
+        setReapplyCaptions(data.has_captions ?? reapplyCaptions);
+        setRenderedCaptions(data.has_captions ?? reapplyCaptions);
+        dispatch({ type: 'init', segments: savedSegments, broll: data.broll,
+            colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
+            introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
+        setRenderedMusic(data.music || null);
+        setRenderedBottomVideo(data.bottom_video_asset_id || null);
+        setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
+        setRenderedEndcard(data.endcard || null);
+        setRenderedCueEffects(data.cue_effects || []);
+        setSavedGraphics(data.graphics || []);
+        setRenderedBroll(data.broll || []);
+        setRenderedFilter(data.color_filter || 'original');
+        setCurrentFile(data.new_video_url.split('?')[0].split('/').pop());
+        setCanUndoCleanup(data.can_undo_speech_cleanup === true);
+        setCanUndoBroll(data.can_undo_contextual_broll === true);
+        setCanUndoGraphics(data.can_undo_contextual_graphics === true);
+        setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+        onRerendered?.(clipIndex, data);
+    }
 
     const doRender = async () => {
         if (!canRender) return;
@@ -950,24 +1011,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 try { detail = (await res.json()).detail || detail; } catch { /* keep fallback */ }
                 throw new Error(detail);
             }
-            const data = await res.json();
-            setRenderedSegments(data.recipe.segments.map((s) => ({ ...s })));
-            setRenderedFraming(data.framing || 'auto');
-            setFraming(data.framing || 'auto');
-            setReapplyCaptions(data.has_captions ?? reapplyCaptions);
-            setRenderedCaptions(data.has_captions ?? reapplyCaptions);
-            dispatch({ type: 'init', segments: data.recipe.segments.map((s) => ({ ...s })), broll: data.broll,
-                colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
-                introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
-            setRenderedMusic(data.music || null);
-            setRenderedBottomVideo(data.bottom_video_asset_id || null);
-            setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
-            setRenderedEndcard(data.endcard || null);
-            setRenderedCueEffects(data.cue_effects || []);
-            setRenderedBroll(data.broll || []);
-            setRenderedFilter(data.color_filter || 'original');
-            setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
-            onRerendered?.(clipIndex, data);
+            acceptRender(await res.json());
             refreshMe();
         } catch (e) {
             if (e instanceof QuotaError) {
@@ -1009,6 +1053,40 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             setCaptionExport({ ...INITIAL_CAPTION_EXPORT, message: 'SRT download started.' });
         } catch (error) {
             setCaptionExport({ ...INITIAL_CAPTION_EXPORT, error: error?.message || 'Could not export captions.' });
+        }
+    }
+
+    // The saved cut as a Premiere / Final Cut / DaVinci Resolve project (+ EDL,
+    // SRT) in one zip: the editor rebuilds it from the source (nle_export.py).
+    async function exportProject() {
+        if (dirty || rendering || captionExport.pending) return;
+        setCaptionExport({ ...INITIAL_CAPTION_EXPORT, pending: true });
+        try {
+            const response = await apiFetch(`/api/clip/${jobId}/${clipIndex}/project-export`);
+            if (!response.ok) {
+                const body = await response.json().catch(() => ({}));
+                const detail = typeof body.detail === 'string' ? body.detail : 'Could not export the project.';
+                throw new Error(detail);
+            }
+            const url = URL.createObjectURL(await response.blob());
+            const download = document.createElement('a');
+            download.href = url;
+            download.download = `clip-${clipIndex + 1}-project.zip`;
+            document.body.appendChild(download);
+            download.click();
+            download.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setCaptionExport({
+                ...INITIAL_CAPTION_EXPORT,
+                message: 'Project download started: open the .xml in Premiere, the .fcpxml in Final Cut or Resolve.',
+            });
+        } catch (error) {
+            if (error instanceof QuotaError) {
+                setCaptionExport(INITIAL_CAPTION_EXPORT);
+                openQuotaWall(error, 'project_export');
+                return;
+            }
+            setCaptionExport({ ...INITIAL_CAPTION_EXPORT, error: error?.message || 'Could not export the project.' });
         }
     }
 
@@ -1446,6 +1524,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     <BrollEditor jobId={jobId} clipIndex={clipIndex} assets={brollAssets} setAssets={setBrollAssets}
                         layers={broll} setLayers={(layers) => dispatch({ type: 'commit', broll: layers })}
                         bottomVideoAssetId={bottomVideoAssetId || renderedBottomVideo}
+                        contextual={edl.contextual_broll ? { previewUrl, currentFile, canUndo: canUndoBroll, hasDraft: dirty,
+                            onReview: () => { videoRef.current?.pause(); sourceRef.current?.pause(); }, onEdited: acceptRender } : null}
                         spans={brollTimeline} segments={segments} total={total} maxLayers={edl.broll_max_layers || 12}
                         playhead={playhead} selectedWord={selectedWord} seek={(time) => {
                             setPlayhead(time);
@@ -1453,6 +1533,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             const rendered = clipToRendered(time);
                             if (videoRef.current && rendered !== null) videoRef.current.currentTime = rendered;
                         }} disabled={rendering} />
+                    {edl.contextual_graphics && <ContextualGraphics jobId={jobId} clipIndex={clipIndex}
+                        previewUrl={previewUrl} currentFile={currentFile} graphics={savedGraphics} canUndo={canUndoGraphics}
+                        disabled={rendering} hasDraft={dirty}
+                        onReview={() => { videoRef.current?.pause(); sourceRef.current?.pause(); }} onEdited={acceptRender} />}
                     <label className="block space-y-2 border-t border-rule pt-3 text-xs text-ink2">
                         <span className="eyebrow block">Looping bottom video</span>
                         <select className="input-field" value={bottomVideoAssetId || ''} disabled={rendering}
@@ -1516,6 +1600,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 onClick={() => exportCaptions('txt')} disabled={dirty || rendering || captionExport.pending}>
                                 Copy captions
                             </button>
+                            <button type="button" className="btn-quiet text-[11px] px-2 py-1 disabled:opacity-45"
+                                title="Premiere Pro XML, Final Cut / DaVinci Resolve FCPXML, EDL and SRT of this cut"
+                                onClick={exportProject} disabled={dirty || rendering || captionExport.pending}>
+                                Export to editor
+                            </button>
                         </div>
                         {dirty && (
                             <span className="badge-warn">
@@ -1538,7 +1627,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 onTimeUpdate={onClipTimeUpdate}
                                 onSeeked={onClipSeeked}
                                 onPlay={onClipPlay}
-                                onPause={stopPlayLoop}
+                                onPause={onClipPause}
                             />
                         </div>
                     </div>
@@ -1618,6 +1707,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 {/* ---- column 3 · controls ---- */}
                 <div className="w-full xl:w-[21rem] shrink-0 flex flex-col min-h-0">
                     <div className="flex-1 xl:overflow-y-auto custom-scrollbar pr-1 space-y-5">
+                        {edl.speech_cleanup && <SpeechCleanup jobId={jobId} clipIndex={clipIndex} currentFile={currentFile}
+                            previewUrl={previewUrl} canUndo={canUndoCleanup} disabled={rendering} hasDraft={dirty}
+                            onReview={() => { videoRef.current?.pause(); sourceRef.current?.pause(); }} onEdited={acceptRender} />}
                         {/* segments */}
                         <div>
                             <div className="flex items-center justify-between mb-2">

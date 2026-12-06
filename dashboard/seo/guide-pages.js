@@ -76,6 +76,10 @@ if (STARTER.monthly !== EDITIONS.cloud.lowPrice || PRO.monthly !== EDITIONS.clou
 
 const SELF_FAQ = [
   {
+    q: 'Is there an open source video clipper I can self-host?',
+    a: 'Yes. OpenShorts is an MIT-licensed open source video clipper you run with Docker Compose: AI moment detection, face-tracked 9:16 reframing and word-level subtitles, with the source video never leaving your machine. It is the only open source tool in this category; Opus Clip, Klap, Vizard and Submagic are closed-source cloud services.',
+  },
+  {
     q: 'Is there an open source version of Opus Clip?',
     a: 'Opus Clip itself is closed source and cloud only. OpenShorts is the open source alternative: MIT-licensed, self-hosted with Docker, and covering the same job of finding the best moments in a long video, reframing them to 9:16 with face tracking and burning in word-level subtitles.',
   },
@@ -124,11 +128,11 @@ const selfHosted = () => {
       'Self-host OpenShorts, the open source Opus Clip alternative: requirements, Docker quick start, your own keys, privacy, and the real cost vs per-minute credits.',
     h1: 'A self-hosted AI clip maker: requirements, setup and what it really costs',
     breadcrumb: [
-      { name: 'Open source video clipper', path: '/open-source-video-clipper' },
-      { name: 'Self-hosting guide' },
+      { name: 'Guides', path: '/how-to' },
+      { name: 'Self-hosted AI clip maker' },
     ],
     published: PUBLISHED,
-    updated: '2026-10-30',
+    updated: '2026-12-05',
     lede: `OpenShorts is the open source AI clip maker you can self-host: MIT-licensed, free with no watermark and no cap on your own machine with Docker, or hosted from ${money(STARTER.monthly)}/month for ${STARTER.minutes} minutes if you would rather not run it.`,
     cta: {
       label: 'Self-host or try it hosted',
@@ -151,10 +155,38 @@ const selfHosted = () => {
     body: `
 <p>This page is the practical half of self-hosting: what you need, the commands,
 what it costs to run and what you give up. For the licence and the case for
-open source clipping in general, see <a href="/open-source-video-clipper">the open
-source video clipper</a>; if you are not sure a clipper is what you want rather
+open source clipping in general, see <a href="#open-source-video-clipper">the open
+source video clipper</a> section below; if you are not sure a clipper is what you want rather
 than a text-to-video model, start with <a href="/open-source-ai-video-generator">the
 open source AI video generator</a> page.</p>
+
+<h2 id="open-source-video-clipper">An open source video clipper: why self-host one at all</h2>
+<p>OpenShorts is an MIT-licensed open source video clipper that runs entirely on
+your own hardware with Docker Compose; the source video never leaves the
+machine. It is the only open source tool in this category: Opus Clip, Klap,
+Vizard and Submagic are all closed-source cloud services. Three reasons come up
+again and again for running one yourself:</p>
+<ul>
+<li><strong>Privacy.</strong> Unreleased footage, client work and internal recordings should not be uploaded to a third party whose retention policy you have not read.</li>
+<li><strong>Cost at volume.</strong> A per-minute cloud tool gets expensive quickly if you process long recordings every week; self-hosting costs electricity.</li>
+<li><strong>Control.</strong> The output is opinionated. If you disagree with how it reframes or where it cuts, having the source means you change it instead of filing a feature request.</li>
+</ul>
+<p>The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe,
+YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.</p>
+<h3>What is the licence?</h3>
+<p>MIT for the core application, which means you can use it commercially, modify
+it and redistribute it. The <code>cloud/</code> directory, which holds billing,
+managed keys and the hosted-service infrastructure, is carved out under a
+separate commercial licence and is not needed to self-host.</p>
+<h3>How does it compare to the closed-source clippers?</h3>
+<p>As of ${esc(monthName(COMPETITORS['opus-clip'].checked))}, the cheapest paid
+plans are Submagic at ${esc(COMPETITORS.submagic.entryPrice)}, Klap at
+${esc(COMPETITORS.klap.entryPrice)}, Vizard at ${esc(COMPETITORS.vizard.entryPrice)}
+and Opus Clip at ${esc(COMPETITORS['opus-clip'].entryPrice)}, and none of them
+can be self-hosted or audited. The trade-off is real in both directions: they
+ship more caption presets and need no setup, and you cannot read a line of what
+they do with your video. The plan-by-plan comparisons are in
+<a href="/alternatives">the alternatives hub</a>.</p>
 
 <h2>What do you get when you self-host?</h2>
 <p>The same software as the hosted service, not a cut-down community edition.
@@ -233,7 +265,9 @@ it a context of 16k tokens (Ollama defaults to 4k and truncates silently) and a
 7-8B model or larger; 3B models do not return valid JSON reliably. Without
 Gemini, the features that need to look at frames fall back: the automatic layout
 picker uses the plain face-tracking crop, and a video with no speech cannot be
-clipped.</p>
+clipped. For what a local model actually picks, see
+<a href="/blog/qwen4-vs-gemini-clip-picker">Qwen4 on a Mac against Gemini</a>,
+measured on the same video.</p>
 
 <h2>Privacy: what leaves your machine</h2>
 <p>The video file stays where it is. Downloading, transcription, scene detection,
@@ -331,7 +365,7 @@ ${sources([
         offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
       },
     ],
-    related: ['/open-source-video-clipper', '/how-to', '/mcp'],
+    related: ['/how-openshorts-works', '/how-to', '/mcp'],
   }
 }
 
@@ -512,7 +546,7 @@ const freeCompared = () => {
     h1: 'Free AI clipping tools compared: minutes, watermark and limits',
     breadcrumb: [{ name: 'Alternatives', path: '/alternatives' }, { name: 'Free plans compared' }],
     published: PUBLISHED,
-    updated: '2026-10-30',
+    updated: '2026-12-01',
     cta: {
       label: 'Free, two ways',
       title: 'Self-host with no watermark, or try it hosted',
@@ -571,6 +605,9 @@ are watermarked, and paid plans from ${money(STARTER.monthly)}/month are not. Th
 ${vendorRows.filter((r) => r.ongoing).map((r) => `<li><strong>${esc(r.name)}:</strong> paid plans from ${esc(r.paid)}.</li>`).join('\n')}
 <li><strong>OpenShorts Cloud:</strong> ${STARTER.name} at ${money(STARTER.monthly)}/month for ${STARTER.minutes} minutes, or self-host for $0.</li>
 </ul>
+<p>Outgrowing Opus Clip's free 60 minutes is the most common case: the
+<a href="/alternatives/opus-clip">Opus Clip alternative</a> page compares its
+paid plans with ours and the free self-hosted route.</p>
 <p>To price your own monthly volume across the tools that meter minutes, use the
 calculator on <a href="/alternatives">the alternatives hub</a> or the
 <a href="/opus-clip-pricing">Opus Clip pricing breakdown</a>.</p>
@@ -632,7 +669,7 @@ const howToClip = () => ({
   h1: 'How to clip a YouTube video: 4 free ways, from a link to a vertical Short',
   breadcrumb: [{ name: 'Guides', path: '/how-to' }, { name: 'How to clip a YouTube video' }],
   published: PUBLISHED,
-  updated: PUBLISHED,
+  updated: '2026-12-01',
   cta: {
     label: 'The fast way',
     title: 'Paste a YouTube link, get vertical clips',
@@ -745,7 +782,9 @@ other people's videos.</p>
 <p>Methods 1 to 3 assume you already know which 30 seconds you want. With a
 45-minute podcast or a two-hour stream, finding them is the real work. An AI
 clipper does that part: it reads the whole video and returns the strongest
-moments already cut, reframed and captioned.</p>
+moments already cut, reframed and captioned. The
+<a href="/platforms/youtube">YouTube clipper</a> page covers the tool itself;
+here is what it does step by step.</p>
 <p>With OpenShorts:</p>
 <ol>
 <li>Paste the YouTube link (or upload the file) at openshorts.app, or in your own self-hosted copy.</li>
@@ -756,7 +795,7 @@ moments already cut, reframed and captioned.</p>
 </ol>
 <p>The same rights rule applies: use it on your own videos, on channels you
 manage, or on footage you are licensed to clip. The details for YouTube sources
-are on <a href="/platforms/youtube">the YouTube clip maker</a> page, and for
+are on the <a href="/platforms/youtube">YouTube clipper</a> page, and for
 turning a channel's long videos into Shorts, see
 <a href="/platforms/youtube-shorts">the YouTube Shorts maker</a> and
 <a href="/youtube-to-shorts-converter">the YouTube to Shorts converter</a>.</p>
@@ -1863,7 +1902,7 @@ ${nextStep(path, {
 every day. If you publish long videos, OpenShorts cuts several Shorts from each
 one and can schedule them one a day at the hour your viewers are online. See
 <a href="/platforms/youtube-shorts">the YouTube Shorts maker</a> for the clips and
-posting, <a href="/auto-clip">auto clip</a> for clipping every new upload on its
+posting, <a href="/platforms/youtube#autopilot">auto clip</a> for clipping every new upload on its
 own, and <a href="/youtube-automation">YouTube automation</a> for Autopilot, n8n
 and the API.</p>`,
   title: 'Paste a link, schedule a week of Shorts',
@@ -1889,7 +1928,7 @@ ${sources([
           ['Schedule at the winning time', 'Schedule Shorts at the slot that performs best, keep a steady rhythm, and test again every few months.'],
         ], { totalTime: 'P28D' }),
     ],
-    related: ['/platforms/youtube-shorts', '/auto-clip', '/youtube-automation'],
+    related: ['/platforms/youtube-shorts', '/platforms/youtube', '/youtube-automation'],
   })
 }
 

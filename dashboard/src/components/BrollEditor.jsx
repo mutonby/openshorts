@@ -4,11 +4,12 @@ import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
 import { MIN_BROLL_DURATION as MIN_DURATION, roundBrollTime as millis, brollCaptionStart } from '../lib/brollTimeline';
 import StockVideoSearch from './StockVideoSearch';
+import ContextualBroll from './ContextualBroll';
 
 const MAX_UPLOAD_BYTES = 40 * 1024 * 1024;
 
 export default function BrollEditor({ jobId, clipIndex, assets, setAssets, layers, setLayers, bottomVideoAssetId, spans,
-    maxLayers, segments, total, playhead, selectedWord, seek, disabled }) {
+    maxLayers, segments, total, playhead, selectedWord, seek, disabled, contextual }) {
     const [assetId, setAssetId] = useState('');
     const [previewAsset, setPreviewAsset] = useState(null);
     const [uploading, setUploading] = useState(false);
@@ -80,6 +81,7 @@ export default function BrollEditor({ jobId, clipIndex, assets, setAssets, layer
                     setPreviewAsset(null);
                 }} />
             {!assets.length && !uploading && <p className="text-xs text-muted">MP4, MOV or WebM. Up to 40 MB and 60 seconds.</p>}
+            {!selected && contextual?.canUndo && <ContextualBroll {...contextual} jobId={jobId} clipIndex={clipIndex} disabled={disabled} />}
             {selected && (
                 <>
                     <label className="block text-xs text-ink2">
@@ -96,6 +98,9 @@ export default function BrollEditor({ jobId, clipIndex, assets, setAssets, layer
                         {selected.attribution.license_url && <a href={selected.attribution.license_url} target="_blank"
                             rel="noopener noreferrer" className="underline">{selected.attribution.license || 'License'}</a>}
                     </div>}
+                    {contextual && <ContextualBroll {...contextual} jobId={jobId} clipIndex={clipIndex} asset={selected}
+                        disabled={disabled || uploading} onAssetSaved={(updated) =>
+                            setAssets(previous => previous.map(item => item.id === updated.id ? updated : item))} />}
                     <div className="flex flex-wrap gap-1.5">
                         <button type="button" className="btn-ghost text-xs py-1" onClick={deleteAsset}
                             disabled={disabled || selected.id === bottomVideoAssetId || layers.some((layer) => layer.asset_id === selected.id)}>delete unused asset</button>

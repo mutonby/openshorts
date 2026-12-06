@@ -151,7 +151,7 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
   const busy = (data?.runs || []).some((r) => r.status === 'processing' || r.status === 'queued');
   useEffect(() => {
     clearInterval(pollRef.current);
-    if (busy) pollRef.current = setInterval(load, 20000);
+    if (busy) pollRef.current = setInterval(() => { if (!document.hidden) load(); }, 20000);
     return () => clearInterval(pollRef.current);
   }, [busy, load]);
 

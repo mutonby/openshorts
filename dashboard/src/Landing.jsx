@@ -723,7 +723,7 @@ export default function Landing({ onLaunchApp }) {
       {/* Features Section */}
       <section id="features" className="py-20 px-6 border-t border-rule">
         <div className="max-w-6xl mx-auto">
-          <SectionHeader eyebrow="01 · Features" title="AI clipping that finds the moments worth posting">
+          <SectionHeader eyebrow="01 · Features" title="AI clip generator that finds the moments worth posting">
             Screens from the app and clips it made. Pick a feature, or let it play.
           </SectionHeader>
           <FeatureShowcase />
@@ -899,6 +899,7 @@ export default function Landing({ onLaunchApp }) {
           <div className="max-w-6xl mx-auto">
             <SectionHeader eyebrow="06 · Pricing" title="Free plan vs paid: what you actually get">
               Your first video is free, up to 60 minutes. Then 20 free minutes a month — no credit card. Cancel anytime.
+              {' '}Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.
             </SectionHeader>
             <PricingSection onRequireLogin={() => { window.location.hash = '#/pricing'; }} />
           </div>
@@ -909,7 +910,7 @@ export default function Landing({ onLaunchApp }) {
       <section id="comparison" className="py-20 px-6 border-t border-rule">
         <div className="max-w-4xl mx-auto">
           <SectionHeader eyebrow="07 · Comparison" title="OpenShorts vs Opus Clip, Klap and Vizard">
-            Hosted OpenShorts starts at $12/mo billed monthly, or self-host it free. Opus Clip starts at $15/month, Klap at $14 and Vizard at $14.50 a month on yearly billing, Kapwing at $24/month.
+            Hosted OpenShorts starts at $12/mo billed monthly, or self-host it free. Opus Clip starts at $15/month, Klap at $14.50 and Vizard at $14.50 a month on yearly billing, Kapwing at $24/month.
           </SectionHeader>
           <div className="overflow-x-auto">
             <table className="w-full">
@@ -945,6 +946,9 @@ export default function Landing({ onLaunchApp }) {
           </div>
           <div className="mt-10">
             <h3 className="font-display text-xl lowercase text-ink mb-4">switching from another tool?</h3>
+            <p className="text-muted max-w-2xl leading-relaxed mb-4">
+              Leaving Opus Clip? The <a href="/alternatives/opus-clip" className="underline underline-offset-2 hover:text-ink">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.
+            </p>
             <div className="flex flex-wrap gap-2">
               {SWITCHING.map(([href, label]) => (
                 <a key={href} href={href} className="px-4 py-1.5 rounded-full border border-rule text-sm lowercase text-muted hover:text-ink hover:border-brass transition-colors">
@@ -1184,7 +1188,7 @@ export default function Landing({ onLaunchApp }) {
       <form
         onSubmit={handleHeroSubmit}
         aria-hidden={!stickyCta}
-        className={`fixed z-40 bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-xl flex items-center gap-2 p-2 rounded-full border border-rule bg-paper2/95 backdrop-blur shadow-2xl transition-all duration-300 ${stickyCta ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6 pointer-events-none'}`}
+        className={`fixed z-40 bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-xl flex items-center gap-2 p-2 rounded-full border border-rule bg-paper2 shadow-2xl transition-all duration-300 ${stickyCta ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6 pointer-events-none'}`}
       >
         <Link2 size={16} className="ml-3 text-muted shrink-0 hidden sm:block" />
         <input
@@ -1211,7 +1215,7 @@ export default function Landing({ onLaunchApp }) {
             <a href="/youtube-transcript-generator" className="hover:text-ink transition-colors">youtube transcript generator</a>
             <a href="/youtube-tag-generator" className="hover:text-ink transition-colors">youtube tag generator</a>
             <a href="/video-aspect-ratio-converter" className="hover:text-ink transition-colors">video to 9:16 converter</a>
-            <a href="/auto-clip" className="hover:text-ink transition-colors">auto clip</a>
+            <a href="/platforms/youtube#autopilot" className="hover:text-ink transition-colors">auto clip</a>
             <a href="/youtube-automation" className="hover:text-ink transition-colors">youtube automation</a>
             <a href="/platforms" className="hover:text-ink transition-colors">all platforms</a>
             <a href="/use-cases" className="hover:text-ink transition-colors">use cases</a>
@@ -1226,7 +1230,7 @@ export default function Landing({ onLaunchApp }) {
             <a href="/use-cases/sermons" className="hover:text-ink transition-colors">sermon clip maker</a>
             <a href="/how-to/clip-a-youtube-video" className="hover:text-ink transition-colors">how to clip a youtube video</a>
             <a href="/pricing" className="hover:text-ink transition-colors">pricing</a>
-            <a href="/open-source-video-clipper" className="hover:text-ink transition-colors">open source video clipper</a>
+            <a href="/self-hosted-ai-clip-maker#open-source-video-clipper" className="hover:text-ink transition-colors">open source video clipper</a>
             <a href="/self-hosted-ai-clip-maker" className="hover:text-ink transition-colors">self-hosted ai clip maker</a>
             <a href="/podcast-to-shorts" className="hover:text-ink transition-colors">podcast clips</a>
             <a href="/youtube-to-shorts-converter" className="hover:text-ink transition-colors">youtube to shorts</a>
@@ -1238,11 +1242,10 @@ export default function Landing({ onLaunchApp }) {
             <a href="/opus-clip-pricing" className="hover:text-ink transition-colors">opus clip pricing</a>
             <a href="/opus-ai" className="hover:text-ink transition-colors">opus ai</a>
             <a href="/vizard-ai" className="hover:text-ink transition-colors">vizard ai</a>
-            <a href="/vizard-ai-video-to-text" className="hover:text-ink transition-colors">vizard ai video to text</a>
             <a href="/alternatives/vidyo-ai" className="hover:text-ink transition-colors">vidyo ai (quso)</a>
             <a href="/alternatives/2short" className="hover:text-ink transition-colors">2short ai</a>
             <a href="/alternatives/sendshort" className="hover:text-ink transition-colors">sendshort</a>
-            <a href="/submagic-reviews" className="hover:text-ink transition-colors">submagic review</a>
+            <a href="/alternatives/submagic" className="hover:text-ink transition-colors">submagic review</a>
             <a href="/mcp" className="hover:text-ink transition-colors">mcp server & api</a>
             <a href="/automate-shorts-api" className="hover:text-ink transition-colors">automate shorts</a>
             <a href="/n8n-youtube-shorts-automation" className="hover:text-ink transition-colors">n8n workflow</a>

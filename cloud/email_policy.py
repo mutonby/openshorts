@@ -65,10 +65,6 @@ def normalize_email(email: str) -> str:
     return f"{local}@{domain}"
 
 
-def disposable_count() -> int:
-    return len(_DISPOSABLE)
-
-
 # --------------------------------------------------------------------------- #
 # MX verification
 # --------------------------------------------------------------------------- #

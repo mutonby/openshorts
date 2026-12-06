@@ -110,6 +110,28 @@ def test_gameplay_renders_the_selected_source_interval_with_audio_in_one_pass(mo
     ]
 
 
+def test_staged_fit_renders_the_selected_source_with_the_full_width_layout(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    import reframe_v2
+
+    monkeypatch.setitem(sys.modules, "main", SimpleNamespace(get_video_resolution=lambda _: (1920, 1080)))
+    monkeypatch.setattr(reframe_v2, "cut_rate_filter", lambda _: ("30", "fps=30"))
+    calls = []
+
+    def encode(source, start, duration, extra_inputs, graph, label, path, with_audio):
+        assert graph.startswith("[0:v]fps=30[limited];")
+        assert "scale=-2:608" in graph
+        calls.append((source, start, duration, extra_inputs, label, path, with_audio))
+
+    monkeypatch.setattr(reframe_v2, "_run_segment", encode)
+    path = str(tmp_path / "fit.mp4")
+    assert reframe_v2.render_fit_range("source.mkv", path, VERTICAL, 14.5, 38.5)
+    assert calls == [("source.mkv", 14.5, 24, [], "[v]", path, True)]
+    assert reframe_v2.layout_ranges.read(path)[0]["layout"] == "fit"
+
+
 class TestDeliverySize:
     """A 720p source must not produce a 406x720 clip (prod audit, 25-jul-2026)."""
 

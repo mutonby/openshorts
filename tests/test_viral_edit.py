@@ -2,6 +2,7 @@
 streamer stack layout. Planning and graph building are pure; one real render
 on synthetic footage checks the encode end to end."""
 import json
+from pathlib import Path
 import shutil
 import subprocess
 
@@ -10,6 +11,7 @@ import pytest
 import facecam
 import framing
 import layout_ranges
+import punch_in
 import recut
 import sfx
 import subtitles
@@ -89,13 +91,23 @@ def test_a_laughing_streamer_gets_a_laugh_on_the_peak():
     assert ve.emoji_cues([], peak_out=[0.7, 26.6], laughing=True, duration=30) == [(0.7, "😂"), (26.6, "😂")]
 
 
-def test_punch_boxes_zoom_in_and_back_out():
-    boxes = ve.punch_boxes(4.0, 30, [1.0], 1080, 768, zoom=1.2, focus_y=0.55)
-    assert boxes[0] == (1080, 768, 0, 0)
-    tightest = min(boxes, key=lambda b: b[0])
-    assert tightest[0] == 900 and tightest[1] == 640         # 1080/1.2, 768/1.2
-    assert all(b[0] % 2 == 0 and b[1] % 2 == 0 for b in boxes)
-    assert boxes[-1] == (1080, 768, 0, 0)
+@needs_ffmpeg
+def test_fixed_canvas_zoom_reaches_the_beat_and_returns_to_full_frame():
+    width, height = 160, 90
+    effect = punch_in.fixed_zoom_filter(width, height, 30, [1.0], max_zoom=1.2)
+    frames = subprocess.check_output([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=30:d=4",
+        "-vf", f"drawbox=x=26:y=40:w=10:h=10:color=white:t=fill,{effect}", "-pix_fmt", "gray",
+        "-threads", "1", "-f", "rawvideo", "pipe:1",
+    ], timeout=20)
+
+    def edge(frame):
+        offset = (frame * height + 45) * width
+        return next(x for x, pixel in enumerate(frames[offset:offset + width]) if pixel > 180)
+
+    assert len(frames) == width * height * 120
+    assert edge(15) == edge(105) == 26
+    assert 13 <= edge(45) <= 18
 
 
 def test_options_follow_the_flags(monkeypatch):
@@ -112,23 +124,26 @@ def test_options_follow_the_flags(monkeypatch):
 def test_build_concatenates_segments_and_mixes_sound_effects(tmp_path):
     inputs, graph = ve.build(
         source="src.mkv", base=10.0, span=40.0, segments_rel=[(25.3, 27.4), (1.0, 31.0)],
-        layout_graph="[0:v]scale=1080:1920[v]", punch_full=None,
+        layout_graph="[0:v]scale=1080:1920[v]", zoom_filter=None,
         emoji_inputs=[(tmp_path / "e.png", 455, 576, 0.7, 1.8)],
-        sfx_inputs=[(tmp_path / "boom.wav", 26.55, 0.8)], audio=True, out_w=1080, out_h=1920)
-    assert inputs[:6] == ["-ss", "10.0000", "-t", "40.0000", "-i", "src.mkv"]
-    assert "split=2[s0][s1]" in graph and "asplit=2[r0][r1]" in graph
-    assert "[v0][a0][v1][a1]concat=n=2:v=1:a=1[cat][acat]" in graph
+        sfx_inputs=[(tmp_path / "boom.wav", 26.55, 0.8)], audio=True,
+        output_fps=60000 / 1001)
+    assert inputs[:12] == ["-ss", "34.3000", "-t", "3.6000", "-i", "src.mkv",
+                           "-ss", "10.0000", "-t", "31.5000", "-i", "src.mkv"]
+    assert "[0:v]trim=start=1.0000:end=3.1000" in graph
+    assert "[1:a]atrim=start=1.0000:end=31.0000" in graph
+    assert "[v0][a0][v1][a1]concat=n=2:v=1:a=1[joined][acat]" in graph
+    assert "[joined]fps=60000/1001[cat]" in graph
     assert "[cat]scale=1080:1920[v]" in graph
-    assert "[v][1:v]overlay=x=455:y=576:enable='between(t,0.700,1.800)'[e1]" in graph
-    assert "[2:a]adelay=26550:all=1,volume=0.80[x0]" in graph
+    assert "[v][2:v]overlay=x=455:y=576:enable='between(t,0.700,1.800)'[e2]" in graph
+    assert "[3:a]adelay=26550:all=1,volume=0.80[x0]" in graph
     assert "amix=inputs=2:normalize=0:duration=first" in graph and "loudnorm" in graph
-    assert graph.endswith("[aout]") and "[e1]format=yuv420p[vout]" in graph
+    assert graph.endswith("aresample=48000,asetpts=N/SR/TB[aout]") and "[e2]format=yuv420p[vout]" in graph
 
 
 def test_build_single_segment_without_audio():
     _, graph = ve.build(source="s.mp4", base=0.0, span=31.0, segments_rel=[(0.5, 30.5)],
-                        layout_graph="[0:v]null[v]", punch_full=None, emoji_inputs=[], sfx_inputs=[],
-                        audio=False, out_w=1080, out_h=1920)
+                        layout_graph="[0:v]null[v]", zoom_filter=None, emoji_inputs=[], sfx_inputs=[], audio=False)
     assert "concat" not in graph and "atrim" not in graph and "[aout]" not in graph
     assert graph.startswith("[0:v]trim=start=0.5000:end=30.5000,setpts=PTS-STARTPTS[cat]")
 
@@ -156,19 +171,20 @@ def test_stack_layout_gives_up_when_the_game_crop_would_show_the_webcam():
     assert facecam.stack_layout(1920, 1080, 1080, 1920, centre_cam) is None
 
 
-def test_stack_filtergraph_uses_only_crop_scale_vstack():
+def test_stack_filtergraph_zooms_only_the_camera_band():
     g = facecam.stack_layout(1920, 1080, 1080, 1920, CAM)
-    graph = facecam.stack_filtergraph(g, 1080, 1920, cam_zoom_cmds="/job/.zoom.cmd")
+    zoom = punch_in.fixed_zoom_filter(1080, g["cam_h"], 60, [1.0], max_zoom=1.22)
+    graph = facecam.stack_filtergraph(g, 1080, 1920, cam_zoom_filter=zoom)
     assert graph.startswith("[0:v]split=") and graph.endswith("[v]")
-    assert "vstack=inputs=2" in graph and f"crop@pz=w=1080:h={g['cam_h']}" in graph
-    assert "sendcmd=f='/job/.zoom.cmd'" in graph
+    assert "vstack=inputs=2" in graph and graph.count("zoompan=") == 1
+    assert f"s=1080x{g['cam_h']}:fps=60/1,setsar=1[cam]" in graph
 
 
 def test_persistent_face_ignores_faces_that_move():
     webcam = (100.0, 500.0, 50.0, 70.0, 0.9)
     frames = [[webcam, (300.0 + 90 * i, 200.0 + 40 * i, 60.0, 80.0, 0.95)] for i in range(10)]
-    assert facecam._persistent_face(frames, 1280) == webcam[:4]
-    assert facecam._persistent_face([[f[1]] for f in frames], 1280) is None
+    assert facecam._persistent_faces(frames, 1280) == [webcam[:4]]
+    assert facecam._persistent_faces([[f[1]] for f in frames], 1280) == []
 
 
 def test_the_vendored_model_is_the_pinned_one():
@@ -229,6 +245,40 @@ def test_sound_effect_placements_follow_the_edit():
 
 # --- a real render ----------------------------------------------------------------------
 
+@pytest.mark.parametrize("steady_fails", [False, True])
+def test_zoom_retry_preserves_the_edit_and_only_publishes_a_complete_file(tmp_path, monkeypatch, steady_fails):
+    output = tmp_path / "clip.mp4"
+    output.write_bytes(b"prior")
+    monkeypatch.setattr(ve, "_probe", lambda _path: (640, 360, 60, False))
+    monkeypatch.setattr(ve, "choose_layout", lambda *_a, **_kw: {
+        "kind": "gameplay", "geometry": None, "crop": None, "cam": None, "focus": "gameplay", "notes": [],
+    })
+    monkeypatch.setattr("ffmpeg_utils.cut_rate_filter", lambda _path: None)
+    monkeypatch.setattr("ffmpeg_utils.video_encode_args", lambda _quality: ["-c:v", "libx264"])
+    attempts = []
+
+    def encode(argv, **_kwargs):
+        assert output.read_bytes() == b"prior"
+        graph = argv[argv.index("-filter_complex") + 1]
+        attempts.append(graph)
+        succeeded = len(attempts) == 2 and not steady_fails
+        Path(argv[-1]).write_bytes(b"new" if succeeded else b"partial")
+        return subprocess.CompletedProcess(argv, 0 if succeeded else -11, stderr=b"")
+
+    monkeypatch.setattr(ve.subprocess, "run", encode)
+    options = {"cold_open": True, "punch": True, "dead_air": False, "emoji": False, "sfx": False}
+    if steady_fails:
+        with pytest.raises(RuntimeError, match="exit -11"):
+            ve.render("source.mp4", output, aspect=9 / 16, start=0, end=16, peak_hint=10, settings=options)
+    else:
+        result = ve.render("source.mp4", output, aspect=9 / 16, start=0, end=16, peak_hint=10, settings=options)
+        assert result["segments"] == [{"start": 9.3, "end": 11.4}, {"start": 0, "end": 16}]
+    assert "zoompan" in attempts[0] and "zoompan" not in attempts[1]
+    assert all("concat=n=2" in graph for graph in attempts)
+    assert output.read_bytes() == (b"prior" if steady_fails else b"new")
+    assert not list(tmp_path.glob(".gameplay-render-*"))
+
+
 @needs_ffmpeg
 def test_render_end_to_end_on_synthetic_footage(tmp_path, monkeypatch):
     monkeypatch.setenv("SFX_CACHE_DIR", str(tmp_path / "sfx"))
@@ -250,7 +300,8 @@ def test_render_end_to_end_on_synthetic_footage(tmp_path, monkeypatch):
                                        str(out)], capture_output=True, check=True).stdout)
     video = next(s for s in probe["streams"] if s["codec_type"] == "video")
     assert (video["width"], video["height"]) == (1080, 1920)
-    assert any(s["codec_type"] == "audio" for s in probe["streams"])
+    audio = next(s for s in probe["streams"] if s["codec_type"] == "audio")
+    assert audio["sample_rate"] == "48000"
     assert abs(float(probe["format"]["duration"]) - result["duration"]) < 0.15
     assert layout_ranges.read(str(out))[0]["layout"] == "gameplay"
     assert not list(tmp_path.glob(".edit.*"))               # command files cleaned up

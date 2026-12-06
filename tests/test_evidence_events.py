@@ -5,6 +5,7 @@ The contract that matters most is the negative one: recording evidence can
 never fail or change a sign-in or a checkout. The rest pins that each flow
 leaves its row and that the rows go with the account.
 """
+import sys
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -130,7 +131,8 @@ class TestCheckout:
         async def _customer(*a, **k):
             return "cus_1"
 
-        monkeypatch.setattr(billing, "get_current_user_required", _user)
+        monkeypatch.setattr(sys.modules[billing.get_session_user_required.__module__],
+                            "get_current_user_required", _user)  # checkout is session-only
         monkeypatch.setattr(billing, "get_catalog", _catalog)
         monkeypatch.setattr(billing, "_blocking_sub_status", _none)
         monkeypatch.setattr(billing, "ensure_stripe_customer", _customer)

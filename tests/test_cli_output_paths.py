@@ -59,8 +59,10 @@ def run_cli(monkeypatch, tmp_path):
             "download_youtube_video": download,
             "render_clip": lambda video, path, fmt, **kwargs: renders.append((video, path, fmt)),
         }
+        import export_quality
         import framing
         import hook_grounding
+        namespace["export_quality"] = export_quality
         namespace["framing"] = framing
         namespace["hook_grounding"] = hook_grounding
         exec(code, namespace)

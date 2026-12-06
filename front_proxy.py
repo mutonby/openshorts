@@ -136,16 +136,14 @@ class Front:
         await self.local(scope, receive_wrapped, send)
 
     async def proxy(self, scope, receive, send):
-        headers = [(k, v) for k, v in scope["headers"] if k.lower() not in _HOP]
-        names = {k.lower() for k, _ in headers}
-        # Through Traefik these are already set; a direct hit (the health
-        # check, a local run) gets them from this hop so the engine still
-        # knows the client.
+        forwarded = {b"x-forwarded-for", b"x-forwarded-proto"}
+        headers = [(k, v) for k, v in scope["headers"] if k.lower() not in _HOP | forwarded]
+        # Uvicorn has already resolved a trusted ingress proxy into the scope.
+        # Only pass that resolved address and scheme to the private engine.
         client = scope.get("client")
-        if b"x-forwarded-for" not in names and client:
+        if client:
             headers.append((b"x-forwarded-for", client[0].encode("latin-1")))
-        if b"x-forwarded-proto" not in names:
-            headers.append((b"x-forwarded-proto", scope.get("scheme", "http").encode("latin-1")))
+        headers.append((b"x-forwarded-proto", scope.get("scheme", "http").encode("latin-1")))
         target = scope.get("raw_path") or scope["path"].encode("utf-8")
         if scope.get("query_string"):
             target += b"?" + scope["query_string"]

@@ -26,6 +26,8 @@ import math
 import os
 import re
 import subprocess
+import tempfile
+from fractions import Fraction
 
 import layout_ranges
 from recut import MIN_SEGMENT_SECONDS
@@ -201,28 +203,6 @@ def emoji_cues(vwords, peak_out=(), laughing=False, duration=None):
     return out
 
 
-def punch_boxes(duration, fps, times, band_w, band_h, *, zoom, focus_y=0.5):
-    """Per-frame (w, h, x, y) crops of a band_w x band_h picture zooming to
-    ``zoom`` on each of ``times`` (punch_in's curve: fast in, hold, slow out),
-    about (centre, focus_y)."""
-    import punch_in
-
-    frames = int(math.ceil(duration * fps)) + 1
-    zooms = punch_in.zoom_curve(frames, fps, list(times), max_zoom=zoom)
-    boxes = []
-    for z in zooms:
-        w = int(band_w / z)
-        h = int(band_h / z)
-        w -= w % 2
-        h -= h % 2
-        x = int(round((band_w - w) / 2.0))
-        y = int(round(focus_y * band_h - h * focus_y))
-        x = max(0, min(x - x % 2, band_w - w))
-        y = max(0, min(y - y % 2, band_h - h))
-        boxes.append((w, h, x, y))
-    return boxes
-
-
 # --------------------------------------------------------------------------
 # Assets
 # --------------------------------------------------------------------------
@@ -268,12 +248,15 @@ def emoji_png(emoji, path, size=EMOJI_SIZE):
 def _probe(path):
     """(width, height, fps, has_audio) of ``path``."""
     import json
-    from fractions import Fraction
+    from export_quality import oriented_size, video_track
 
     out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
                          capture_output=True, timeout=60, check=True)
-    streams = json.loads(out.stdout).get("streams", [])
-    video = next(s for s in streams if s.get("codec_type") == "video")
+    media = json.loads(out.stdout)
+    streams = media.get("streams", [])
+    video = video_track(media)
+    if not video:
+        raise ValueError("The source has no video track.")
     fps = 30.0
     # A range file can report "0/0" for one of the two; take the first sane one.
     for key in ("avg_frame_rate", "r_frame_rate"):
@@ -285,64 +268,82 @@ def _probe(path):
         if 1 <= value <= 240:
             fps = value
             break
-    return (int(video["width"]), int(video["height"]), fps,
-            any(s.get("codec_type") == "audio" for s in streams))
+    return (*oriented_size(video), fps, any(s.get("codec_type") == "audio" for s in streams))
 
 
-def _write_commands(path, lines):
-    with open(path, "w") as f:
-        f.write("\n".join(lines) + "\n")
-    return path
-
-
-def build(*, source, base, span, segments_rel, layout_graph, punch_full, emoji_inputs,
-          sfx_inputs, audio, out_w, out_h, rate_filter=""):
+def build(*, source, base, span, segments_rel, layout_graph, zoom_filter, emoji_inputs,
+          sfx_inputs, audio, rate_filter="", output_fps=None, normalize_frames=False):
     """The ffmpeg argv input part and filter graph (pure; tested)."""
     k = len(segments_rel)
     parts = []
-    vsrc = f"[0:v]{rate_filter + ',' if rate_filter else ''}"
+    rate = rate_filter + "," if rate_filter else ""
+    fps = Fraction(output_fps).limit_denominator(1001) if output_fps else None
+    cadence = f"fps={fps.numerator}/{fps.denominator}" if fps else ""
+    vsrc = f"[0:v]{rate}"
+    inputs = ["-ss", f"{base:.4f}", "-t", f"{span:.4f}", "-i", str(source)]
+    input_count = 1
     if k == 1:
         a, b = segments_rel[0]
-        parts.append(f"{vsrc}trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[cat]")
+        constant = f",{cadence}" if normalize_frames and cadence else ""
+        parts.append(f"{vsrc}trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS{constant}[cat]")
         if audio:
             parts.append(f"[0:a]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[acat]")
     else:
-        parts.append(f"{vsrc}split={k}" + "".join(f"[s{i}]" for i in range(k)))
-        if audio:
-            parts.append("[0:a]asplit=" + str(k) + "".join(f"[r{i}]" for i in range(k)))
-        for i, (a, b) in enumerate(segments_rel):
-            parts.append(f"[s{i}]trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{i}]")
+        # A late teaser followed by its setup used to buffer the setup as
+        # decoded frames while concat waited for the teaser. Give these edits
+        # separate seeks so 1080p60 does not build a raw-frame backlog.
+        separate = any(lo < earlier_end for (_, earlier_end), (lo, _) in zip(segments_rel, segments_rel[1:]))
+        if separate:
+            inputs = []
+            input_count = k
+        else:
+            parts.append(f"{vsrc}split={k}" + "".join(f"[s{i}]" for i in range(k)))
             if audio:
-                parts.append(f"[r{i}]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[a{i}]")
+                parts.append("[0:a]asplit=" + str(k) + "".join(f"[r{i}]" for i in range(k)))
+        for i, (a, b) in enumerate(segments_rel):
+            video_input, audio_input = f"[s{i}]", f"[r{i}]"
+            if separate:
+                seek = max(0.0, base + a - 1.0)
+                a, b = base + a - seek, base + b - seek
+                inputs.extend(["-ss", f"{seek:.4f}", "-t", f"{b + 0.5:.4f}", "-i", str(source)])
+                video_input, audio_input = f"[{i}:v]{rate}", f"[{i}:a]"
+            parts.append(f"{video_input}trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{i}]")
+            if audio:
+                parts.append(f"{audio_input}atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[a{i}]")
         pairs = "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(k))
-        parts.append(f"{pairs}concat=n={k}:v=1:a={1 if audio else 0}[cat]" + ("[acat]" if audio else ""))
+        concat_label = "[joined]" if output_fps else "[cat]"
+        parts.append(f"{pairs}concat=n={k}:v=1:a={1 if audio else 0}{concat_label}" +
+                     ("[acat]" if audio else ""))
+        if cadence:
+            # Concat emits timestamps in microseconds. Declare the actual
+            # delivery rate before x264 can treat that timebase as the rate.
+            parts.append(f"[joined]{cadence}[cat]")
     parts.append(layout_graph.replace("[0:v]", "[cat]", 1))
     label = "[v]"
-    if punch_full:
-        from ffmpeg_utils import escape_filter_value
-        parts.append(f"{label}sendcmd=f='{escape_filter_value(punch_full)}',"
-                     f"crop@pz=w={out_w}:h={out_h}:x=0:y=0,scale={out_w}:{out_h},setsar=1[vp]")
+    if zoom_filter:
+        parts.append(f"{label}{zoom_filter},setsar=1[vp]")
         label = "[vp]"
-    inputs = ["-ss", f"{base:.4f}", "-t", f"{span:.4f}", "-i", str(source)]
-    for n, (png, x, y, t0, t1) in enumerate(emoji_inputs, 1):
+    for n, (png, x, y, t0, t1) in enumerate(emoji_inputs, input_count):
         inputs += ["-i", str(png)]
         parts.append(f"{label}[{n}:v]overlay=x={x}:y={y}:enable='between(t,{t0:.3f},{t1:.3f})'[e{n}]")
         label = f"[e{n}]"
     parts.append(f"{label}format=yuv420p[vout]")
     if audio:
         from ffmpeg_utils import LOUDNORM_FILTER
-        first = 1 + len(emoji_inputs)
+        first = input_count + len(emoji_inputs)
         mix = ["[acat]"]
         for n, (wav, at, gain) in enumerate(sfx_inputs):
             inputs += ["-i", str(wav)]
             ms = max(0, int(at * 1000))
             parts.append(f"[{first + n}:a]adelay={ms}:all=1,volume={gain:.2f}[x{n}]")
             mix.append(f"[x{n}]")
+        sound = "[acat]"
         if len(mix) > 1:
             parts.append(f"{''.join(mix)}amix=inputs={len(mix)}:normalize=0:duration=first[amixed]")
-            parts.append(f"[amixed]{LOUDNORM_FILTER}[aout]")
-        else:
-            parts.append(f"[acat]{LOUDNORM_FILTER}[aout]")
+            sound = "[amixed]"
+        # The concat clock and loudnorm's internal resampling can move the
+        # audio timestamps backwards. Write AAC from a continuous sample clock.
+        parts.append(f"{sound}{LOUDNORM_FILTER},aresample=48000,asetpts=N/SR/TB[aout]")
     return inputs, ";".join(parts)
 
 
@@ -410,7 +411,7 @@ def choose_layout(source, *, start, end, origin, orig_w, orig_h, out_w, out_h, l
 
 def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, peak_hint=None,
            layout="gameplay", laughing=False, workdir=None, settings=None, focus=None,
-           signals=None, ratings=None):
+           signals=None, ratings=None, output_size=None):
     """Render [start, end] (source seconds; ``source``'s first frame is at
     ``origin``) as the edited clip. Returns what it did:
     {"segments": [{"start", "end"}], "duration", "layout", "teaser", "peak",
@@ -425,7 +426,7 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
     workdir = workdir or os.path.dirname(os.path.abspath(output))
     stem = os.path.splitext(os.path.basename(output))[0]
     orig_w, orig_h, fps, audio = _probe(source)
-    out_w, out_h = reframe_v2.delivery_size(orig_w, orig_h, aspect)
+    out_w, out_h = output_size or reframe_v2.delivery_size(orig_w, orig_h, aspect)
 
     from recut import transcript_words
     words = [w for w in transcript_words(transcript or {}) if w["e"] > start and w["s"] < end]
@@ -457,30 +458,24 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
         num, _, den = rate_filter.split("=", 1)[1].partition("/")
         out_fps = float(num) / float(den or 1)
 
-    punch_cam = punch_full = None
+    zoom_filter = None
     zoom_times = p["peak_out"] if opts["punch"] else []
     if zoom_times:
-        import punch_in
-        if geometry:
-            boxes = punch_boxes(p["duration"], out_fps, zoom_times, out_w, geometry["cam_h"],
-                                zoom=CAM_ZOOM, focus_y=0.55)
-            punch_cam = _write_commands(os.path.join(workdir, f".{stem}.camzoom.cmd"),
-                                        punch_in.sendcmd_lines(boxes, out_fps, target="crop@pz"))
-        else:
-            boxes = punch_boxes(p["duration"], out_fps, zoom_times, out_w, out_h, zoom=FRAME_ZOOM)
-            punch_full = _write_commands(os.path.join(workdir, f".{stem}.zoom.cmd"),
-                                         punch_in.sendcmd_lines(boxes, out_fps, target="crop@pz"))
+        from punch_in import fixed_zoom_filter
+
+        zoom_filter = fixed_zoom_filter(out_w, geometry["cam_h"] if geometry else out_h,
+                                        out_fps, zoom_times, max_zoom=CAM_ZOOM if geometry else FRAME_ZOOM,
+                                        focus_y=0.55 if geometry else 0.5)
 
     extra = {}
     if geometry:
         import facecam
-        graph = facecam.stack_filtergraph(geometry, out_w, out_h, cam_zoom_cmds=punch_cam,
-                                          scale_flags="lanczos")
+        layout_graph = facecam.stack_filtergraph(geometry, out_w, out_h, scale_flags="lanczos")
         band = geometry["content"]
         strategy = "STACK"
         extra = {"seam": geometry["seam"], "caption_y": geometry["caption_y"]}
     else:
-        graph, fg_h = reframe_v2.gameplay_filtergraph(orig_w, orig_h, out_w, out_h, chosen["crop"])
+        layout_graph, fg_h = reframe_v2.gameplay_filtergraph(orig_w, orig_h, out_w, out_h, chosen["crop"])
         band = screencast_layout.content_band(out_h, fg_h)
         strategy = "GAMEPLAY"
 
@@ -513,25 +508,37 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
     base = max(0.0, min(a for a, _ in p["segments"]) - origin - 1.0)
     span = max(b for _, b in p["segments"]) - origin - base + 0.5
     rel = [(a - origin - base, b - origin - base) for a, b in p["segments"]]
-    inputs, graph = build(source=source, base=base, span=span, segments_rel=rel, layout_graph=graph,
-                          punch_full=punch_full, emoji_inputs=emoji_inputs, sfx_inputs=sfx_inputs,
-                          audio=audio, out_w=out_w, out_h=out_h, rate_filter=rate_filter)
     audio_args = ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"] if audio else ["-an"]
-    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-filter_complex_threads", "1",
-           *inputs, "-filter_complex", graph,
-           # The captions pass encodes the delivered file again: this is the
-           # same tier render_gameplay_range used for its intermediate.
-           "-map", "[vout]", *video_encode_args(QUALITY_FAST), *audio_args, *METADATA_SCRUB,
-           "-movflags", "+faststart", str(output)]
+
+    def encode(path, zoom):
+        layout_chain = (facecam.stack_filtergraph(geometry, out_w, out_h, cam_zoom_filter=zoom, scale_flags="lanczos")
+                        if geometry and zoom else layout_graph)
+        inputs, graph = build(source=source, base=base, span=span, segments_rel=rel, layout_graph=layout_chain,
+                              zoom_filter=None if geometry else zoom, emoji_inputs=emoji_inputs,
+                              sfx_inputs=sfx_inputs, audio=audio, rate_filter=rate_filter,
+                              output_fps=out_fps, normalize_frames=bool(zoom))
+        command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-filter_complex_threads", "1",
+                   *inputs, "-filter_complex", graph, "-map", "[vout]", *video_encode_args(QUALITY_FAST),
+                   *audio_args, *METADATA_SCRUB, "-movflags", "+faststart", path]
+        return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+
     try:
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+        output_dir = os.path.dirname(os.path.abspath(output))
+        with tempfile.TemporaryDirectory(prefix=".gameplay-render-", dir=output_dir) as temp:
+            path = os.path.join(temp, "clip.mp4")
+            result = encode(path, zoom_filter)
+            if result.returncode and zoom_filter:
+                print(f"   ⚠️ Gameplay zoom render failed (exit {result.returncode}). Retrying this edit with steady framing.",
+                      flush=True)
+                result = encode(path, None)
+            if result.returncode != 0:
+                detail = result.stderr.decode(errors="replace").strip()[-400:]
+                raise RuntimeError(f"viral edit encode failed (exit {result.returncode}): {detail or 'no stderr'}")
+            os.replace(path, output)
     finally:
-        for path in (punch_cam, punch_full, *(e[0] for e in emoji_inputs)):
+        for path, *_ in emoji_inputs:
             if path and os.path.exists(path):
                 os.remove(path)
-    if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip()[-400:]
-        raise RuntimeError(f"viral edit encode failed: {detail}")
     layout_ranges.write(output, [(0, p["duration"], strategy, band, extra)])
     import composition_check
     return {"segments": [{"start": a, "end": b} for a, b in p["segments"]],
@@ -543,7 +550,7 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
 
 
 def layout_still(source, output, *, aspect, start, end, origin=0.0, layout="streamer", focus=None,
-                 signals=None, ratings=None, at=None, width=540):
+                 signals=None, ratings=None, at=None, width=540, output_size=None):
     """One frame of [start, end] composed exactly as the render will compose
     it (the same choose_layout decision, the same filtergraph), as a JPEG at
     ``width``: the candidate review's preview of the vertical clip, so what
@@ -553,7 +560,7 @@ def layout_still(source, output, *, aspect, start, end, origin=0.0, layout="stre
     import composition_check
 
     orig_w, orig_h, _fps, _audio = _probe(source)
-    out_w, out_h = reframe_v2.delivery_size(orig_w, orig_h, aspect)
+    out_w, out_h = output_size or reframe_v2.delivery_size(orig_w, orig_h, aspect)
     chosen = choose_layout(source, start=start, end=end, origin=origin, orig_w=orig_w, orig_h=orig_h,
                            out_w=out_w, out_h=out_h, layout=layout, focus=focus, signals=signals,
                            ratings=ratings)

@@ -35,6 +35,18 @@ _ADDITIVE_COLUMNS = (
     "ALTER TABLE autopilot_settings ADD COLUMN IF NOT EXISTS min_publish_score INTEGER",
     "ALTER TABLE autopilot_settings ADD COLUMN IF NOT EXISTS source_credit_url TEXT",
     "ALTER TABLE autopilot_settings ADD COLUMN IF NOT EXISTS pinterest_board_id VARCHAR(32)",
+    # Indexes for queries that read whole tables as they grew: the history
+    # page (newest first per user), lookups by job id, the 15-minute
+    # reservation sweep, and the lifecycle and free-plan sweeps.
+    "CREATE INDEX IF NOT EXISTS ix_user_videos_user_created ON user_videos "
+    "(user_id, created_at DESC NULLS LAST, id DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_user_videos_job ON user_videos (job_id)",
+    "CREATE INDEX IF NOT EXISTS ix_user_videos_created ON user_videos (created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_projects_user_created ON projects "
+    "(user_id, created_at DESC NULLS LAST, id DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_projects_updated ON projects (updated_at)",
+    "CREATE INDEX IF NOT EXISTS ix_usage_reserved ON usage_ledger (created_at) WHERE status = 'reserved'",
+    "CREATE INDEX IF NOT EXISTS ix_users_created ON users (created_at)",
 )
 
 
@@ -84,21 +96,21 @@ async def init_engine(create_schema: bool = True):
     # Import models so their tables register on Base.metadata before create_all.
     from . import models  # noqa: F401
 
-    _engine = create_async_engine(settings.database_url, pool_pre_ping=True,
-                                  **_pool_options(settings.database_url))
-    _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False, class_=AsyncSession)
-    if not create_schema:
-        return
-
-    async with _engine.begin() as conn:
-        # Case-insensitive email uniqueness.
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS citext"))
-        await conn.run_sync(Base.metadata.create_all)
-        # create_all creates missing TABLES and never ALTERs an existing one, so
-        # a column added to a model that already shipped exists in the code and
-        # not in the database. Each statement here is additive and idempotent;
-        # keep them that way, and prefer Alembic once one of them is not.
-        await _additive_steps(conn)
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True,
+                                 **_pool_options(settings.database_url))
+    try:
+        if create_schema:
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE EXTENSION IF NOT EXISTS citext"))
+                await conn.run_sync(Base.metadata.create_all)
+                # create_all creates missing tables. The additive steps also
+                # update databases that already have those tables.
+                await _additive_steps(conn)
+    except BaseException:
+        await engine.dispose()
+        raise
+    _sessionmaker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    _engine = engine
 
 
 # An ALTER TABLE takes the table's exclusive lock even when IF NOT EXISTS
@@ -108,8 +120,8 @@ async def init_engine(create_schema: bool = True):
 # table deadlocked with it (500s on /api/me, measured 18-nov-2026 in a local
 # handover under load). So a step whose column or index is already there is
 # skipped after a catalog look (no lock), and one that is really needed waits
-# at most ADDITIVE_LOCK_TIMEOUT for its lock instead of stalling traffic; it
-# is tried again at the next boot.
+# at most ADDITIVE_LOCK_TIMEOUT. A failed change prevents this instance from
+# serving with the old schema and can be retried at the next boot.
 ADDITIVE_LOCK_TIMEOUT = "5s"
 _ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)", re.I)
 _ADD_INDEX = re.compile(r"CREATE INDEX IF NOT EXISTS (\w+) ON (\w+)", re.I)
@@ -144,8 +156,8 @@ async def _additive_steps(conn):
                     await conn.execute(text("SET LOCAL lock_timeout = 0"))
             else:
                 await conn.execute(text(statement))
-        except Exception as e:  # pragma: no cover - depends on the server
-            print(f"⚠️  Additive schema step failed ({statement}): {e}")
+        except Exception as error:
+            raise RuntimeError(f"Could not apply required schema step: {statement}") from error
 
 
 def get_sessionmaker():
@@ -155,11 +167,5 @@ def get_sessionmaker():
 
 
 def session():
-    """Return a new AsyncSession context manager (for use outside FastAPI deps)."""
+    """Return a new AsyncSession context manager."""
     return get_sessionmaker()()
-
-
-async def get_db():
-    """FastAPI dependency yielding an AsyncSession."""
-    async with get_sessionmaker()() as s:
-        yield s

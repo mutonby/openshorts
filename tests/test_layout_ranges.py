@@ -30,6 +30,11 @@ class TestSidecar:
     def test_missing_sidecar_is_empty(self, tmp_path):
         assert layout_ranges.read(str(tmp_path / "nope.mp4")) == []
 
+    def test_path_object_is_supported_by_render_sidecars(self, tmp_path):
+        clip = tmp_path / "clip.mp4"
+        layout_ranges.write(clip, [(0, 1, "track")])
+        assert layout_ranges.read(clip) == [{"start": 0.0, "end": 1.0, "layout": "track"}]
+
     def test_garbage_is_ignored_not_raised(self, tmp_path):
         clip = str(tmp_path / "c.mp4")
         with open(clip + ".layout.json", "w") as f:
@@ -118,7 +123,7 @@ class TestRemapAcrossCut:
         ])
         # Stand in for ffmpeg: the "cut" is a copy.
         monkeypatch.setattr(recut, "run_cut_concat",
-                            lambda i, segs, out, wd, runner=None: shutil.copy(i, out))
+                            lambda i, segs, out, wd, runner=None, normalize_audio=True: shutil.copy(i, out))
         served, clean = recut.perform_recut(
             input_path=str(src), segments=[{"start": 2, "end": 6}],
             output_dir=str(tmp_path), clean_name="c.mp4", reframe=False)

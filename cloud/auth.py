@@ -74,12 +74,17 @@ class CurrentUser:
     ``managed_keys.has_active_entitlement`` can read it without awaiting.
     """
 
-    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None):
+    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None,
+                 has_topup=False):
         self.id = id
         self.email = email
         self.entitled = entitled
         self.plan = plan
         self.upload_post_profile = upload_post_profile
+        # Bought minutes left. A free-plan-eligible account keeps plan "free"
+        # after buying a pack, and bought minutes count as paid for the
+        # paid-only features (connecting and posting to socials).
+        self.has_topup = has_topup
 
 
 SUSPENDED_DETAIL = "This account is suspended. Contact info@openshorts.app."
@@ -113,6 +118,7 @@ async def _load_current_user(session, user_id) -> Optional["CurrentUser"]:
         entitled=entitled,
         plan=sub.plan if sub else ("free" if free else None),
         upload_post_profile=profile.profile_username if profile else None,
+        has_topup=topup_remaining > 0,
     )
 
 
@@ -299,12 +305,17 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
     async with database.session() as session:
         async with session.begin():
             window_start = _now() - timedelta(minutes=MAGIC_RATE_WINDOW_MIN)
-            recent, recent_ip = (await session.execute(
-                select(
-                    func.count(MagicLinkToken.id).filter(MagicLinkToken.email == email),
-                    func.count(MagicLinkToken.id).filter(MagicLinkToken.request_ip == client_ip),
-                ).where(MagicLinkToken.created_at >= window_start)
-            )).one()
+            # Two counts, each able to use its (email|ip, created_at) index:
+            # one query filtered on created_at alone read every attempt of
+            # the last 30 days on each request.
+            recent = (await session.execute(
+                select(func.count(MagicLinkToken.id)).where(
+                    MagicLinkToken.email == email, MagicLinkToken.created_at >= window_start)
+            )).scalar_one()
+            recent_ip = (await session.execute(
+                select(func.count(MagicLinkToken.id)).where(
+                    MagicLinkToken.request_ip == client_ip, MagicLinkToken.created_at >= window_start)
+            )).scalar_one() if client_ip else 0
             if recent >= MAGIC_RATE_LIMIT:
                 raise HTTPException(status_code=429, detail="Too many login attempts. Try again in a few minutes.")
             if client_ip and recent_ip >= MAGIC_RATE_LIMIT_IP:

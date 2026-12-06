@@ -19,7 +19,9 @@ covers into a VOD-relative CSV the hype engine reads like an uploaded replay
     python -m chat_recorder somechannel otherchannel
     CHAT_RECORD_CHANNELS=a,b python -m chat_recorder
 
-Directory: CHAT_RECORDINGS_DIR (default output/.chat-recordings).
+Directory: CHAT_RECORDINGS_DIR (default output/.chat-recordings). With
+CHAT_RECORDINGS_DAYS set (e.g. 60), older day files are deleted as new days
+begin; unset or 0 keeps them all.
 """
 import csv
 import json
@@ -90,6 +92,37 @@ def parse(line, now=None):
                      "text": text.strip()[:500]}
 
 
+def keep_days():
+    """``CHAT_RECORDINGS_DAYS``: 0 (the default) keeps everything; 60 is about
+    as long as Twitch keeps a VOD whose chat could still be attached."""
+    try:
+        return max(0, int(os.environ.get("CHAT_RECORDINGS_DAYS", "0")))
+    except ValueError:
+        return 0
+
+
+_DAY_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
+
+
+def prune(folder, today):
+    """Delete a channel's day files older than ``keep_days()``. A busy channel
+    writes tens of megabytes a day, and nothing else ever removed them."""
+    days = keep_days()
+    if not days:
+        return
+    try:
+        cutoff = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
+    except ValueError:
+        return
+    for path in Path(folder).iterdir():
+        match = _DAY_FILE.match(path.name)
+        if match and match.group(1) < cutoff and path.is_file() and not path.is_symlink():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
 class _Writer:
     """Append records to <dir>/<channel>/<UTC day>.jsonl, one open file per
     channel, rolled over at midnight UTC."""
@@ -108,6 +141,7 @@ class _Writer:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             handle = open(folder / f"{day}.jsonl", "a", encoding="utf-8", buffering=1)
             self.open[channel] = (day, handle)
+            prune(folder, day)
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def close(self):

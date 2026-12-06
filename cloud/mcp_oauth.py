@@ -203,8 +203,12 @@ async def register_client(request: Request):
                             "reuse the client_id you already registered.")
         resp.headers["Retry-After"] = "600"
         return resp
+    from security_utils import BodyTooLarge, read_body_capped
     try:
-        body = json.loads(await request.body() or b"{}")
+        # Anonymous: the client metadata is a few hundred bytes, never more.
+        body = json.loads(await read_body_capped(request, 64 * 1024) or b"{}")
+    except BodyTooLarge:
+        return _oauth_error(413, "invalid_client_metadata", "Client metadata too large.")
     except ValueError:
         return _oauth_error(400, "invalid_client_metadata", "Body must be JSON.")
     if not isinstance(body, dict):
@@ -293,9 +297,11 @@ async def authorize(request: Request):
     params = {k: request.query_params.get(k) for k in AUTHORIZE_PARAMS if request.query_params.get(k)}
     client, err = await _validate_authorize(params)
     if err:
-        return RedirectResponse(add_query(params["redirect_uri"], error=err[0],
-                                          error_description=err[1], state=params.get("state")),
-                                status_code=302)
+        # Shown, not redirected: registration is open to anyone, so a
+        # "registered" redirect_uri proves nothing, and a malformed request
+        # bounced the browser to any site through this host (an open redirect
+        # for phishing). Real clients send code + S256 and never land here.
+        raise HTTPException(status_code=400, detail=f"{err[0]}: {err[1]}")
     return RedirectResponse(consent_url(settings.frontend_url, params), status_code=302)
 
 

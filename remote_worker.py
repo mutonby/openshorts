@@ -94,6 +94,25 @@ def allowed_option(name, value="", link=False):
     if name == "CLIP_COLOR_LOOK":
         from video_looks import LOOKS
         return isinstance(value, str) and value in LOOKS
+    if name in ("CLIP_CAPTION_PRESET", "CLIP_CAPTION_ACCENT"):
+        from creation_presets import caption_style
+        if not isinstance(value, str):
+            return False
+        try:
+            if name == "CLIP_CAPTION_PRESET":
+                caption_style(value)
+            else:
+                caption_style("default", value)
+        except ValueError:
+            return False
+        return True
+    if name == "CLIP_CAPTION_VOCABULARY":
+        from caption_vocabulary import parse_option
+        try:
+            parse_option(value)
+        except ValueError:
+            return False
+        return True
     if name == "CLIP_INTRO_ID":
         from media_library import ASSETS
         return isinstance(value, str) and (value == "" or value in ASSETS["intro"])
@@ -111,6 +130,23 @@ def allowed_option(name, value="", link=False):
             return isinstance(value, str)
         except ValueError:
             return False
+    if name == "CLIP_MOMENT_BRIEF":
+        from moment_search import normalize_query
+        try:
+            return isinstance(value, str) and normalize_query(value) == value
+        except ValueError:
+            return False
+    if name == "CLIP_CONTENT_TYPE":
+        from content_types import normalize as normalize_type
+        try:
+            return isinstance(value, str) and value != "" and normalize_type(value) == value
+        except ValueError:
+            return False
+    if name in ("CLIP_VISUAL_DISCOVERY", "CLIP_EXPORT_DETAIL"):
+        return value in ("0", "1")
+    if name == "CLIP_EXPORT_RESOLUTION":
+        from export_quality import RESOLUTION_PRESETS
+        return value in RESOLUTION_PRESETS
     if (name not in _OPTION_NAMES and not name.startswith(_OPTION_PREFIXES)
             and not (link and name in _LINK_OPTION_NAMES)):
         return False

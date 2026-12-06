@@ -1,8 +1,7 @@
 import React from "react";
 import { Composition } from "remotion";
-import { ShortVideo } from "./compositions/ShortVideo";
-import type { ShortVideoProps } from "./lib/types";
-import { shortVideoPropsSchema } from "./lib/types";
+import { ShortVideo } from "../../dashboard/src/remotion/compositions/ShortVideo";
+import { shortVideoPropsSchema, type ShortVideoProps } from "../../dashboard/src/remotion/lib/types";
 
 const DEFAULT_PROPS: ShortVideoProps = {
   videoUrl: "",

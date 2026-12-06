@@ -265,6 +265,124 @@ def test_the_probe_extraction_serves_when_the_copy_was_cached(monkeypatch, cache
     assert main._window_route(URL, None) is None
 
 
+@pytest.mark.parametrize("extraction", [False, True])
+def test_a_cached_light_copy_is_taken_only_with_an_extraction(tmp_path, monkeypatch, cache,
+                                                             extraction):
+    """With no extraction left to fetch its windows with, a cached light copy
+    would end in the whole download: a fresh light copy is fetched instead."""
+    main = pytest.importorskip("main")
+    _job, path = _file(tmp_path, "job1", b"l" * 100)
+    source_cache.store_light(URL, path, "Some Title")
+    monkeypatch.setattr(main, "_window_route",
+                        lambda url, handle: ({"formats": [1]}, None, False) if extraction else None)
+    fetched = []
+
+    def fresh(url, output_dir, **kw):
+        fetched.append(url)
+        kw["light_out"].update(mode="light", handle={"info": {"formats": [1]}})
+        return os.path.join(output_dir, "Fresh.mp4"), "Fresh"
+    monkeypatch.setattr(main, "_download_youtube_video", fresh)
+    out_dir = tmp_path / "job2"
+    out_dir.mkdir()
+    light_out, route = {}, {}
+    path2, _title = main._download_light(URL, str(out_dir), allow_paid=False, route_out=route,
+                                         use_cache=True, light_out=light_out)
+    if extraction:
+        assert not fetched and route["winner"] == "cache-light"
+        assert open(path2, "rb").read() == b"l" * 100 and light_out["handle"] is None
+    else:
+        assert fetched == [URL] and path2.endswith("Fresh.mp4")
+        assert light_out["handle"]["info"]
+
+
+def _make_hls(dirpath, seconds=90):
+    """A source with B-frames (like YouTube's) and its HLS copy: 2 s MPEG-TS
+    segments cut from the same encode, so their frames are the source's."""
+    src = dirpath / "src.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:rate=30", "-t", str(seconds),
+                    "-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-g", "60",
+                    "-keyint_min", "60", "-sc_threshold", "0", "-an", str(src)], check=True)
+    hls = dirpath / "hls"
+    hls.mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-c", "copy", "-f", "hls",
+                    "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", str(hls / "seg%03d.ts"), str(hls / "index.m3u8")],
+                   check=True)
+    return src, hls
+
+
+@pytest.fixture()
+def hls_cdn(tmp_path, monkeypatch):
+    """main with yt-dlp answering with an HLS stream only (no DASH): the
+    playlist and its segments are served from disk and every read recorded."""
+    main = pytest.importorskip("main")
+    src, hls = _make_hls(tmp_path)
+    seen = {"urls": [], "format": []}
+    base = "https://cdn.example/hls/"
+
+    class _Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def read(self):
+            return self.data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _YDL:
+        def __init__(self, opts):
+            seen["format"].append(opts.get("format"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def process_ie_result(self, info, download=False):
+            return {"url": base + "index.m3u8", "protocol": "m3u8_native", "http_headers": {}}
+
+        def urlopen(self, req):
+            assert "Range" not in req.headers
+            seen["urls"].append(req.url)
+            return _Resp((hls / req.url[len(base):]).read_bytes())
+
+    fake = types.SimpleNamespace(YoutubeDL=_YDL, version=types.SimpleNamespace(__version__="t"),
+                                 utils=sys.modules.get("yt_dlp.utils"))
+    monkeypatch.setattr(main, "yt_dlp", fake)
+    return main, seen, src, hls
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg")
+def test_a_video_with_no_dash_stream_gets_its_windows_from_hls(hls_cdn, tmp_path):
+    import numpy as np
+    from test_light_source import _frame_at
+    main, seen, src, hls = hls_cdn
+    job = tmp_path / "job"
+    job.mkdir()
+    light = job / "Title.mp4"
+    _make_light(light)
+    route = {"winner": "HD-static1", "attempts": [], "paid_bytes": 0, "bytes_total": 0}
+    handle = {"info": {"formats": [1]}, "proxy": None, "paid": False}
+    win = main.fetch_light_windows(URL, handle, str(light), CLIPS, 90.0, str(job), route=route)
+    assert win is not None and "protocol^=m3u8" in seen["format"][0]
+    # The playlist, then only the segments that cover the two windows.
+    segs = [u for u in seen["urls"] if u.endswith(".ts")]
+    assert seen["urls"][0].endswith("index.m3u8") and 0 < len(segs) < 45 / 2
+    assert route["light"]["hls"] is True and route["light"]["windows"] == 2
+    assert route["bytes_total"] == route["attempts"][-1]["bytes"] > 0
+    path, w0 = win.locate(60.0, 66.0)
+    assert 50.0 <= w0 <= 52.0
+    # Source second 63.5 is the same picture in the window, pixel for pixel.
+    assert np.array_equal(_frame_at(src, 63.5), _frame_at(path, 63.5 - w0))
+    assert not [n for n in os.listdir(job) if n.startswith(".light-part-")]
+
+
 # --- layout frames from the windows ----------------------------------------------------
 
 @pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg")

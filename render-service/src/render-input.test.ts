@@ -3,13 +3,16 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localVideoUrl, renderRequestSchema } from "./render-input.js";
+import { isLargeCanvas, localVideoUrl, renderRequestSchema } from "./render-input.js";
 
 test("renders accept bounded video metadata and reject resource exhaustion", () => {
   const valid = { jobId: "project-1", clipIndex: 0, props: {
     videoUrl: "/videos/project-1/clip.mp4", durationInFrames: 150, fps: 30, width: 1080, height: 1920,
   } };
   assert.equal(renderRequestSchema.safeParse(valid).success, true);
+  assert.equal(renderRequestSchema.safeParse({ ...valid, props: { ...valid.props, width: 2160, height: 3840, fps: 60 } }).success, true);
+  assert.equal(isLargeCanvas(1080, 1920), false);
+  assert.equal(isLargeCanvas(1440, 2560), true);
   for (const patch of [{ width: 100000 }, { durationInFrames: 36001 }, { fps: 0.1 },
     { width: 3840, height: 3840 }, { fps: 240 }]) {
     assert.equal(renderRequestSchema.safeParse({ ...valid, props: { ...valid.props, ...patch } }).success, false);

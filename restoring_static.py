@@ -17,7 +17,9 @@ a restore is in flight simply waits for it (the per-job lock lives in the
 restorer) instead of failing.
 """
 from typing import Awaitable, Callable, Optional
+from urllib.parse import quote
 
+from starlette.datastructures import QueryParams
 from starlette.exceptions import HTTPException
 from starlette.responses import RedirectResponse
 from starlette.staticfiles import StaticFiles
@@ -57,12 +59,14 @@ class RestoringStaticFiles(StaticFiles):
     def __init__(self, *args, restorer: Optional[Restorer] = None,
                  guard: Optional[Guard] = None,
                  authorize: Optional[Authorizer] = None,
-                 redirect: Optional[Redirector] = None, **kwargs):
+                 redirect: Optional[Redirector] = None,
+                 accessed: Optional[Callable[[str], Awaitable[None]]] = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.restorer = restorer
         self.guard = guard
         self.authorize = authorize
         self.redirect = redirect
+        self.accessed = accessed
 
     async def get_response(self, path: str, scope):
         # Before the filesystem: a refused path must look exactly like a
@@ -83,7 +87,7 @@ class RestoringStaticFiles(StaticFiles):
                 return RedirectResponse(target, status_code=307,
                                         headers={"Cache-Control": "no-store"})
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except HTTPException as exc:
             if exc.status_code != 404 or self.restorer is None:
                 raise
@@ -101,4 +105,11 @@ class RestoringStaticFiles(StaticFiles):
             # are back), so the verdict before the restore is not final.
             if self.guard is not None and not self.guard(path):
                 raise HTTPException(status_code=404)
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
+        if self.accessed is not None and scope["method"] == "GET" and response.status_code < 400:
+            await self.accessed(path)
+        download = QueryParams(scope.get("query_string", b"")).get("download")
+        if download == "1" and response.status_code == 200:
+            filename = quote(path.rsplit("/", 1)[-1], safe="")
+            response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{filename}"
+        return response

@@ -5,10 +5,8 @@ each file is installed and scheduled on the host that needs it.
 
 ## `pg_backup.sh` — encrypted PostgreSQL backups, 30-day retention
 
-The only backup mechanism this project has ever had in version control. Art.
-32.1.c GDPR requires being able to restore availability of personal data after
-an incident, and the privacy policy now states that a deletion is gone from
-every copy within 30 days — this script is what makes both sentences true.
+Schedule this script to produce recoverable PostgreSQL backups and enforce
+the 30-day retention period in the backup prefix.
 
 ### What it does
 
@@ -26,7 +24,7 @@ every copy within 30 days — this script is what makes both sentences true.
 
 ```bash
 # On the database host (el servidor de la base de datos), as root:
-apt-get install -y postgresql-client age awscli        # or gnupg instead of age
+apt-get install -y postgresql-client age awscli python3
 install -m 0750 ops/pg_backup.sh /opt/openshorts/ops/pg_backup.sh
 ```
 
@@ -41,8 +39,11 @@ grep 'public key' openshorts-backup.key  # -> age1... goes on the server
 Then create `/etc/openshorts-backup.env` (mode `0600`):
 
 ```sh
-DATABASE_URL="postgres://user:pass@127.0.0.1:5432/openshorts"
+PGSERVICE=openshorts-backup
+PGSERVICEFILE=/etc/openshorts-backup.pg_service.conf
+PGPASSFILE=/etc/openshorts-backup.pgpass
 BACKUP_AGE_RECIPIENT="age1................................................"
+# For GnuPG, import the public key and set BACKUP_GPG_RECIPIENT instead.
 BACKUP_DEST="s3://openshorts-backups/pg"
 BACKUP_S3_ENDPOINT="https://<accountid>.r2.cloudflarestorage.com"
 AWS_ACCESS_KEY_ID="..."          # an R2 token scoped to THIS bucket only
@@ -50,7 +51,9 @@ AWS_SECRET_ACCESS_KEY="..."
 RETENTION_DAYS=30
 ```
 
-Dry run first — it dumps and encrypts locally but uploads nothing:
+Set the host, port, database, and user in the `openshorts-backup` service entry. Give the password file mode `0600` and make it readable by the backup user. Existing PostgreSQL URLs in `DATABASE_URL` also work. The script moves any URI password to a private password file and removes that file after the dump. [PostgreSQL service files](https://www.postgresql.org/docs/current/libpq-pgservice.html) · [PostgreSQL password files](https://www.postgresql.org/docs/current/libpq-pgpass.html)
+
+Dry run first. The script prints the local path of the encrypted dump.
 
 ```bash
 set -a; . /etc/openshorts-backup.env; set +a
@@ -67,7 +70,7 @@ Schedule it:
 
 ```bash
 aws s3 cp --endpoint-url "$BACKUP_S3_ENDPOINT" \
-  s3://openshorts-backups/pg/openshorts-pg-20260904T031500Z.sql.gz.age .
+  s3://openshorts-backups/pg/openshorts-pg-20260904T031500Z-a1b2c3d4.sql.gz.age .
 age -d -i openshorts-backup.key openshorts-pg-*.sql.gz.age | gunzip \
   | psql "postgres://…/openshorts_restore_test"
 psql "postgres://…/openshorts_restore_test" -c 'select count(*) from users;'

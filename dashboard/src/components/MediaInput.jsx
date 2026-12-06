@@ -7,9 +7,24 @@ import SourceCost from './SourceCost';
 import GenerationHookEditor from './GenerationHookEditor';
 import IntroLibraryEditor from './IntroLibraryEditor';
 import GenerationEndCardEditor from './GenerationEndCardEditor';
+import CreationPresetPicker from './CreationPresetPicker';
 import { useAuth } from '../contexts/AuthContext';
 import { readGenerationHookDesign, storeGenerationHookDesign } from '../lib/hookDesigns';
 import { FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from '../lib/clipProgress';
+
+// Kept in step with content_types.TYPES (tests/test_content_types.py checks it).
+const CONTENT_TYPES = [
+    ['', 'Auto'],
+    ['podcast', 'Podcast / interview'],
+    ['education', 'Education / lesson'],
+    ['howto', 'How-to / tips'],
+    ['business', 'Business / finance'],
+    ['commentary', 'Opinion / commentary'],
+    ['comedy', 'Comedy / entertainment'],
+    ['talk', 'Talk / speech / sermon'],
+    ['review', 'Review / reaction'],
+];
+import { BASIC_RESOLUTION_PRESETS, RESOLUTION_LABELS, fixedCanvas, isHighResolution } from '../lib/exportResolution';
 
 const SUPPORTED_PLATFORMS = [
     'YouTube', 'Vimeo', 'TikTok', 'X / Twitter', 'Twitch', 'Kick',
@@ -45,7 +60,19 @@ const defaultFraming = FRAMING_OPTIONS.some(({ value }) => value === configuredF
 // "That run failed").
 const MIN_SOURCE_SECONDS = 45;
 
+const CAPTION_LOOKS = [
+    ['default', 'Bold', '#FFE500'],
+    ['hormozi', 'Word build', '#FFE500'],
+    ['pill', 'Box highlight', '#7C3AED'],
+    ['lime', 'Lime box', '#A3FF12'],
+    ['oneword', 'One word', '#FFFFFF'],
+    ['cine', 'Cinematic', '#FF5A1F'],
+    ['clean', 'Clean', '#FFFFFF'],
+];
+const VIDEO_LOOKS = ['Original', 'Vivid', 'Warm', 'Cool', 'Cinematic', 'Monochrome'];
+
 const youtubeLink = /^https?:\/\/(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|(?:www\.)?youtube-nocookie\.com)\//i;
+const twitchVodLink = /^https?:\/\/(?:www\.|m\.)?twitch\.tv\/videos\/\d+\/?(?:[?#]|$)/i;
 
 function audioLanguageLabel(code) {
     const descriptive = code.endsWith('-desc');
@@ -57,7 +84,7 @@ function audioLanguageLabel(code) {
 
 // Duration of a local video file in seconds, or null when the browser cannot
 // read it (unsupported codec): then the server stays the judge.
-const readVideoDuration = (file) => new Promise((resolve) => {
+const readVideoMetadata = (file) => new Promise((resolve) => {
     try {
         const url = URL.createObjectURL(file);
         const v = document.createElement('video');
@@ -70,21 +97,26 @@ const readVideoDuration = (file) => new Promise((resolve) => {
             URL.revokeObjectURL(url);
             resolve(d);
         };
-        v.onloadedmetadata = () => done(Number.isFinite(v.duration) ? v.duration : null);
+        v.onloadedmetadata = () => done({
+            duration: Number.isFinite(v.duration) ? v.duration : null,
+            width: v.videoWidth,
+            height: v.videoHeight,
+        });
         v.onerror = () => done(null);
         v.src = url;
     } catch { resolve(null); }
 });
 
 export default function MediaInput({ onProcess, isProcessing }) {
-    const { plan, user, billingEnabled } = useAuth();
+    const { plan, user, billingEnabled, loading: authLoading } = useAuth();
+    const showCreationPresets = !authLoading && !billingEnabled;
     const accountId = user?.id;
     const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
     const [reviewAvailable, setReviewAvailable] = useState(false);
     const [reviewCandidates, setReviewCandidates] = useState(true);
     const [discoveryAvailable, setDiscoveryAvailable] = useState(false);
-    const [discovery, setDiscovery] = useState(false);
-    const [audioFirst, setAudioFirst] = useState(false);
+    const [discoveryChoice, setDiscoveryChoice] = useState(null);
+    const [audioFirstChoice, setAudioFirstChoice] = useState(null);
     const [chatReplay, setChatReplay] = useState(null);
     const [chatOffset, setChatOffset] = useState('');
     // File upload is the primary path; the link is secondary.
@@ -93,7 +125,8 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [audioLookup, setAudioLookup] = useState(null);
     const [sourceAudio, setSourceAudio] = useState(null);
     const [file, setFile] = useState(null);
-    const [fileSeconds, setFileSeconds] = useState(null);
+    const [fileInfo, setFileInfo] = useState(null);
+    const fileSeconds = fileInfo?.duration;
     const [exactRange, setExactRange] = useState(false);
     const fileTooShort = !exactRange && fileSeconds != null && fileSeconds < MIN_SOURCE_SECONDS;
     const [acknowledged, setAcknowledged] = useState(false);
@@ -109,6 +142,10 @@ export default function MediaInput({ onProcess, isProcessing }) {
         } catch { return defaultFraming; }
     });
     const [captions, setCaptions] = useState(true);
+    const [captionPreset, setCaptionPreset] = useState('');
+    const [captionAccent, setCaptionAccent] = useState('');
+    const [colorFilter, setColorFilter] = useState('original');
+    const presetAccent = CAPTION_LOOKS.find(([value]) => value === captionPreset)?.[2];
     const [introId, setIntroId] = useState(null);
     const [endcard, setEndcard] = useState(null);
     // The viral edit for game framings (viral_edit.py), remembered per browser.
@@ -131,6 +168,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [targetClips, setTargetClips] = useState('');
     const [clipMinSeconds, setClipMinSeconds] = useState('');
     const [clipMaxSeconds, setClipMaxSeconds] = useState('');
+    const [momentBrief, setMomentBrief] = useState('');
+    const [contentType, setContentType] = useState('');
+    const [visualDiscovery, setVisualDiscovery] = useState(false);
+    const [exportDetail, setExportDetail] = useState(false);
+    const [exportResolution, setExportResolution] = useState('');
+    const [exportPresets, setExportPresets] = useState(BASIC_RESOLUTION_PRESETS);
+    const exportCanvas = fixedCanvas(exportResolution, outputFormat);
+    const uploadNeedsUpscaling = mode === 'file' && fileInfo?.width > 0 && fileInfo?.height > 0
+        && exportCanvas && Math.min(...exportCanvas) > Math.min(fileInfo.width, fileInfo.height);
     // Auto-hook: burn the AI hook text into every clip. On by default; the
     // choice persists so turning it off sticks across sessions.
     const [autoHook, setAutoHook] = useState(() => {
@@ -152,13 +198,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const controlsId = useId();
     const invalidLength = !exactRange && clipMinSeconds !== '' && clipMaxSeconds !== ''
         && Number(clipMaxSeconds) < Number(clipMinSeconds) + 5;
-    const reviewDiscovery = !exactRange && discoveryAvailable && reviewCandidates && discovery;
     const sourceUrl = url.trim();
+    const twitchVod = mode === 'url' && twitchVodLink.test(sourceUrl);
+    const discovery = discoveryChoice ?? twitchVod;
+    const audioFirst = audioFirstChoice ?? twitchVod;
+    const reviewDiscovery = !exactRange && discoveryAvailable && reviewAvailable && reviewCandidates && discovery;
     const canChooseAudio = mode === 'url' && youtubeLink.test(sourceUrl);
     const audioTracks = audioLookup?.url === sourceUrl ? audioLookup : null;
     const audioLanguage = sourceAudio?.url === sourceUrl ? sourceAudio.language : '';
-    const canDeferVideo = mode === 'url' && !range
-        && (canChooseAudio || /^https?:\/\/(?:www\.|m\.)?twitch\.tv\/videos\/\d+/i.test(sourceUrl));
+    const canDeferVideo = mode === 'url' && !range && (canChooseAudio || twitchVod);
     const showFraming = outputFormat !== 'horizontal';
     const showLegacyLayout = showFraming && framingMethod === 'legacy';
     const gameplayLike = showFraming && (framingMethod === 'gameplay' || framingMethod === 'streamer');
@@ -176,11 +224,12 @@ export default function MediaInput({ onProcess, isProcessing }) {
 
     useEffect(() => {
         let cancelled = false;
-        setFileSeconds(null);
+        setFileInfo(null);
         if (!file) return undefined;
-        readVideoDuration(file).then((d) => {
+        readVideoMetadata(file).then((metadata) => {
             if (cancelled) return;
-            setFileSeconds(d);
+            setFileInfo(metadata);
+            const d = metadata?.duration;
             if (d != null && d < MIN_SOURCE_SECONDS) {
                 track('SourceTooShort', { props: { seconds: String(Math.round(d)) } });
             }
@@ -194,6 +243,9 @@ export default function MediaInput({ onProcess, isProcessing }) {
             .then((cfg) => {
                 if (cfg?.candidateReview === true) setReviewAvailable(true);
                 if (cfg?.highlightDiscovery === true) setDiscoveryAvailable(true);
+                if (Array.isArray(cfg?.exportResolutions)) {
+                    setExportPresets(cfg.exportResolutions.filter((preset) => Object.hasOwn(RESOLUTION_LABELS, preset)));
+                }
                 if (cfg && cfg.youtubeUrlEnabled === false) {
                     setYoutubeUrlEnabled(false);
                     setMode('file');
@@ -234,6 +286,64 @@ export default function MediaInput({ onProcess, isProcessing }) {
         }
     };
 
+    const recipeSettings = {
+        output_format: outputFormat,
+        export_resolution: exportResolution || null,
+        export_detail: exportDetail,
+        framing_method: framingMethod,
+        framing_focus: framingFocus,
+        speaker_layout: layout,
+        target_clips: targetClips || null,
+        clip_min_seconds: clipMinSeconds || null,
+        clip_max_seconds: clipMaxSeconds || null,
+        moment_brief: momentBrief,
+        content_type: contentType,
+        visual_discovery: visualDiscovery,
+        viral_edit: viralEdit,
+        sound_effects: soundEffects,
+    };
+    const brandSettings = {
+        captions,
+        caption_preset: captionPreset || null,
+        caption_accent: captionAccent || null,
+        auto_hook: autoHook,
+        hook_style: autoHookStyle,
+        hook_design: autoHookStyle === 'custom' ? hookDesign : null,
+        intro_id: introId,
+        end_card: endcard,
+        color_filter: colorFilter,
+    };
+
+    function applyRecipe(settings) {
+        setOutputFormat(settings.output_format);
+        setExportResolution(settings.export_resolution ?? '');
+        setExportDetail(settings.export_detail);
+        setFramingMethod(settings.framing_method);
+        setFramingFocus(settings.framing_focus);
+        setLayout(settings.speaker_layout);
+        setTargetClips(settings.target_clips?.toString() ?? '');
+        setClipMinSeconds(settings.clip_min_seconds?.toString() ?? '');
+        setClipMaxSeconds(settings.clip_max_seconds?.toString() ?? '');
+        setMomentBrief(settings.moment_brief);
+        setContentType(settings.content_type ?? '');
+        setVisualDiscovery(settings.visual_discovery);
+        setViralEdit(settings.viral_edit);
+        setSoundEffects(settings.sound_effects);
+    }
+
+    function applyBrand(settings) {
+        setCaptions(settings.captions);
+        setCaptionPreset(settings.caption_preset ?? '');
+        setCaptionAccent(settings.caption_accent ?? '');
+        setAutoHook(settings.auto_hook);
+        setAutoHookStyle(settings.hook_style);
+        if (settings.hook_design) setHookDesign(settings.hook_design);
+        setIntroId(settings.intro_id);
+        setEndcard(settings.end_card);
+        setColorFilter(settings.color_filter);
+        setShowAdvanced(true);
+    }
+
     const handleSubmit = (e) => {
         e.preventDefault();
         if (!acknowledged || invalidLength || isProcessing) return;
@@ -242,6 +352,11 @@ export default function MediaInput({ onProcess, isProcessing }) {
             targetClips: exactRange ? null : targetClips || null,
             clipMinSeconds: exactRange ? null : clipMinSeconds || null,
             clipMaxSeconds: exactRange ? null : clipMaxSeconds || null,
+            momentBrief: exactRange ? null : momentBrief.trim() || null,
+            contentType: exactRange ? null : contentType || null,
+            visualDiscovery: !exactRange && visualDiscovery,
+            exportDetail,
+            exportResolution,
             autoHook: !exactRange && autoHook,
             autoHookStyle: autoHookStyle === 'custom' ? hookDesign.style : autoHookStyle,
             autoHookDesign: autoHookStyle === 'custom' && autoHook && !exactRange ? hookDesign : null,
@@ -249,6 +364,9 @@ export default function MediaInput({ onProcess, isProcessing }) {
             sourceAudioLanguage: canChooseAudio ? audioLanguage || null : null,
             layout: showLegacyLayout ? layout : null,
             captions,
+            captionPreset: captions ? captionPreset || null : null,
+            captionAccent: captions ? captionAccent || null : null,
+            colorFilter: colorFilter === 'original' ? null : colorFilter,
             introId,
             endcard,
             viralEdit: gameplayLike ? viralEdit : null,
@@ -256,7 +374,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
             soundEffects: gameplayLike && viralEdit ? soundEffects : null,
             reviewCandidates: !exactRange && reviewAvailable && reviewCandidates,
             highlightDiscovery: reviewDiscovery,
-            audioFirst: reviewDiscovery && canDeferVideo && audioFirst,
+            audioFirst: reviewDiscovery && canDeferVideo && audioFirst && !visualDiscovery,
             chatReplay: reviewDiscovery ? chatReplay : null,
             chatOffset: reviewDiscovery && chatReplay && chatOffset ? Number(chatOffset) : null,
             sourceStart: range ? Number(range.start) : null,
@@ -449,6 +567,36 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     exactRange={exactRange}
                 />
 
+                {!exactRange && (
+                    <div className="mt-4 grid gap-3 rounded-input border border-rule bg-paper px-3 py-3 sm:px-4">
+                        <label className="block text-sm text-ink">
+                            Moments to find <span className="text-xs text-muted">(optional)</span>
+                            <input className="input-field mt-1.5" value={momentBrief} maxLength={240}
+                                onChange={event => setMomentBrief(event.target.value)}
+                                placeholder="e.g. when Biscuit dodges traffic" />
+                        </label>
+                        <label className="block text-sm text-ink">
+                            Video type <span className="text-xs text-muted">(tunes what counts as a complete clip)</span>
+                            <select className="input-field mt-1.5" value={contentType}
+                                onChange={event => setContentType(event.target.value)}>
+                                {CONTENT_TYPES.map(([id, label]) => <option key={id || 'auto'} value={id}>{label}</option>)}
+                            </select>
+                        </label>
+                        <label className="flex items-start gap-2.5 text-sm text-ink2">
+                            <input type="checkbox" className="mt-0.5 w-4 h-4 accent-brass" checked={visualDiscovery}
+                                onChange={event => setVisualDiscovery(event.target.checked)} />
+                            <span>Look for on-screen action
+                                <span className="block text-xs text-muted mt-1">Watches the footage for visual events. Uses Gemini and can take longer on long recordings.</span>
+                            </span>
+                        </label>
+                    </div>
+                )}
+
+                {showCreationPresets && <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                    <CreationPresetPicker kind="recipes" label="Recipe" settings={recipeSettings} onApply={applyRecipe} />
+                    <CreationPresetPicker kind="brand-kits" label="Brand kit" settings={brandSettings} onApply={applyBrand} />
+                </div>}
+
                 {/* Output format selector */}
                 <div className="mt-4 sm:mt-5" data-tutorial="output-format">
                     <p className="eyebrow mb-2">Output format</p>
@@ -481,6 +629,30 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             );
                         })}
                     </div>
+                    <label className="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr] sm:items-center">
+                        <span className="eyebrow">Export resolution</span>
+                        <select className="input-field text-sm" value={exportResolution}
+                            aria-describedby={exportResolution ? `${controlsId}-resolution-help` : undefined}
+                            onChange={event => setExportResolution(event.target.value)}>
+                            <option value="">App default</option>
+                            {exportPresets.map((preset) => <option key={preset} value={preset}>{RESOLUTION_LABELS[preset]}</option>)}
+                        </select>
+                    </label>
+                    {exportResolution && (
+                        <p id={`${controlsId}-resolution-help`} className="text-xs text-muted mt-2">
+                            {exportCanvas ? `${exportCanvas.join(' × ')} px. ` : 'Matches the source’s shorter edge up to 1080 px.'}
+                            {uploadNeedsUpscaling
+                                ? `Your source is ${fileInfo.width} × ${fileInfo.height} px. Enlarging it can soften fine detail.`
+                                : isHighResolution(exportResolution) ? 'Larger exports take longer to render.' : null}
+                        </p>
+                    )}
+                    <label className="flex items-start gap-2.5 mt-3 text-sm text-ink2">
+                        <input type="checkbox" className="mt-0.5 w-4 h-4 accent-brass" checked={exportDetail}
+                            onChange={event => setExportDetail(event.target.checked)} />
+                        <span>Preserve more detail
+                            <span className="block text-xs text-muted mt-1">Uses lighter compression for the export. The file may be larger.</span>
+                        </span>
+                    </label>
                 </div>
 
                 {showFraming && (
@@ -601,6 +773,37 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                 <input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} className="w-4 h-4 accent-brass" />
                                 Add captions
                             </label>
+                            {showCreationPresets && <>
+                                {captions && <div className="sm:col-span-3 flex flex-wrap items-end gap-3">
+                                    <label className="block text-sm text-ink2">
+                                        Caption style
+                                        <select className="input-field mt-1" value={captionPreset} onChange={event => {
+                                            setCaptionPreset(event.target.value);
+                                            if (!event.target.value) setCaptionAccent('');
+                                        }}>
+                                            <option value="">Automatic</option>
+                                            {CAPTION_LOOKS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                                        </select>
+                                    </label>
+                                    {presetAccent && <div className="flex flex-wrap items-center gap-2 pb-1">
+                                        <label className="flex items-center gap-2 text-sm text-ink2">
+                                            <input type="checkbox" className="w-4 h-4 accent-brass" checked={Boolean(captionAccent)}
+                                                onChange={event => setCaptionAccent(event.target.checked ? presetAccent : '')} />
+                                            Custom highlight color
+                                        </label>
+                                        {captionAccent && <input type="color" aria-label="Caption highlight color"
+                                            className="h-8 w-9 cursor-pointer rounded-input border border-rule bg-paper"
+                                            value={captionAccent.toLowerCase()} onChange={event => setCaptionAccent(event.target.value)} />}
+                                    </div>}
+                                </div>}
+                                <label className="block text-sm text-ink2 sm:col-span-3">
+                                    Video look
+                                    <select className="input-field mt-1 !w-auto" value={colorFilter}
+                                        onChange={event => setColorFilter(event.target.value)}>
+                                        {VIDEO_LOOKS.map(label => <option key={label} value={label.toLowerCase()}>{label}</option>)}
+                                    </select>
+                                </label>
+                            </>}
                             <div className="sm:col-span-3"><IntroLibraryEditor value={introId} onChange={setIntroId} /></div>
                             <div className="sm:col-span-3"><GenerationEndCardEditor value={endcard} onChange={setEndcard} allowArtwork={!billingEnabled} /></div>
                             {!exactRange && <div className="col-span-1 sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-3 sm:pt-1 border-t border-rule">
@@ -657,15 +860,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
                     <fieldset className="mt-4 p-3 rounded-input border border-rule space-y-3 text-sm">
                         <label className="flex items-center gap-2 text-ink2">
                             <input type="checkbox" checked={discovery} className="w-4 h-4 accent-brass"
-                                onChange={(e) => setDiscovery(e.target.checked)} />
+                                onChange={(e) => setDiscoveryChoice(e.target.checked)} />
                             Livestream highlights
                         </label>
                         {discovery && (
                             <>
-                                {canDeferVideo && (
+                                {canDeferVideo && !visualDiscovery && (
                                     <label className="flex items-start gap-2 text-ink2">
                                         <input type="checkbox" checked={audioFirst} className="mt-0.5 w-4 h-4 accent-brass"
-                                            onChange={(e) => setAudioFirst(e.target.checked)} />
+                                            onChange={(e) => setAudioFirstChoice(e.target.checked)} />
                                         <span>Find moments before downloading full-quality footage
                                             <span className="block text-xs text-muted mt-1">For completed YouTube recordings and Twitch VODs: scans the audio and chat, then fetches only the approved moments in full quality.</span>
                                         </span>

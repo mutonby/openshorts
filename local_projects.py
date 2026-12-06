@@ -1,12 +1,13 @@
 """Local project library using the same working files as the editor."""
 import json
+import heapq
 import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 import project_files
 from jsonfile import write_json_atomic
@@ -25,12 +26,13 @@ def directory(output_dir, job_id):
     return path
 
 
-def read_project(path, canonical):
+def read_project(path, canonical, *, compact=False):
     metadata = next(path.glob("*_metadata.json"), None)
     if metadata is None or metadata.is_symlink():
         return None
     try:
         data = json.loads(metadata.read_text())
+        created = datetime.fromtimestamp(metadata.stat().st_mtime, timezone.utc).isoformat()
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("shorts"), list):
@@ -54,12 +56,18 @@ def read_project(path, canonical):
                 continue
         except OSError:
             continue
-        clip = dict(item, clip_index=index, video_url=f"/videos/{path.name}/{filename}")
-        clips.append(clip)
+        video_url = f"/videos/{path.name}/{filename}"
+        if not compact:
+            clips.append(dict(item, clip_index=index, video_url=video_url))
         videos.append({"id": f"{path.name}:{index}", "job_id": path.name, "clip_index": index,
             "title": item.get("title") or item.get("video_title_for_youtube_short") or "Short",
-            "filename": filename, "size_bytes": size, "view_url": clip["video_url"],
-            "download_url": clip["video_url"], "created_at": datetime.fromtimestamp(metadata.stat().st_mtime, timezone.utc).isoformat()})
+            "filename": filename, "size_bytes": size, "view_url": video_url,
+            "download_url": video_url, "created_at": created})
+    summary = {"job_id": path.name, "status": "completed", "title": data.get("title") or (videos[0]["title"] if videos else base),
+        "clip_count": len(videos), "size_bytes": sum(video["size_bytes"] for video in videos),
+        "created_at": created, "updated_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()}
+    if compact:
+        return {**summary, "videos": videos}
     state = {"v": 1, "clips": []}
     try:
         state_path = path / ".editor-state.json"
@@ -70,40 +78,71 @@ def read_project(path, canonical):
                     if isinstance(entry, dict) and type(entry.get("index")) is int]}
     except (OSError, ValueError):
         pass
-    return {"job_id": path.name, "status": "completed", "title": data.get("title") or (videos[0]["title"] if videos else base),
-        "clip_count": len(clips), "size_bytes": sum(video["size_bytes"] for video in videos),
-        "created_at": datetime.fromtimestamp(metadata.stat().st_mtime, timezone.utc).isoformat(),
-        "updated_at": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+    return {**summary,
         "result": {"clips": clips, "cost_analysis": data.get("cost_analysis")}, "project_state": state, "videos": videos}
 
 
 def build_router(output_dir, canonical, job_lock):
     router = APIRouter()
 
-    def projects():
-        rows = []
+    def page(limit, cursor, job_id):
         root = Path(output_dir())
-        if root.is_dir():
-            for path in root.iterdir():
-                if JOB.fullmatch(path.name) and path.is_dir() and not path.is_symlink() and not project_files.deleted(root, path.name):
-                    try:
-                        row = read_project(path, canonical)
-                        if row and row["clip_count"]:
-                            rows.append(row)
-                    except OSError:
-                        continue
-        return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
+        boundary = None
+        if cursor:
+            try:
+                stamp, name = cursor.split("|", 1)
+                if not JOB.fullmatch(name):
+                    raise ValueError
+                boundary = (int(stamp), name)
+            except ValueError:
+                raise HTTPException(400, "Invalid library cursor") from None
+
+        def candidates():
+            if not root.is_dir():
+                return
+            for path in (root / job_id,) if job_id else root.iterdir():
+                if not JOB.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+                    continue
+                if project_files.deleted(root, path.name):
+                    continue
+                try:
+                    value = (path.stat().st_mtime_ns, path.name)
+                    if (boundary is None or value < boundary) and next(path.glob("*_metadata.json"), None):
+                        yield value
+                except FileNotFoundError:
+                    continue
+
+        entries = heapq.nlargest(limit + 1, candidates())
+        rows = []
+        for _, name in entries[:limit]:
+            try:
+                row = read_project(root / name, canonical, compact=True)
+            except OSError:
+                continue
+            if row and row["clip_count"]:
+                rows.append(row)
+        next_cursor = f"{entries[limit - 1][0]}|{entries[limit - 1][1]}" if len(entries) > limit else None
+        return rows, next_cursor
 
     @router.get("/api/projects")
-    async def list_projects(request: Request):
+    def list_projects(request: Request, limit: int = Query(50, ge=1, le=200),
+                      cursor: str | None = Query(None, max_length=128)):
         require_local_admin(request)
-        return {"projects": [{key: value for key, value in row.items() if key not in ("result", "videos")}
-                             for row in projects()]}
+        rows, next_cursor = page(limit, cursor, None)
+        return {"projects": [{key: value for key, value in row.items() if key != "videos"} for row in rows],
+                "next_cursor": next_cursor}
 
     @router.get("/api/history")
-    async def history(request: Request):
+    def history(request: Request, limit: int = Query(50, ge=1, le=500),
+                cursor: str | None = Query(None, max_length=128),
+                job_id: str | None = Query(None, max_length=64)):
         require_local_admin(request)
-        return {"videos": [video for row in projects() for video in row["videos"]]}
+        if job_id is not None and not JOB.fullmatch(job_id):
+            raise HTTPException(404, "Project not found")
+        rows, next_cursor = page(limit, cursor, job_id)
+        return {"videos": [video for row in rows for video in row["videos"]],
+                "projects": [{key: value for key, value in row.items() if key != "videos"} for row in rows],
+                "next_cursor": next_cursor}
 
     @router.put("/api/projects/{job_id}/state")
     async def save_state(job_id: str, request: Request):

@@ -120,6 +120,8 @@ def assets(directory):
             if not MIN_LAYER_SECONDS <= duration <= MAX_ASSET_SECONDS:
                 continue
             result[ident] = {"id": ident, "name": str(data["name"])[:120], "duration": duration}
+            if isinstance(data.get("description"), str) and data["description"].strip():
+                result[ident]["description"] = data["description"][:160]
             if isinstance(data.get("attribution"), dict):
                 result[ident]["attribution"] = data["attribution"]
         except (OSError, ValueError, TypeError, KeyError):
@@ -177,13 +179,13 @@ def active_layers(layers, segments):
             yield {**layer, "start": round(start, 3), "duration": duration}
 
 
-def render(path, layers):
+def render(path, layers, *, assets_dir=None):
     """Replace picture only for each active span and keep the clip's audio."""
     width, height, _, _ = _probe(path)
     command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_complex_threads", "1",
                "-protocol_whitelist", "file,pipe", "-i", str(path)]
     filters = ["[0:v]null[base0]"]
-    directory = Path(path).parent
+    directory = Path(path).parent if assets_dir is None else Path(assets_dir)
     for index, layer in enumerate(layers, 1):
         video, _ = asset_files(directory, layer["asset_id"])
         start, duration = layer["start"], layer["duration"]

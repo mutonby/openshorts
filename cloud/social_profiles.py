@@ -169,6 +169,8 @@ def require_paid_plan_to_connect(user) -> None:
     plan = getattr(user, "plan", None)
     if plan not in (None, "free") or (plan is None and getattr(user, "entitled", False)):
         return
+    if getattr(user, "has_topup", False):  # a free-eligible account that bought minutes
+        return
     raise HTTPException(status_code=402, detail={
         "error": CONNECT_WALL,
         "message": ("Connecting your social accounts is part of the paid plans. Pick a plan "

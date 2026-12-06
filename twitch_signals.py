@@ -51,14 +51,6 @@ def parse_vod_id(url) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def parse_helix_duration(value) -> float:
-    """Helix VOD durations look like ``3h2m1s``; seconds as a float."""
-    total = 0.0
-    for amount, unit in re.findall(r"(\d+(?:\.\d+)?)([hms])", str(value or "")):
-        total += float(amount) * {"h": 3600, "m": 60, "s": 1}[unit]
-    return total
-
-
 def shift_clips(clips: List[dict], start_seconds: float, duration: float) -> List[dict]:
     """Move VOD-time clips into the time of the file being clipped.
 

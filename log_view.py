@@ -33,6 +33,8 @@ _RULES = [
     # The download waits for the YouTube account (app._schedule_auto_retry).
     (re.compile(r'^⏳ YouTube is limiting downloads'), None, None),
     (re.compile(r'Download attempt'), '📥 Downloading video…', 'download'),
+    (re.compile(r'^Downloading (source|audio)… ([0-9.,% A-Za-z·]+ received)$'),
+     '📥 Downloading {0}… {1}', 'download'),
     (re.compile(r'\[download\]\s+(\d+)(?:\.\d+)?% of'), '📥 Downloading video… {0}%', 'download'),
     (re.compile(r'downloading only the first (\d+) min'),
      '✂️ Long video: downloading the first {0} min', None),
@@ -75,15 +77,6 @@ def _segments(line):
         # marker the pipeline starts its own lines with.
         parts.extend(p for p in re.split(r'(?=🎙️|🎧|✅ Video downloaded)', chunk) if p)
     return parts
-
-
-def friendly_log_line(line):
-    """Map one raw log line to its cloud-visible form, or None to hide it."""
-    for seg in _segments(line):
-        hit = _match(seg)
-        if hit:
-            return hit[0]
-    return None
 
 
 class FriendlyLogFold:

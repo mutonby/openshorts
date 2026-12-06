@@ -2,6 +2,31 @@
 import json
 import math
 import subprocess
+from fractions import Fraction
+
+
+BASIC_RESOLUTION_PRESETS = ("source", "720p", "1080p")
+HIGH_RESOLUTION_PRESETS = {"1440p": 1440, "2160p": 2160}
+RESOLUTION_PRESETS = (*BASIC_RESOLUTION_PRESETS, *HIGH_RESOLUTION_PRESETS)
+UHD_MAX_SIDE = 3840
+UHD_MAX_PIXELS = 3840 * 2160
+
+
+def resolution_size(preset, output_format, source_size=None):
+    """An even, square-pixel canvas. Source mode follows the short edge, capped at 1080."""
+    if preset == "source":
+        edge = min(1080, *source_size) if source_size else 0
+        if edge < 2:
+            raise ValueError("The source resolution could not be read.")
+        edge -= edge % 2
+    elif preset in RESOLUTION_PRESETS:
+        edge = int(preset[:-1])
+    else:
+        return None
+    if output_format == "square":
+        return edge, edge
+    long_edge = round(edge * 8 / 9) * 2
+    return (long_edge, edge) if output_format == "horizontal" else (edge, long_edge)
 
 
 def _time(data, key, fallback=None):
@@ -19,6 +44,18 @@ def inspect(path):
     return json.loads(outcome.stdout)
 
 
+def video_track(data):
+    return next((s for s in data.get("streams", []) if s.get("codec_type") == "video"
+                 and not (s.get("disposition") or {}).get("attached_pic")), {})
+
+
+def oriented_size(video):
+    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    rotation = next((_time(side, "rotation", 0) for side in video.get("side_data_list", [])
+                     if "rotation" in side), 0)
+    return (height, width) if round(rotation) % 180 == 90 else (width, height)
+
+
 def has_audio(path):
     """Whether ``path`` has an audio stream; False when it cannot be probed.
     Only an expectation for validate(): a failed probe of the source must not
@@ -30,22 +67,39 @@ def has_audio(path):
     return any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams)
 
 
-def validate_metadata(data, *, expected_duration, output_format, audio_expected):
-    video = next((s for s in data.get("streams", []) if s["codec_type"] == "video"), None)
-    audio = next((s for s in data.get("streams", []) if s["codec_type"] == "audio"), None)
+def frame_rate(video):
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            fps = float(Fraction(video.get(key) or "0"))
+        except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+            continue
+        if 0 < fps <= 1000:
+            return fps
+    return None
+
+
+def validate_metadata(data, *, expected_duration, output_format, audio_expected, expected_fps=None,
+                      expected_size=None):
+    video = video_track(data)
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     if not video:
         return ["The export has no video track."], {}
     width, height = int(video.get("width") or 0), int(video.get("height") or 0)
     runtime = _time(data.get("format", {}), "duration", 0)
+    fps = frame_rate(video)
     sar = video.get("sample_aspect_ratio")
     problems = []
     if width <= 0 or height <= 0:
         problems.append("The export has invalid dimensions.")
+    if expected_size and (width, height) != expected_size:
+        problems.append(f"The export dimensions differ from the requested {expected_size[0]}×{expected_size[1]} canvas.")
     expected = (1, 1) if output_format == "square" else (9, 16) if output_format in ("vertical", "auto") else None
     if expected and abs(width * expected[1] - height * expected[0]) > max(expected) * 2:
         problems.append("The output shape does not match the selected aspect ratio.")
     if sar and sar not in ("1:1", "N/A", "0:1"):
         problems.append("The video has non-square pixels.")
+    if expected_fps and (fps is None or fps < expected_fps - max(1, expected_fps * 0.025)):
+        problems.append("The export lost frame rate compared with the approved source.")
     if abs(runtime - expected_duration) > max(0.55, expected_duration * 0.01):
         problems.append("The export duration differs from the approved cut.")
     if any(_time(side, "rotation", 0) for side in video.get("side_data_list", [])):
@@ -58,16 +112,18 @@ def validate_metadata(data, *, expected_duration, output_format, audio_expected)
         a_end = a_start + _time(audio, "duration", runtime)
         if abs(v_start - a_start) > 0.25 or abs(v_end - a_end) > 0.5:
             problems.append("The audio and video tracks do not align on the export timeline.")
-    return problems, {"width": width, "height": height, "sample_aspect_ratio": sar or "unspecified",
+    return problems, {"width": width, "height": height, "fps": round(fps, 3) if fps else None,
+                      "sample_aspect_ratio": sar or "unspecified",
                       "duration": runtime, "audio": audio is not None}
 
 
-def validate(path, *, expected_duration, output_format, audio_expected, decode=True):
+def validate(path, *, expected_duration, output_format, audio_expected, decode=True, expected_fps=None,
+             expected_size=None):
     try:
         result = inspect(path)
         issues, measured = validate_metadata(
             result, expected_duration=expected_duration, output_format=output_format,
-            audio_expected=audio_expected)
+            audio_expected=audio_expected, expected_fps=expected_fps, expected_size=expected_size)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return {"valid": False, "issues": ["FFprobe could not read the rendered MP4."]}
 

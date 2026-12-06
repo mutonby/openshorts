@@ -15,6 +15,7 @@ import re
 import sys
 import contextlib
 import threading
+from functools import partial
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,15 +29,22 @@ from google import genai
 from google.genai import types as genai_types
 
 import clean_twin
+from download_progress import DownloadProgress, twitch_hls_options
 import frame_sampler
 import framing
+import export_quality
 import candidate_review
+import review_transcript
+import content_types
+import moment_search
 import gpu_decode
 import gemini_worker
 import hook_grounding
 import layout_picker
 import llm_backend
+import llm_route
 import yt_account
+import sponsor_segments
 import twitch_signals
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
@@ -704,10 +712,13 @@ def is_youtube_url(url):
     5-10x faster from the server's own IP than through the ISP proxies."""
     try:
         from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except Exception:
-        return True
-    return host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
+        return False  # never the per-GB proxy for something we cannot even parse
+    # The domain itself or a subdomain of it: a bare suffix match let
+    # "evilyoutube.com" count as YouTube and download through the paid proxy.
+    return any(host == domain or host.endswith("." + domain)
+               for domain in ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
 
 
 # A ranged download is ffmpeg reading each stream in one long HTTP request
@@ -1100,9 +1111,18 @@ def _content_block(error_text):
     return None
 
 
+def offers_audio_only(info) -> bool:
+    """Whether an extraction lists an audio-only stream: what yt-dlp's
+    ``bestaudio`` needs (a format with ``vcodec == "none"`` and an audio codec).
+    A Twitch clip lists only muxed qualities, so fetching its audio ahead of
+    the video always failed ("Requested format is not available")."""
+    return any(isinstance(f, dict) and f.get("vcodec") == "none" and f.get("acodec") != "none"
+               for f in (info.get("formats") or []))
+
+
 def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                            cap_minutes=None, route_out=None, use_cache=False, audio_language=None,
-                           light=False, light_out=None):
+                           light=False, light_out=None, source_evidence=None, source_short_edge=None):
     """Download ``url`` with only public addresses resolvable (ssrf_guard): the
     checked URL is not the only one yt-dlp talks to (redirects, URLs read out
     of an extracted page, a DNS answer that changes after the check).
@@ -1118,7 +1138,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         audio_language = normalize_audio_language(audio_language)
         if not audio_language or not source_cache.video_id(url):
             raise ValueError("Source audio selection needs a YouTube video URL and a language code.")
-    if light and audio_language is None and is_youtube_url(url) and cap_minutes is None:
+    if light and not source_short_edge and audio_language is None and is_youtube_url(url) and cap_minutes is None:
         return _download_light(url, output_dir, allow_paid=allow_paid, route_out=route_out,
                                use_cache=use_cache, light_out=light_out)
     # A YouTube video another job downloaded whole in the last hours is taken
@@ -1127,13 +1147,16 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # wait minutes for another job's download of the same video, which an
     # in-process caller on a shared executor must not; nor with a cap, which
     # expects the fetch itself to stop there.
-    cacheable = (use_cache and cap_minutes is None and source_cache.enabled()
+    # Full-source cache entries use the standard download policy. High-quality
+    # exports need their own rendition choice, even when a 1080p copy exists.
+    cacheable = (use_cache and not source_short_edge and cap_minutes is None and source_cache.enabled()
                  and bool(source_cache.video_id(url)))
     if not cacheable:
         with ssrf_guard.guarded():
             return _download_youtube_video(url, output_dir, on_audio=on_audio,
                                            allow_paid=allow_paid, cap_minutes=cap_minutes,
-                                           route_out=route_out, audio_language=audio_language, may_wait=use_cache)
+                                           route_out=route_out, audio_language=audio_language, may_wait=use_cache,
+                                           source_evidence=source_evidence, source_short_edge=source_short_edge)
     hit = source_cache.fetch(url, output_dir, audio_language=audio_language)
     if hit is None:
         with source_cache.claim(url, audio_language=audio_language):
@@ -1144,13 +1167,18 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 with ssrf_guard.guarded():
                     path, title = _download_youtube_video(
                         url, output_dir, on_audio=on_audio, allow_paid=allow_paid,
-                        cap_minutes=cap_minutes, route_out=route, audio_language=audio_language, may_wait=True)
+                        cap_minutes=cap_minutes, route_out=route, audio_language=audio_language, may_wait=True,
+                        source_evidence=source_evidence)
                 if source_cache.is_whole_free_download(route):
                     source_cache.store(url, path, title, audio_language=audio_language)
                 return path, title
     route = {"winner": "cache", "paid_bytes": 0, "attempts": []}
     if isinstance(route_out, dict):
         route_out.update(route)
+    if source_evidence is not None:
+        from highlight_signals import normalize_replay
+        kept = source_cache.info_get(url) or {}
+        source_evidence["replay"] = normalize_replay((kept.get("info") or {}).get("heatmap"))
     print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
     return hit
 
@@ -1169,6 +1197,12 @@ def _download_light(url, output_dir, allow_paid, route_out, use_cache, light_out
         return download_youtube_video(url, output_dir, allow_paid=allow_paid,
                                       route_out=route_out, use_cache=True)
     route = route_out if isinstance(route_out, dict) else {}
+    # A cached light copy brings no extraction with it: the windows are then
+    # fetched with the one this video's probe left (_window_route). With none
+    # left, a fresh light copy (and its extraction) costs a fraction of the
+    # whole download the windows would otherwise fall back to.
+    if cacheable and _window_route(url, None) is None:
+        cacheable = False
     if cacheable:
         hit = source_cache.fetch_light(url, output_dir)
         if hit is None:
@@ -1241,6 +1275,7 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
     fetched, total = [], 0
     ok = False
     err = None
+    hls = False
     try:
         with ssrf_guard.guarded():
             opts = {"quiet": True, "no_warnings": True, "proxy": proxy or "",
@@ -1252,18 +1287,34 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                     raise light_source.WindowFetchError("no full-quality stream link")
                 from yt_dlp.networking import Request
                 headers = dict(fmt.get("http_headers") or {})
+                # No DASH stream for this video: the HLS one (light_source).
+                hls = str(fmt.get("protocol") or "").startswith("m3u8")
 
                 def _get(first, last):
                     req = Request(fmt["url"], headers={**headers, "Range": f"bytes={first}-{last}"})
                     with ydl.urlopen(req) as resp:
                         return resp.read()
 
+                def _get_whole(link):
+                    with ydl.urlopen(Request(link, headers=headers)) as resp:
+                        return resp.read()
+
+                segments = None
+                if hls:
+                    playlist = _get_whole(fmt["url"])
+                    total += len(playlist)
+                    segments = light_source.parse_m3u8(
+                        playlist.decode("utf-8", "replace"), fmt["url"])
                 for k, (s, e) in enumerate(spans):
-                    part = os.path.join(output_dir, f".light-part-{k}.mp4")
+                    part = os.path.join(output_dir, f".light-part-{k}.{'ts' if hls else 'mp4'}")
                     out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
                     try:
-                        s0, s1, n = light_source.fetch_window_video(
-                            _get, s + offset, e + offset, part)
+                        if hls:
+                            s0, s1, n = light_source.fetch_window_hls(
+                                _get_whole, segments, s + offset, e + offset, part)
+                        else:
+                            s0, s1, n = light_source.fetch_window_video(
+                                _get, s + offset, e + offset, part)
                         total += n
                         s0, s1 = s0 - offset, s1 - offset
                         light_source.mux_window(part, light_copy, s0, s1, out)
@@ -1290,7 +1341,7 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
         route["bytes_total"] = int(route.get("bytes_total") or 0) + total
         route["light"] = {"windows": len(fetched), "window_s": round(secs, 1),
                           "window_bytes": total, "source_s": round(float(duration or 0), 1),
-                          "wall_s": round(time.time() - started, 1), "ok": ok}
+                          "wall_s": round(time.time() - started, 1), "ok": ok, "hls": hls}
         print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
         if route.get("paid_bytes"):
             print(f"PROXY_BYTES={int(route['paid_bytes'])}")
@@ -1434,7 +1485,7 @@ def _forget_extraction(url):
 
 def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                             cap_minutes=None, route_out=None, audio_language=None, may_wait=False,
-                            light_out=None):
+                            light_out=None, source_evidence=None, source_short_edge=None):
     """
     Downloads a YouTube video using yt-dlp.
     Returns the path to the downloaded video and the video title.
@@ -1464,8 +1515,11 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     if reason:
         raise NotASingleVideo(f"This link is {reason}.")
 
+    youtube = is_youtube_url(url)
+    twitch_vod = bool(twitch_signals.parse_vod_id(url))
+    source_name = "YouTube" if youtube else "Twitch" if twitch_vod else "the source URL"
     print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
-    print("📥 Downloading video from YouTube...")
+    print(f"📥 Downloading video from {source_name}...")
     step_start_time = time.time()
 
     # The account this video uses (one of YOUTUBE_COOKIES, YOUTUBE_COOKIES_2,
@@ -1478,12 +1532,12 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     if may_wait and is_youtube_url(url):
         yt_account.wait_for_awake(say=lambda left: print(
             f"⏳ Every YouTube account is resting: waiting up to {left / 60:.0f} min for one."))
-    yt_session = yt_account.Session()
-    cookies_path = yt_session.path
+    yt_session = yt_account.Session() if youtube else None
+    cookies_path = yt_session.path if yt_session else None
     if cookies_path:
         print(f"🍪 Using YouTube account {yt_session.account + 1} of "
               f"{len(yt_account.accounts())}.")
-    else:
+    elif youtube:
         print("⚠️ YOUTUBE_COOKIES env var not found.")
     
     # Optional HTTP proxy. Set PROXY_URL to route downloads through it; unset
@@ -1533,6 +1587,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # every YouTube source arrived at 720p and, since the reframe inherits the
     # source height, 80% of delivered clips came out 406x720 (audited 25-jul-2026).
     def _hd_fmt_for(capped):
+        if source_short_edge and not capped:
+            return youtube_io.HIGH_SOURCE_FORMAT
         if audio_language:
             height = 720 if capped else 1080
             preferred = (f'bestvideo[vcodec^=avc1][height<={height}][ext=mp4]+bestaudio[ext=m4a]/'
@@ -1620,8 +1676,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             break
 
     def _early_audio(info, extractor_args, proxy, cookies):
-        """Fetch the audio track alone and hand it to on_audio (background)."""
-        import copy
+        """Fetch the audio track alone and hand it to on_audio (background).
+        ``info`` is this thread's own copy of the extraction."""
         try:
             opts = {
                 **_base_opts(extractor_args, proxy, cookies),
@@ -1633,7 +1689,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             # Own thread: the guard is per thread, so it is entered again here.
             import ssrf_guard
             with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
-                res = ydl.process_ie_result(copy.deepcopy(info), download=True)
+                res = ydl.process_ie_result(info, download=True)
             path = ((res.get('requested_downloads') or [{}])[0].get('filepath')
                     or res.get('filepath'))
             if path and os.path.exists(path):
@@ -1644,6 +1700,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                   f"transcribing once the video is in.")
 
     def _attempt(extractor_args, fmt, proxy, cookies=True, info=None):
+        import ssrf_guard
         nonlocal audio_track_seen
         _dl_bytes["total"] = 0
         _dl_bytes["partial"] = 0
@@ -1666,7 +1723,6 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # download) resolve outside the Python guard: check them here. YouTube's
         # own CDN hosts are skipped (dozens of them, never internal).
         if not str(info.get('extractor_key') or info.get('ie_key') or '').lower().startswith('youtube'):
-            import ssrf_guard
             ssrf_guard.assert_public_urls(info)
         sanitized = sanitize_filename(info.get('title', 'youtube_video'))
         if audio_language:
@@ -1694,10 +1750,15 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # the early audio would be the whole source.
         # An explicit language must transcribe exactly the audio that won the
         # mux, including when a subsequent route supplied a different stream.
-        if (on_audio and not audio_language and not _early["started"] and info.get('formats') and not ranged
+        if (on_audio and not audio_language and not _early["started"] and offers_audio_only(info) and not ranged
                 and not (_proxy and proxy == _proxy)):
             _early["started"] = True
-            threading.Thread(target=_early_audio, args=(info, extractor_args, proxy, cookies),
+            # The copy is taken here, before this thread hands ``info`` to
+            # process_ie_result (which adds keys to it): copied inside the
+            # audio thread it raced that and failed with "dictionary changed
+            # size during iteration".
+            import copy
+            threading.Thread(target=_early_audio, args=(copy.deepcopy(info), extractor_args, proxy, cookies),
                              daemon=True).start()
         expected = os.path.join(output_dir, f'{sanitized}.mp4')
         if os.path.exists(expected):
@@ -1707,8 +1768,12 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             'format': fmt,
             'outtmpl': os.path.join(output_dir, f'{sanitized}.%(ext)s'),
             'merge_output_format': 'mp4', 'overwrites': True,
-            'progress_hooks': [_progress_hook],
+            'progress_hooks': [_progress_hook, DownloadProgress()],
         }
+        if source_short_edge and fmt == youtube_io.HIGH_SOURCE_FORMAT:
+            dl_opts['format_sort'] = youtube_io.high_source_sort(source_short_edge)
+        if twitch_vod and not ranged:
+            dl_opts.update(twitch_hls_options())
         if audio_language:
             dl_opts['postprocessors'] = [{'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'}]
         _dl_bytes["ranged"] = ranged
@@ -1723,7 +1788,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         guard = RangedFetchGuard(output_dir) if ranged else None
         final = os.path.join(output_dir, f'{sanitized}.mp4')
         try:
-            with (guard or contextlib.nullcontext()), yt_dlp.YoutubeDL(dl_opts) as ydl:
+            with (guard or contextlib.nullcontext()), ssrf_guard.guarded_downloader(yt_dlp.YoutubeDL, dl_opts) as ydl:
                 if info.get('_type', 'video') == 'video' and info.get('formats'):
                     ydl.process_ie_result(info, download=True)
                 else:
@@ -1791,9 +1856,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             _direct_first, _statics, _proxy, bool(hd_args), youtube=is_youtube_url(url),
             skip_statics=_skip_statics)
     ]
-    youtube = is_youtube_url(url)
     if not youtube:
-        print("🌐 Direct file URL: downloading from the server's own IP (no proxy).")
+        print("🌐 Downloading the source directly.")
 
     sanitized_title = None
     last_err = None
@@ -1908,13 +1972,13 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                                     "static": _via_static(proxy),
                                     "error": str(e)[:300]})
                 print(f"⚠️  Download attempt '{label}' failed: {str(e)[:200]}")
-                if cookies and yt_account.is_rate_limit(str(e)):
+                if yt_session and cookies and yt_account.is_rate_limit(str(e)):
                     account_limited = True
                     if yt_session.limited():
                         print(f"🔁 Moving this video to YouTube account "
                               f"{yt_session.account + 1}.")
                     break       # not again on this route; the next one may differ
-                if yt_account.is_age_gate(str(e)):
+                if yt_session and yt_account.is_age_gate(str(e)):
                     # Age-restricted, and this account is not age-verified
                     # (or nobody is signed in). Another account may be: the
                     # next route uses it. With none left, no other route or
@@ -1964,7 +2028,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         route_out.update({"winner": None, "attempts": attempt_log, "paid_bytes": sum(
             int(a.get("bytes") or 0) for a in attempt_log if a.get("paid"))})
 
-    if sanitized_title is None and last_err is not None and _content_block(str(last_err)):
+    if youtube and sanitized_title is None and last_err is not None and _content_block(str(last_err)):
         print(f"❌ {_content_block(str(last_err))}")
         raise last_err
 
@@ -1987,20 +2051,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             last_err = RuntimeError("The YouTube account is rate-limited by YouTube.")
 
     if sanitized_title is None:
-        import sys
-        error_msg = f"""
-❌ ================================================================= ❌
-❌ FATAL ERROR: YOUTUBE DOWNLOAD FAILED (all strategies)
-❌ ================================================================= ❌
-REASON: YouTube blocked the request or the download tooling is out of date.
-👇 SOLUTION FOR USER: download the video manually and use the 'Upload Video' tab.
-Technical Details: {str(last_err)}
-"""
-        print(error_msg, file=sys.stdout)
-        print(error_msg, file=sys.stderr)
-        sys.stdout.flush(); sys.stderr.flush()
-        time.sleep(0.5)
-        raise last_err
+        message = f"Could not download the video from {source_name}. Check that it is available or upload a local copy."
+        raise RuntimeError(message) from last_err
 
     downloaded_file = os.path.join(output_dir, f'{sanitized_title}.mp4')
     if not os.path.exists(downloaded_file):
@@ -2031,6 +2083,9 @@ Technical Details: {str(last_err)}
             "paid": bool(_proxy) and _extracted.get("proxy") == _proxy})
     if isinstance(route_out, dict):
         route_out.update(route)
+    if source_evidence is not None and youtube:
+        from highlight_signals import normalize_replay
+        source_evidence["replay"] = normalize_replay((_extracted.get("info") or {}).get("heatmap"))
     print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
     if paid_bytes:
         # Machine-parseable marker consumed by app.py's log reader for the
@@ -2376,7 +2431,7 @@ def trim_subtitle_band(input_video, band):
 
 def render_clip(input_video, final_output_video, output_format="auto",
                 force_strategy=None, crop_overrides=None, watermark=False,
-                subtitle_band=None, framing_method=None):
+                subtitle_band=None, framing_method=None, output_size=None, panel_layout=None):
     """Route a cut clip through the right renderer for the chosen output format.
     vertical/auto -> 9:16 reframe, square -> 1:1 reframe, horizontal -> keep.
     ``force_strategy`` (e.g. 'WIDE'/'TRACK') pins every scene's layout — the
@@ -2390,21 +2445,40 @@ def render_clip(input_video, final_output_video, output_format="auto",
     the only text layer. Every render from the source passes it: the job, the
     recut and the editor's re-render.
     ``framing_method`` selects the face-model-free or legacy camera."""
+    if panel_layout is not None:
+        from reframe_v2 import render_portable_layout
+
+        if output_format == "horizontal":
+            raise ValueError("Two-panel layouts need vertical or square output.")
+        aspect = 1.0 if output_format == "square" else ASPECT_RATIO
+        ok = render_portable_layout(input_video, final_output_video, aspect, panel_layout, output_size=output_size)
+        if ok and watermark:
+            apply_watermark(final_output_video)
+        return ok
     preserve_picture = (framing.gameplay_like(framing_method)
                         or force_strategy in ("GAMEPLAY", "INSET"))
     trimmed = trim_subtitle_band(input_video, None if preserve_picture else subtitle_band)
     try:
         return _render_clip(trimmed, final_output_video, output_format,
-                            force_strategy, crop_overrides, watermark, framing_method)
+                            force_strategy, crop_overrides, watermark, framing_method, output_size)
     finally:
         if trimmed != input_video and os.path.exists(trimmed):
             os.remove(trimmed)
 
 
 def _render_clip(input_video, final_output_video, output_format,
-                 force_strategy, crop_overrides, watermark, framing_method=None):
+                 force_strategy, crop_overrides, watermark, framing_method=None, output_size=None):
     if output_format == "horizontal":
-        ok = finalize_clip_passthrough(input_video, final_output_video)
+        if output_size:
+            from reframe_v2 import render_landscape_range
+            from transcribe_backends import media_seconds
+
+            duration = media_seconds(input_video)
+            if not duration:
+                raise RuntimeError("The source duration could not be read.")
+            ok = render_landscape_range(input_video, final_output_video, 0, duration, output_size=output_size)
+        else:
+            ok = finalize_clip_passthrough(input_video, final_output_video)
         if ok and watermark:
             apply_watermark(final_output_video)
         return ok
@@ -2412,7 +2486,8 @@ def _render_clip(input_video, final_output_video, output_format,
     return process_video_to_vertical(input_video, final_output_video, aspect_ratio=aspect,
                                      force_strategy=force_strategy,
                                      crop_overrides=crop_overrides,
-                                     watermark=watermark, framing_method=framing_method)
+                                     watermark=watermark, framing_method=framing_method,
+                                     output_size=output_size)
 
 
 # Watermark geometry, as fractions of the clip width/height.
@@ -2528,7 +2603,7 @@ def mark_delivery(final_path, marker=None):
 
 def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPECT_RATIO,
                               force_strategy=None, crop_overrides=None, watermark=False,
-                              framing_method=None):
+                              framing_method=None, output_size=None):
     """Reframe a video using the requested visual or speaker-based camera.
 
     aspect_ratio: width/height of the output (9/16 vertical, 1.0 square).
@@ -2548,20 +2623,20 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
             if seconds:
                 viral_edit.render(input_video, final_output_video, aspect=aspect_ratio, start=0.0,
                                   end=seconds, layout="streamer",
-                                  settings={k: False for k in viral_edit.options()})
+                                  settings={k: False for k in viral_edit.options()}, output_size=output_size)
                 return True
         except Exception as e:
             print(f"   ⚠️ Streamer layout failed ({type(e).__name__}); using the gameplay layout.")
         method = "gameplay"
         framing_method = "gameplay"
-    if method != "legacy" or os.environ.get("REFRAME_ENGINE", "v2").strip().lower() != "v1":
+    if output_size or method != "legacy" or os.environ.get("REFRAME_ENGINE", "v2").strip().lower() != "v1":
         try:
             import reframe_v2
             t0 = time.time()
             result = reframe_v2.render(input_video, final_output_video, aspect_ratio,
                                        force_strategy=force_strategy,
                                        crop_overrides=crop_overrides,
-                                       watermark=watermark, framing_method=method)
+                                       watermark=watermark, framing_method=method, output_size=output_size)
             print(f"   ⏱️ Reframe v2 total: {time.time() - t0:.1f}s")
             return result
         except Exception as e:
@@ -2573,13 +2648,13 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
                 raise RuntimeError(
                     f"manual framing needs the v2 reframe engine, which failed "
                     f"({type(e).__name__}: {e})") from e
-            if method != "legacy":
+            if output_size or method != "legacy":
                 if method == "fit":
                     raise
                 print(f"   ⚠️ Reframe v2 failed using {method} ({type(e).__name__}: {e}); "
                       "retrying with full-frame fit")
                 return reframe_v2.render(input_video, final_output_video, aspect_ratio,
-                                         watermark=watermark, framing_method="fit")
+                                         watermark=watermark, framing_method="fit", output_size=output_size)
             print(f"   ⚠️ Reframe v2 failed ({type(e).__name__}: {e}) — "
                   f"falling back to v1 frame loop")
 
@@ -3015,7 +3090,8 @@ def transcribe_video(video_path, slot_timeout=None):
 
     return transcript
 
-def transcribe_ranges_job(media_path, ranges):
+def transcribe_ranges_job(media_path, ranges, *, checkpoint_dir=None, pad=8.0, total=None, max_chunk=None,
+                          priority=(), on_piece=None):
     """Focused transcription for the hype engine (stage 2): only ``ranges``
     of the recording, under the same host slot and model release as
     transcribe_video."""
@@ -3023,13 +3099,14 @@ def transcribe_ranges_job(media_path, ranges):
     from transcribe_backends import (transcribe_ranges, release_models, host_asr_slot,
                                      merge_ranges, uses_gpu_for_transcription)
 
-    covered = sum(hi - lo for lo, hi in merge_ranges(ranges, 8.0))
+    covered = sum(hi - lo for lo, hi in merge_ranges(ranges, pad, total))
     slot = nullcontext()
     if uses_gpu_for_transcription():
         slot = host_asr_slot(media_seconds=covered)
     with slot:
         try:
-            transcript = transcribe_ranges(media_path, ranges)
+            transcript = transcribe_ranges(media_path, ranges, checkpoint_dir=checkpoint_dir,
+                                           pad=pad, total=total, max_chunk=max_chunk, priority=priority, on_piece=on_piece)
         finally:
             try:
                 release_models()
@@ -3040,12 +3117,64 @@ def transcribe_ranges_job(media_path, ranges):
     return transcript
 
 
+def _complete_review_transcript(plan, directory, requested, *, audio=None, native=False):
+    import livestream
+
+    saved = plan.get("transcript")
+    duration = plan["source_duration"]
+    gaps = review_transcript.missing(saved, requested, duration, native=native)
+    if not gaps:
+        return False
+    if audio is None:
+        audio = livestream.retained_audio(directory, plan.get("deferred"))
+    if audio is None:
+        raise livestream.DiscoveryUnavailable("The saved discovery audio is unavailable.")
+    recovered = transcribe_ranges_job(audio, gaps, checkpoint_dir=directory,
+                                      pad=0, total=duration, max_chunk=900)
+    plan["transcript"] = review_transcript.merge_transcripts(saved, recovered, duration)
+    candidate_review.write(directory, plan)
+    return True
+
+
+_TRANSIENT_STATUS = (429, 500, 502, 503, 504)
+_TRANSIENT_WORDS = re.compile(
+    r"\b(?:429|500|502|503|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|overloaded|Deadline"
+    r"|empty response body|did not contain a JSON object|Failed to parse Gemini JSON response"
+    # OpenAI-compatible servers: model still loading, busy, or a small model
+    # that skipped a required field this time.
+    r"|ConnectError|ReadTimeout|RemoteProtocolError|validation error")
+
+
+def _is_transient_model_error(code, msg):
+    """Worth another attempt? An HTTP status decides alone when there is one: a
+    400 is final whatever its text says. Without one, the text decides, with
+    status numbers only as whole words: "you requested 9500 tokens" (a context
+    overflow) matched '500' and was resent three times in full."""
+    if isinstance(code, int) and 100 <= code < 600:
+        return code in _TRANSIENT_STATUS
+    return bool(_TRANSIENT_WORDS.search(msg or ""))
+
+
 def _run_gemini_stage(client, model_name, prompt, schema, checkpoint=None):
     """One schema-enforced model call with transient-error backoff.
     Returns (parsed_dict, cost_analysis).
 
-    With an OpenAI-compatible server configured (``llm_backend.active()``)
-    the call goes there instead of Gemini and ``client`` is unused; the
+    With ``LLM_ROUTE_CLIPS=xai`` (``llm_route``) the call is tried once on
+    xAI and, if that gives no valid answer or the spending guard says no,
+    answered by the Gemini code below with the same prompt and schema."""
+    if not llm_backend.active() and llm_route.wants("clips"):
+        # The analysis budget counts the xAI request as well; a Gemini
+        # fallback is charged per attempt below like any other call.
+        if checkpoint:
+            checkpoint.charge(prompt)
+        return llm_route.run("clips", prompt, schema,
+                             lambda: _model_stage_call(client, model_name, prompt, schema, checkpoint))
+    return _model_stage_call(client, model_name, prompt, schema, checkpoint)
+
+
+def _model_stage_call(client, model_name, prompt, schema, checkpoint=None):
+    """Gemini (or, with ``llm_backend.active()``, the OpenAI-compatible
+    server; ``client`` is then unused) with the transient-error retries. The
     retry policy is shared because a local server has the same failure
     shapes (connection refused while the model loads, a truncated body,
     a 5xx from a busy vLLM)."""
@@ -3084,19 +3213,23 @@ def _run_gemini_stage(client, model_name, prompt, schema, checkpoint=None):
         except Exception as e:
             msg = str(e)
             code = getattr(e, "status_code", None) or getattr(e, "code", None)
-            transient = code in (429, 500, 502, 503, 504) or any(tok in msg for tok in (
-                '503', 'UNAVAILABLE', '429', 'RESOURCE_EXHAUSTED',
-                '500', 'INTERNAL', 'overloaded', 'Deadline',
-                'empty response body', 'did not contain a JSON object',
-                'Failed to parse Gemini JSON response',
-                # OpenAI-compatible servers: model still loading, busy, or a
-                # small model that skipped a required field this time.
-                'ConnectError', 'ReadTimeout', 'RemoteProtocolError', '502', '504',
-                'validation error'))
+            transient = _is_transient_model_error(code, msg)
+            quota_wait = None
+            if not use_local and transient:
+                import hype_judge
+                try:
+                    # A short per-minute limit says how long to wait; a used-up
+                    # daily quota cannot succeed today, and two more tries only
+                    # spent the analysis budget and half a minute.
+                    quota_wait = hype_judge._quota(e)
+                except hype_judge.QuotaExhausted:
+                    print("⚠️ Gemini quota for today is used up; not retrying.", flush=True)
+                    raise e
             if attempt == max_attempts or not transient:
                 raise
             import random
-            wait = 5 * (2 ** (attempt - 1)) + random.uniform(0, 2)
+            wait = (quota_wait + 1 if quota_wait is not None
+                    else 5 * (2 ** (attempt - 1)) + random.uniform(0, 2))
             who = "LLM server" if use_local else "Gemini"
             status = f"HTTP {code}" if isinstance(code, int) else type(e).__name__
             print(f"⚠️ {who} transient error ({status}, attempt {attempt}/{max_attempts}), retrying in {wait:.1f}s.")
@@ -3136,20 +3269,37 @@ def _run_stage_split(client, model_name, items, build_prompt, schema, key, costs
                 + _run_stage_split(client, model_name, items[mid:], build_prompt, schema, key, costs, label, checkpoint))
 
 
+def default_clip_workers():
+    """6 with a GPU encoder (measured on the GPU host, see below). Without
+    one, each clip is a libx264 encode that already uses several cores: six at
+    once on an 8-core machine ran no faster than three, used six times the
+    memory, and the best clip no longer came out first."""
+    try:
+        from ffmpeg_utils import nvenc_available
+        if nvenc_available():
+            return 6
+    except Exception:
+        pass
+    return max(1, min(6, (os.cpu_count() or 4) // 3))
+
+
 def score_batch_size():
     """Transcript windows per scoring call: ``LLM_SCORE_BATCH`` if set, else
-    8 for Gemini (1M context) and 3 for an OpenAI-compatible server."""
+    24 for Gemini (1M context; about 7k tokens a call) and 3 for an
+    OpenAI-compatible server. 8 made a five-hour source about 38 serial
+    calls, which a free-tier key's per-minute limit turned into minutes of
+    waiting; 24 is about 13, and one call ranks more windows side by side."""
     raw = os.environ.get("LLM_SCORE_BATCH", "").strip()
     if raw:
         try:
             return max(1, int(raw))
         except ValueError:
             pass
-    return 3 if llm_backend.active() else 8
+    return 3 if llm_backend.active() else 24
 
 
 def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editorial=False,
-                    checkpoint_dir=None, signals=None):
+                    checkpoint_dir=None, signals=None, avoid_segments=None):
     """Two-pass clip selection: score transcript windows, then detail the best.
 
     Windowing gives even coverage on long videos (a single call over the whole
@@ -3160,8 +3310,21 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
     ``viewer_clips`` (``twitch_signals.viewer_clips_for_job``): stretches the
     stream's own viewers clipped. They are shown to both passes on the windows
     that hold them, and the hottest windows are guaranteed a shortlist slot.
+
+    ``avoid_segments`` (``sponsor_segments.segments_for_job``): SponsorBlock's
+    sponsor reads, subscribe reminders, intros.. Mostly-marked windows are not
+    scored, the rest carry their marked stretches, and a clip still on one is
+    trimmed or dropped before the ``min_clips`` floor. A community highlight
+    in there is guaranteed a shortlist slot.
     """
     language = str(transcript_result.get('language') or 'unknown')
+    brief = os.environ.get("CLIP_MOMENT_BRIEF", "")
+    guidance = moment_search.prompt_hint(brief) + content_types.prompt_hint(os.environ.get(content_types.OPTION))
+    avoid_segments = list(avoid_segments or [])
+    if sponsor_segments.avoid_only(avoid_segments):
+        guidance += ("\nA window may list \"avoid\" stretches as [start, end, category]: viewers marked "
+                     "them as a sponsor read, self-promotion, a like/subscribe reminder, an intro, an "
+                     "outro or a preview. Never place a clip on them.")
     if llm_backend.active():
         # Self-hosted text model: no Google key needed for this stage.
         client = None
@@ -3176,6 +3339,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
             return None
         client = genai.Client(api_key=api_key)
         model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+        if llm_route.wants("clips"):
+            print(f"\U0001f916  Text passes routed to xAI ({llm_route.model_name()}), "
+                  f"{model_name} answering any call xAI does not.")
     print(f"\U0001f916  Model: {model_name} | language: {language}")
     from analysis_checkpoint import AnalysisBudgetExceeded, AnalysisCheckpoint, AnalysisUnavailable
     checkpoint = (AnalysisCheckpoint(checkpoint_dir, llm_backend.base_url() if llm_backend.active() else "gemini")
@@ -3197,6 +3363,12 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
             transcript_result, video_duration,
             window_seconds=max(90, int(max_secs * 1.5)))
         print(f"   Built {len(windows)} scoring window(s).")
+        if avoid_segments:
+            clear = sponsor_segments.windows_to_score(windows, avoid_segments)
+            if clear and len(clear) < len(windows):
+                print(f"   🧹 Skipping {len(windows) - len(clear)} window(s) that are mostly "
+                      f"sponsor/promo/intro (SponsorBlock).")
+                windows = clear
         costs = []
 
         # --- Pass 1: score windows in batches, keep the highest-scoring ---
@@ -3211,6 +3383,13 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         # shortlist at 3 * n_batches, under the target for any source shorter
         # than ~30 min. See clip_selection.score_batches.
         target = shortlist_target(video_duration)
+        if editorial:
+            # An editorial job keeps at most candidate_review.MAX_CANDIDATES
+            # moments (candidate_review.shortlist), so a long source's
+            # length-based target (100 windows, ten detail calls for five
+            # hours) paid for about 45 clips nobody saw. Two windows per kept
+            # moment still leaves the model a choice in every detail group.
+            target = min(target, 2 * candidate_review.MAX_CANDIDATES)
         heat = twitch_signals.window_heat(windows, viewer_clips) if viewer_clips else {}
         if heat:
             print(f"   👀 Viewer clips fall in {len(heat)} window(s).")
@@ -3224,6 +3403,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                     item["viewers_clipped"] = h["clips"]
                     item["viewer_clip_views"] = h["views"]
                     item["viewer_moments"] = h["spans"][:5]
+                notes = sponsor_segments.window_notes(w["start"], w["end"], avoid_segments)
+                if notes:
+                    item["avoid"] = notes
                 if with_signals and signals:
                     from highlight_signals import related
                     cues = related(w["start"], w["end"], signals)
@@ -3238,7 +3420,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
             if editorial:
                 prompt += ("\nScore complete incidents with a clear setup and payoff. Mere speech, "
                            "reaction without context, routine driving and menu navigation are weak.")
-            return prompt
+            return prompt + guidance
 
         for batch in score_batches(windows, SCORE_BATCH):
             scored.extend(_run_stage_split(
@@ -3249,18 +3431,42 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         # more candidates without exploding the detail call.
         scored.sort(key=lambda w: w.get("score", 0), reverse=True)
         by_id = {w["id"]: w for w in windows}
-        shortlist = [by_id[w["id"]] for w in scored[:target] if w.get("id") in by_id]
+        # One slot per window: a model that scores the same id twice (it
+        # happens, small local models above all) must not fill two.
+        ranked_ids = list(dict.fromkeys(w.get("id") for w in scored if w.get("id") in by_id))
+        shortlist = [by_id[i] for i in ranked_ids[:target]]
         if not shortlist:
-            if editorial:
+            if editorial or brief:
                 return None
             shortlist = windows[:target]  # preserve the compatibility path for legacy callers
-        if heat:
+        if heat and not brief:
             before = {w["id"] for w in shortlist}
             ranked = [by_id[w["id"]] for w in scored if w.get("id") in by_id] or windows
             shortlist = twitch_signals.promote_hot_windows(shortlist, ranked, heat, target)
             added = [w["id"] for w in shortlist if w["id"] not in before]
             if added:
                 print(f"   👀 Promoted {len(added)} window(s) viewers clipped: {added}")
+        marked = sponsor_segments.highlights(avoid_segments)
+        if marked and not brief:
+            listed = {w["id"] for w in shortlist}
+            def holds_highlight(w):
+                return any(w["start"] <= t < w["end"] for t in marked)
+            added = [w for w in windows if w["id"] not in listed and holds_highlight(w)][:2]
+            # Swapped in for the lowest-ranked windows without a highlight,
+            # never added on top: a longer shortlist splits into more detail
+            # groups, each asked for its own band, which doubled a pinned clip
+            # count (the free plan's cap included).
+            rank = {i: n for n, i in enumerate(ranked_ids)}
+            room = max(0, target - len(shortlist))
+            spare = [w for w in sorted(shortlist, key=lambda w: rank.get(w["id"], len(rank)),
+                                       reverse=True) if not holds_highlight(w)]
+            dropped = {w["id"] for w in spare[:max(0, len(added) - room)]}
+            added = added[:room + len(dropped)]
+            if added:
+                shortlist = sorted([w for w in shortlist if w["id"] not in dropped] + added,
+                                   key=lambda w: w["start"])
+                print(f"   ⭐ Promoted {len(added)} window(s) with a SponsorBlock highlight: "
+                      f"{[w['id'] for w in added]}")
         print(f"   Shortlisted {len(shortlist)} window(s) for detail.")
 
         # --- Pass 2: detailed clip extraction on the shortlist ---
@@ -3272,7 +3478,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         if len(groups) > 1:
             print(f"   A long source: {len(groups)} detail calls, "
                   f"{min_clips}-{max_clips} clips in all.")
-        if editorial:
+        if editorial or brief:
             min_clips = 0
             bands = [(0, hi) for _lo, hi in bands]
 
@@ -3291,7 +3497,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                                "Only propose an action or payoff that this interval supports. "
                                "Chat and mixed-audio spikes are leads; never treat them as evidence of "
                                "who spoke, what occurred, or whether there was a payoff.")
-                return prompt
+                return prompt + guidance
             return build
 
         shorts = []
@@ -3308,6 +3514,62 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                 shorts.extend(_run_stage_split(
                     client, model_name, extra_windows, _detail_prompt_for(0, len(extra_windows)),
                     gemini_worker.DetailResponse, "shorts", costs, "detail-signals", checkpoint))
+        if sponsor_segments.avoid_only(avoid_segments):
+            fitted = sponsor_segments.fit_clips(shorts, avoid_segments, min_secs)
+            trimmed = sum(1 for c in fitted if c.get("sponsorblock_trimmed"))
+            if len(fitted) < len(shorts) or trimmed:
+                print(f"   🧹 SponsorBlock: dropped {len(shorts) - len(fitted)} clip(s) on a marked "
+                      f"stretch, trimmed {trimmed}.")
+            shorts = fitted
+
+        # Clamp, snap and de-overlap BEFORE counting: the floor below and the
+        # trim after it must see the clips that will really ship. Deduping
+        # last let two copies of one moment satisfy the floor (one clip short
+        # after the dedupe) and let duplicates push distinct clips out of the
+        # trim.
+        settled_ids = set()
+
+        def settle(clips):
+            kept = []
+            for clip in clips:
+                if id(clip) in settled_ids:
+                    kept.append(clip)
+                    continue
+                try:
+                    start, end = float(clip.get("start")), float(clip.get("end"))
+                except (TypeError, ValueError):
+                    continue
+                # The model's numbers are not validated anywhere else on this
+                # path: past the end of the source, reversed or not finite,
+                # the cut fails after its retries (or ships a clip much
+                # shorter than its metadata says).
+                if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
+                    continue
+                if video_duration and start >= video_duration:
+                    continue
+                start = max(0.0, start)
+                if video_duration:
+                    end = min(end, float(video_duration))
+                # Keep the model's raw proposal: it is how boundary accuracy is
+                # measured (distance to the nearest word before the snap; p90 was
+                # 0.4-0.5 s on 8 talks, 21-sep-2026, so the snap reaches it).
+                clip["proposed"] = [clip.get("start", 0), clip.get("end", 0)]
+                ns, ne = snap_clip_to_words(start, end, words, video_duration,
+                                            min_duration=min_secs, max_duration=max_secs)
+                if video_duration:
+                    ne = min(ne, float(video_duration))
+                if ne - ns < 1.0:
+                    continue
+                clip["start"], clip["end"] = ns, ne
+                settled_ids.add(id(clip))
+                kept.append(clip)
+            deduped = dedupe_overlapping(kept)
+            if len(deduped) < len(kept):
+                print(f"   Dropped {len(kept) - len(deduped)} clip(s) overlapping a "
+                      f"better-scored one.")
+            return deduped
+
+        shorts = settle(shorts)
 
         # The floor lived only in the prompt, and a prompt is not a contract:
         # the model regularly returned half of it and the job shipped that.
@@ -3326,10 +3588,13 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                     client, model_name, spare,
                     _detail_prompt_for(missing, max(missing, len(spare))),
                     gemini_worker.DetailResponse, "shorts", costs, "detail-floor", checkpoint)
+                if extra and avoid_segments:
+                    extra = sponsor_segments.fit_clips(extra, avoid_segments, min_secs)
                 if extra:
-                    shorts = sorted(shorts + extra,
+                    before = len(shorts)
+                    shorts = sorted(settle(shorts + extra),
                                     key=lambda s: float(s.get("start") or 0))
-                    print(f"   Recovered {len(extra)} clip(s) from them.")
+                    print(f"   Recovered {len(shorts) - before} clip(s) from them.")
 
         if len(shorts) > max_clips:
             # By score, never by position: the results arrive in transcript
@@ -3339,30 +3604,26 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
             shorts = trim_to_best(shorts, max_clips)
             print(f"   Kept the {max_clips} best-scoring clip(s) of "
                   f"{max_clips + dropped}.")
-        # Snap each proposed clip onto real word boundaries (+ a bit of silence).
-        for s in shorts:
-            # Keep the model's raw proposal: it is how boundary accuracy is
-            # measured (distance to the nearest word before the snap; p90 was
-            # 0.4-0.5 s on 8 talks, 21-sep-2026, so the snap reaches it).
-            s["proposed"] = [s.get("start", 0), s.get("end", 0)]
-            ns, ne = snap_clip_to_words(s.get("start", 0), s.get("end", 0), words, video_duration,
-                                        min_duration=min_secs, max_duration=max_secs)
-            s["start"], s["end"] = ns, ne
-        deduped = dedupe_overlapping(shorts)
-        if len(deduped) < len(shorts):
-            print(f"   Dropped {len(shorts) - len(deduped)} clip(s) overlapping a "
-                  f"better-scored one.")
-            shorts = deduped
 
         # Aggregate cost across both passes.
         cost_analysis = None
         if costs:
             cost_analysis = {
                 "input_tokens": sum(c.get("input_tokens", 0) for c in costs),
+                "cached_tokens": sum(c.get("cached_tokens", 0) or 0 for c in costs),
                 "output_tokens": sum(c.get("output_tokens", 0) for c in costs),
                 "total_cost": sum(c.get("total_cost", 0) for c in costs),
                 "model": model_name,
             }
+            if llm_route.wants("clips"):
+                # Who answered each call, at what real cost, and why Gemini
+                # answered the ones it did: the before/after of the routing.
+                cost_analysis.update(llm_route.summarize(costs))
+                kind = llm_route.record_job("clips", costs)
+                print(f"\U0001f9fe [llm_route] clips job={kind} "
+                      + json.dumps(cost_analysis.get("by_provider"), separators=(",", ":"))
+                      + (f" gemini_because={json.dumps(cost_analysis['gemini_because'])}"
+                         if cost_analysis.get("gemini_because") else ""))
             print(f"\U0001f4b0 Total cost ({model_name}, 2-pass, {len(costs)} calls): ${cost_analysis['total_cost']:.6f}")
 
         if not shorts and not editorial:
@@ -3436,8 +3697,16 @@ def _vision_proxy(video_path, start, end, out_path):
             "-vf", "scale=-2:360,fps=1", "-c:v", "libx264", "-preset", "veryfast",
             "-crf", "30"]
     res = None
+    # Bounded: a wedged decode must fail this stretch (its own error path),
+    # not hold the job, its slot and its reservation for good. Generous: a
+    # 40-minute stretch decodes in a few minutes even on a slow CPU.
+    limit = 600 + 3 * max(0.0, float(end) - float(start))
     for audio in (["-c:a", "aac", "-b:a", "48k", "-ac", "1"], ["-an"]):
-        res = subprocess.run(base + audio + [out_path], capture_output=True, text=True)
+        try:
+            res = subprocess.run(base + audio + [out_path], capture_output=True, text=True,
+                                 timeout=limit)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"vision proxy {start:.0f}-{end:.0f}s timed out after {limit:.0f}s")
         if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             if audio == ["-an"]:
                 print(f"   ℹ️ Vision proxy {start:.0f}-{end:.0f}s: audio unreadable, sent without it.")
@@ -3535,7 +3804,9 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
     stretch (``vision_segments``), and the picks are merged, de-overlapped
     and cut to the best ``CLIP_TARGET_MAX`` by score: a silent multi-hour
     console capture used to fail at the model."""
-    print("🎥  Silent video — analyzing with Gemini vision (no transcript)...")
+    print("🎥  Finding moments in the picture with Gemini vision...")
+    brief = os.environ.get("CLIP_MOMENT_BRIEF", "")
+    guidance = moment_search.prompt_hint(brief) + content_types.prompt_hint(os.environ.get(content_types.OPTION))
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         if llm_backend.active():
@@ -3578,7 +3849,7 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
         # (clip_selection.vision_targets); a short one keeps the classic band.
         per_min, per_max, v_min_clips, v_max_clips = vision_targets(
             covered, len(segments), v_min_clips, v_max_clips)
-        if editorial:
+        if editorial or brief:
             per_min = 0
         clean, costs = [], []
         answered = False
@@ -3590,10 +3861,11 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
                 proxy = os.path.join(tmp_dir, f"part{i}.mp4")
                 try:
                     _vision_proxy(video_path, s0, s1, proxy)
+                    hint = _viewer_hint(viewer_clips, s0, s1 - s0)
                     shorts, cost = _visual_pass(
                         client, model_name, proxy, round(s1 - s0, 3), language,
                         per_min, per_max, v_min_secs, v_max_secs,
-                        hint=_viewer_hint(viewer_clips, s0, s1 - s0))
+                        hint=(hint or "") + guidance if guidance else hint)
                     answered = answered or shorts is not None
                 except gemini_worker.GeminiBlockedError:
                     raise
@@ -3663,6 +3935,8 @@ if __name__ == '__main__':
                              help="Save a candidate review and stop before rendering.")
     review_args.add_argument('--render-candidates', nargs='+', type=int, metavar="ID",
                              help="Render only these IDs from the saved review in the output directory.")
+    review_args.add_argument('--index-review-transcript', action='store_true',
+                             help="Transcribe gaps in a saved audio-first review, using its retained audio.")
 
     parser.add_argument('--fetch-windows', action='store_true',
                         help='Fetch full-quality windows requested by a remote worker, then exit.')
@@ -3670,6 +3944,14 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.fetch_windows:
         sys.exit(fetch_windows_for_worker(args.url, args.output))
+    if args.index_review_transcript:
+        saved = candidate_review.read(args.output) if args.output else None
+        if not saved or not saved.get("deferred"):
+            parser.error("Full transcription needs a saved audio-first review.")
+        print("Transcribing remaining source audio for search.", flush=True)
+        _complete_review_transcript(saved, args.output, [(0, saved["source_duration"])])
+        print("Full source transcript is ready.", flush=True)
+        sys.exit(0)
     if args.review_candidates or args.render_candidates:
         if args.skip_analysis or args.prepare_only or not args.output:
             parser.error("Candidate review needs an output directory and a clip-generation run.")
@@ -3693,8 +3975,17 @@ if __name__ == '__main__':
     staged_source = None
     highlight_signals = None
     output_format = args.format
+    export_preset = os.environ.get("CLIP_EXPORT_RESOLUTION")
+    if export_preset and export_preset not in export_quality.RESOLUTION_PRESETS:
+        parser.error("Choose an available export resolution.")
+    source_short_edge = export_quality.HIGH_RESOLUTION_PRESETS.get(export_preset)
     framing_method = framing.resolve(args.framing_method)
     exact_range = os.environ.get("CLIP_EXACT_RANGE") == "1"
+    moment_brief = os.environ.get("CLIP_MOMENT_BRIEF", "")
+    visual_scan = not exact_range and os.environ.get("CLIP_VISUAL_DISCOVERY") == "1"
+    if visual_scan and args.audio_first:
+        parser.error("On-screen discovery needs full-source review.")
+    use_hype = args.highlight_discovery and livestream.hype_enabled() and not (moment_brief or visual_scan)
     import endcard
     import media_library
     generation_endcard = endcard.generation_config(os.environ.get("CLIP_ENDCARD_JSON"), allow_asset=True)
@@ -3703,9 +3994,12 @@ if __name__ == '__main__':
     generation_look = os.environ.get("CLIP_COLOR_LOOK", "original")
     if generation_look not in video_looks.LOOKS:
         parser.error("Choose an available visual look.")
+    from creation_presets import caption_style
     try:
+        generation_captions = caption_style(os.environ.get("CLIP_CAPTION_PRESET"),
+                                           os.environ.get("CLIP_CAPTION_ACCENT"))
         intro_seconds = media_library.intro_duration(generation_intro)
-    except media_library.MediaLibraryError as exc:
+    except (ValueError, media_library.MediaLibraryError) as exc:
         parser.error(str(exc))
     editorial = not exact_range and (args.review_candidates or framing.gameplay_like(framing_method))
 
@@ -3781,7 +4075,7 @@ if __name__ == '__main__':
     
     # A light-source job (light_source.py): what the download handed back, and
     # the windows fetched once the clips are known.
-    light_state, download_route = {}, {}
+    light_state, download_route, source_evidence = {}, {}, {}
     light_mode = False
     light_remote = False
     light_windows = None
@@ -3790,8 +4084,13 @@ if __name__ == '__main__':
     # without TWITCH_CLIENT_ID). A URL call, so it runs before the download and
     # the early pick below gets it too.
     viewer_clips = []
+    # What SponsorBlock's viewers marked on a YouTube video (sponsor reads,
+    # subscribe reminders, intros..): the picker keeps clips off them.
+    # URL-only too, for the same reason. [] for anything else or SPONSORBLOCK=0.
+    sponsor_marks = []
     if args.url and not (args.skip_analysis or args.prepare_only or args.render_candidates or exact_range):
         viewer_clips = twitch_signals.viewer_clips_for_job(args.url, 0)
+        sponsor_marks = sponsor_segments.segments_for_job(args.url)
 
     # 1. Get Input Video
     if args.url:
@@ -3810,17 +4109,22 @@ if __name__ == '__main__':
         
         if args.audio_first:
             import source_cache
-            if not source_cache.enabled() or not source_cache.fetch(args.url, output_dir, audio_language=selected_audio):
+            if (source_short_edge or not source_cache.enabled()
+                    or not source_cache.fetch(args.url, output_dir, audio_language=selected_audio)):
+                focused_transcript = partial(transcribe_ranges_job, checkpoint_dir=output_dir)
                 try:
                     data = livestream.discover(
                         args.url, output_dir, transcribe=transcribe_video, analyze=get_viral_clips,
                         load_transcript=load_transcript_checkpoint, save_transcript=save_transcript_checkpoint,
                         require_speech=lambda words, dur: not speech_is_sparse(words, dur),
                         output_format=output_format, framing_method=framing_method,
-                        transcribe_ranges=transcribe_ranges_job, viewer_clips=viewer_clips,
-                        audio_language=selected_audio)
+                        transcribe_ranges=focused_transcript, viewer_clips=viewer_clips,
+                        audio_language=selected_audio, moment_brief=moment_brief, source_short_edge=source_short_edge,
+                        stream_transcript=focused_transcript)
+                except livestream.DiscoveryDownloadInterrupted as exc:
+                    sys.exit(f"DISCOVERY_DOWNLOAD_RESUMABLE {exc}")
                 except (livestream.DiscoveryUnavailable, livestream.range_media.RangeUnavailable) as exc:
-                    sys.exit(str(exc))
+                    sys.exit(f"❌ {exc}")
                 except (AnalysisUnavailable, AnalysisBudgetExceeded) as exc:
                     sys.exit(f"ANALYSIS_RESUMABLE {exc}")
                 print(f"Candidate review ready. {len(data['shorts'])} moment(s) to review.")
@@ -3831,7 +4135,7 @@ if __name__ == '__main__':
             if not plan or not plan.get("deferred"):
                 parser.error("A saved audio-first review is required to render from a URL.")
             try:
-                staged_source = livestream.inspect_source(args.url, plan["deferred"])
+                staged_source = livestream.inspect_source(args.url, plan["deferred"], source_short_edge=source_short_edge)
             except livestream.DiscoveryUnavailable as exc:
                 sys.exit(str(exc))
             input_video = None
@@ -3853,10 +4157,11 @@ if __name__ == '__main__':
                 early["transcript"] = t
                 if audio_duration and not speech_is_sparse(t, audio_duration):
                     early["analysis_duration"] = float(audio_duration)
-                    if not args.review_candidates:
+                    if not args.review_candidates and not visual_scan:
                         early["clips"] = get_viral_clips(
                             t, early["analysis_duration"], viewer_clips=viewer_clips,
-                            editorial=editorial, checkpoint_dir=output_dir)
+                            editorial=editorial, checkpoint_dir=output_dir,
+                            avoid_segments=sponsor_marks)
             except Exception as e:
                 print(f"   ℹ️ Early transcription skipped ({type(e).__name__}: {e}).")
                 early["transcript"] = early["clips"] = None
@@ -3879,14 +4184,14 @@ if __name__ == '__main__':
         # precise ranges or a selected audio track. Ordinary clip jobs can use
         # the light copy plus full-quality render windows.
         light_wanted = (os.environ.get("LIGHT_SOURCE", "").strip() == "1"
-                        and staged_source is None and not selected_audio
+                        and staged_source is None and not selected_audio and not visual_scan and not source_short_edge
                         and not (args.skip_analysis or args.review_candidates or args.render_candidates
                                  or args.audio_first or args.highlight_discovery or exact_range or editorial)
                         and is_youtube_url(args.url))
         use_early = (not (args.skip_analysis or args.transcript or exact_range)
                      and not args.prepare_only and not light_wanted
                      # The hype engine transcribes only its candidate windows.
-                     and not (args.highlight_discovery and livestream.hype_enabled())
+                     and not use_hype
                      and os.environ.get("EARLY_AUDIO", "1").strip() != "0"
                      and not os.environ.get("MAX_SOURCE_MINUTES", "").strip()
                      and not os.path.exists(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT)))
@@ -3894,7 +4199,8 @@ if __name__ == '__main__':
             input_video, video_title = download_youtube_video(
                 args.url, output_dir, on_audio=_on_audio if use_early else None, use_cache=True,
                 audio_language=selected_audio, light=light_wanted,
-                light_out=light_state, route_out=download_route)
+                light_out=light_state, route_out=download_route,
+                source_evidence=source_evidence if args.highlight_discovery else None, source_short_edge=source_short_edge)
             light_mode = light_state.get("mode") == "light"
             if light_mode:
                 print("🪶 Light copy downloaded: full quality comes later, only around the clips.")
@@ -4044,13 +4350,27 @@ if __name__ == '__main__':
         output_file = args.output
         if not output_file or _is_output_dir(output_file):
             output_file = os.path.join(output_dir, f"{video_title}_vertical.mp4")
-        render_clip(input_video, output_file, output_format, framing_method=framing_method)
+        source_size = get_video_resolution(input_video) if export_preset == "source" else None
+        render_clip(input_video, output_file, output_format, framing_method=framing_method,
+                    output_size=export_quality.resolution_size(export_preset, output_format, source_size))
     else:
         if args.render_candidates:
             saved = candidate_review.read(output_dir)
             if not saved or (staged_source is None and saved["source_video"] != os.path.basename(input_video)):
                 raise RuntimeError("The saved review or its source is unavailable.")
             clips_data = candidate_review.select(saved, args.render_candidates)
+            replay = saved.get("obs_replay") if isinstance(saved.get("obs_replay"), dict) else None
+            if replay:
+                video_title = "OBS_replay"
+            if (staged_source or (replay and replay.get("has_audio"))) and os.environ.get("AUTO_CAPTIONS", "1") != "0":
+                requested = [(clip["start"], clip["end"]) for clip in clips_data["shorts"]]
+                try:
+                    if _complete_review_transcript(saved, output_dir, requested, audio=input_video if replay else None,
+                                                   native=True):
+                        clips_data["transcript"] = saved["transcript"]
+                except (OSError, RuntimeError, ValueError) as exc:
+                    print(f"⚠️ Could not transcribe all approved ranges ({type(exc).__name__}). "
+                          "Rendering with the captions already saved.", flush=True)
             transcript = clips_data.get("transcript")
             duration = clips_data["source_duration"]
             print("Using the saved candidate review and transcript…")
@@ -4072,7 +4392,7 @@ if __name__ == '__main__':
             # the clip judge watch them (livestream.hype_review). Transcript-
             # first discovery below is the fallback when nothing stands out.
             hyped = None
-            if args.highlight_discovery and args.review_candidates and livestream.hype_enabled():
+            if use_hype and args.review_candidates:
                 import hype_judge
                 judge_dir = livestream.workspace(output_dir)
                 source_offset = float(os.environ.get("SOURCE_START_SECONDS", "0") or 0)
@@ -4081,19 +4401,16 @@ if __name__ == '__main__':
                     livestream.recorded_chat_for_url(args.url, output_dir, duration, start=source_offset)
                 hyped = livestream.hype_review(
                     output_dir, input_video, duration, args.url,
-                    transcribe_ranges=transcribe_ranges_job,
+                    transcribe_ranges=partial(transcribe_ranges_job, checkpoint_dir=output_dir),
                     proxy=lambda i, cand: hype_judge.judge_proxy(
                         input_video, judge_dir / f"judge-{i}.mp4", cand["start"], cand["end"]),
                     gameplay=framing.gameplay_like(framing_method),
                     start=source_offset,
-                    metadata={"title": video_title, "duration": duration}, viewer_clips=viewer_clips)
+                    metadata={"title": video_title, "duration": duration}, viewer_clips=viewer_clips,
+                    replay=source_evidence.get("replay"))
             if hyped is not None:
                 transcript = hyped["transcript"]
                 highlight_signals = hyped["signals"]
-                highlight_signals["viewer"] = [
-                    {"kind": "viewer", "time": max(0, v["start"]), "start": max(0, v["start"]),
-                     "end": min(duration, v["end"])} for v in viewer_clips[:60] if v["start"] < duration
-                ]
                 clips_data = {"shorts": hyped["shorts"], "hype": True,
                               "cost_analysis": hyped["cost_analysis"],
                               "performance": hyped["hype_timings"]}
@@ -4189,14 +4506,15 @@ if __name__ == '__main__':
                     highlight_signals = livestream.collect(
                         output_dir, input_video, duration, args.url,
                         start=float(os.environ.get("SOURCE_START_SECONDS", "0") or 0),
-                        metadata={"title": video_title, "duration": duration})
-                    highlight_signals["viewer"] = [
-                        {"kind": "viewer", "time": max(0, v["start"]), "start": max(0, v["start"]),
-                         "end": min(duration, v["end"])} for v in viewer_clips[:60] if v["start"] < duration
-                    ]
+                        metadata={"title": video_title, "duration": duration}, replay=source_evidence.get("replay"),
+                        viewer_clips=viewer_clips)
                 # 4. Gemini Analysis (transcript-driven, or vision for silent videos)
                 early_clips = (early_state or {}).get("clips") if early_state else None
-                if (transcript is not None and early_clips
+                if visual_scan:
+                    clips_data = get_visual_clips(
+                        input_video, duration, language=(transcript or {}).get("language") or "en",
+                        viewer_clips=viewer_clips, editorial=editorial)
+                elif (transcript is not None and early_clips
                         and transcript is early_state["transcript"]):
                     print("♻️ Using the clips Gemini picked while the video downloaded.")
                     clips_data = early_clips
@@ -4209,7 +4527,7 @@ if __name__ == '__main__':
                     clips_data = get_viral_clips(
                         transcript, analysis_duration, viewer_clips=viewer_clips,
                         editorial=editorial, checkpoint_dir=output_dir,
-                        signals=highlight_signals)
+                        signals=highlight_signals, avoid_segments=sponsor_marks)
                 else:
                     clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips, editorial=editorial)
 
@@ -4283,11 +4601,21 @@ if __name__ == '__main__':
                     gameplay=framing.gameplay_like(framing_method), manual_review=args.review_candidates,
                     signals=highlight_signals)
             if args.review_candidates:
+                if moment_brief:
+                    clips_data["moment_brief"] = moment_brief
                 clips_data["source_duration"] = duration
                 clips_data["source_offset"] = float(os.environ.get("SOURCE_START_SECONDS", "0") or 0)
                 candidate_review.write(output_dir, clips_data)
                 print(f"Candidate review ready. {len(clips_data['shorts'])} moment(s) to review.")
                 sys.exit(0)
+            caption_transcript = transcript
+            from caption_vocabulary import OPTION, correct_transcript, parse_option
+            if transcript and (vocabulary_option := os.environ.get(OPTION)):
+                caption_transcript, corrected = correct_transcript(transcript, parse_option(vocabulary_option))
+                if corrected:
+                    clips_data['transcript'] = caption_transcript
+                    label = "correction" if corrected == 1 else "corrections"
+                    print(f"Applied {corrected} saved caption {label}.")
             if source_subtitle_band:
                 clips_data['source_subtitle_band'] = source_subtitle_band
             metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
@@ -4334,6 +4662,17 @@ if __name__ == '__main__':
                             raise RuntimeError(f"clip {start}-{end}s is outside the fetched windows")
                         source_path, window_start = located
                         source_start, source_end = start-window_start, end-window_start
+                    output_size = None
+                    source_media = None
+                    if export_preset:
+                        source_media = export_quality.inspect(source_path)
+                        source_size = export_quality.oriented_size(export_quality.video_track(source_media))
+                        output_size = export_quality.resolution_size(export_preset, output_format, source_size)
+                        clip["export_resolution"] = {
+                            "preset": export_preset, "width": output_size[0], "height": output_size[1],
+                            "source_width": source_size[0], "source_height": source_size[1],
+                            "upscaled": 0 < min(source_size) < min(output_size),
+                        }
                     # Layer order: the canonical reframe stays CLEAN, the hook
                     # is a derived hooked_ file, captions go last on top of
                     # whichever is current, and on the free plan the served
@@ -4343,7 +4682,12 @@ if __name__ == '__main__':
                     # made. Each worker writes only its own clip dict, so the
                     # re-dump after the pool is race-free.
                     edited = None
-                    if framing.gameplay_like(framing_method) and output_format != "horizontal":
+                    if output_format == "horizontal" and output_size:
+                        from reframe_v2 import render_landscape_range
+
+                        success = render_landscape_range(source_path, clip_final_path, source_start, source_end,
+                                                         output_size=output_size)
+                    elif framing.gameplay_like(framing_method) and output_format != "horizontal":
                         aspect = 1.0 if output_format == "square" else ASPECT_RATIO
                         hype = clip.get("hype") if isinstance(clip.get("hype"), dict) else {}
                         try:
@@ -4358,7 +4702,7 @@ if __name__ == '__main__':
                                 peak_hint=hype.get("peak"), layout=framing_method,
                                 laughing=bool(((hype.get("signals") or {}).get("streamer") or {}).get("laughing")),
                                 workdir=output_dir, settings=settings, signals=hype.get("signals"),
-                                ratings=(clip.get("assessment") or {}).get("ratings"))
+                                ratings=(clip.get("assessment") or {}).get("ratings"), output_size=output_size)
                             success = True
                         except Exception as e:
                             # The edit must never cost the clip: the plain
@@ -4367,7 +4711,7 @@ if __name__ == '__main__':
                                   "rendering the plain gameplay layout.")
                             from reframe_v2 import render_gameplay_range
                             success = render_gameplay_range(source_path, clip_final_path, aspect,
-                                                            source_start, source_end)
+                                                            source_start, source_end, output_size=output_size)
                         if edited:
                             clip["viral_edit"] = {key: edited[key] for key in (
                                 "layout", "teaser", "peak", "peak_out", "cuts", "emoji", "sfx", "duration")}
@@ -4378,12 +4722,22 @@ if __name__ == '__main__':
                                 clip["recipe"] = {"segments": edited["segments"],
                                                   "canonical_range": {"start": start, "end": end}}
                     else:
-                        cut_clip(source_path, clip_temp_path, source_start, source_end, i + 1)
-                        import scene_detection
-                        scene_detection.register_clip(clip_temp_path, start)
-                        success = render_clip(clip_temp_path, clip_final_path, output_format,
-                                              subtitle_band=source_subtitle_band,
-                                              framing_method=framing_method)
+                        success = False
+                        if staged_source and framing_method == "fit" and output_format != "horizontal":
+                            from reframe_v2 import render_fit_range
+                            aspect = 1.0 if output_format == "square" else ASPECT_RATIO
+                            try:
+                                success = render_fit_range(source_path, clip_final_path, aspect, source_start, source_end,
+                                                           output_size=output_size)
+                            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                                print(f"   Direct Fit render failed ({type(exc).__name__}). Retrying after cutting the range.")
+                        if not success:
+                            cut_clip(source_path, clip_temp_path, source_start, source_end, i + 1)
+                            import scene_detection
+                            scene_detection.register_clip(clip_temp_path, start)
+                            success = render_clip(clip_temp_path, clip_final_path, output_format,
+                                                  subtitle_band=source_subtitle_band,
+                                                  framing_method=framing_method, output_size=output_size)
                     if success:
                         print(f"   🎞️ Clip {i+1} framed")
                     deliver_path = clip_final_path
@@ -4401,13 +4755,13 @@ if __name__ == '__main__':
                     # Pro mode replaces the file the hook and the captions go
                     # on, and the timeline they are laid on (its cuts); the
                     # canonical reframe stays, it is the clip's normal mode.
-                    base_path, words, w_start, w_end = clip_final_path, transcript, start, end
+                    base_path, words, w_start, w_end = clip_final_path, caption_transcript, start, end
                     if success:
                         deliver_path = base_path = video_looks.generation_copy(clip_final_path, clip, generation_look)
                     if edited:
                         # Captions, hook and the export check follow the edit.
                         import recut as _recut
-                        words = _recut.virtual_transcript(transcript, edited["segments"]) if transcript else None
+                        words = _recut.virtual_transcript(caption_transcript, edited["segments"]) if caption_transcript else None
                         w_start, w_end = 0.0, edited["duration"]
                     cap_style = None
                     gameplay = framing.gameplay_like(framing_method) or any(
@@ -4420,11 +4774,13 @@ if __name__ == '__main__':
                         if source_has_captions or (clip.get("assessment") or {}).get("source_captions"):
                             words = None
                             print(f"   Clip {i+1} keeps its source captions.")
-                    pro = pro_clip(base_path, clip, transcript) if success and not (gameplay or exact_range) else None
+                    pro = pro_clip(base_path, clip, caption_transcript) if success and not (gameplay or exact_range) else None
                     if pro:
                         deliver_path = base_path = pro[0]
                         words, w_start, w_end = pro[1:]
                         cap_style = clip.get('caption_style')
+                    if generation_captions is not None:
+                        cap_style = generation_captions
                     split_ranges = _layouts.split_ranges(clip['layout_ranges'])
                     if success and not exact_range and os.environ.get("AUTO_HOOK") == "1":
                         # Captions ride the hook's ffmpeg (one decode, two
@@ -4446,6 +4802,8 @@ if __name__ == '__main__':
                                 split_ranges=split_ranges,
                                 mark=os.environ.get("WATERMARK") == "1",
                                 style=cap_style)
+                        if captioned and generation_captions is not None:
+                            clip["caption_style"] = generation_captions.copy()
                         served = captioned or deliver_path
                         export_seconds = w_end - w_start
                         if generation_intro or generation_endcard:
@@ -4465,28 +4823,45 @@ if __name__ == '__main__':
                             export_seconds += generation_endcard["duration"]
                         if os.environ.get("WATERMARK") == "1":
                             served = mark_delivery(served)
-                        if output_format != "horizontal" and os.environ.get("COMPOSITION_CHECK", "1") != "0":
+                        verify_export = (output_size is not None or args.render_candidates
+                                         or os.environ.get("HIGHLIGHT_VALIDATE_EXPORTS") == "1")
+                        verify_composition = output_format != "horizontal" and os.environ.get("COMPOSITION_CHECK", "1") != "0"
+                        inspected_export = None
+                        expected_fps = None
+                        if verify_composition or verify_export:
+                            from ffmpeg_utils import cut_rate_filter
+
+                            if source_media is None:
+                                try:
+                                    source_media = export_quality.inspect(source_path)
+                                except (OSError, ValueError, subprocess.SubprocessError):
+                                    source_media = {}
+                            audio_expected = staged_source is not None or any(
+                                s.get("codec_type") == "audio" for s in source_media.get("streams", []))
+                            source_fps = export_quality.frame_rate(export_quality.video_track(source_media)) or 0
+                            if staged_source is not None:
+                                source_fps = max(source_fps, staged_source.summary.get("fps") or 0)
+                            if source_fps >= 48 and not cut_rate_filter(source_path):
+                                expected_fps = source_fps
+                        if verify_composition:
                             # The delivered file, not the plan: size, square
                             # pixels, sync, and the same face shown twice.
                             import composition_check
-                            import export_quality as _eq
                             clip["composition"] = composition_check.verify(
                                 served, expected_duration=export_seconds, output_format=output_format,
-                                audio_expected=(staged_source is not None or _eq.has_audio(source_path)),
-                                planned=clip.get("composition"))
-                            clip["composition"].pop("export", None)
+                                audio_expected=audio_expected, planned=clip.get("composition"),
+                                expected_fps=expected_fps, expected_size=output_size)
+                            inspected_export = clip["composition"].pop("export", None) or {}
                             clip["needs_review"] = clip["composition"]["needs_review"]
                             if clip["needs_review"]:
                                 print(f"   🔎 Clip {i+1} needs a look before posting: "
                                       + ", ".join(clip["composition"]["review_reasons"]))
-                        if args.render_candidates or os.environ.get("HIGHLIGHT_VALIDATE_EXPORTS") == "1":
-                            import export_quality
-                            expected_seconds = export_seconds
-                            audio_expected = (staged_source is not None
-                                              or export_quality.has_audio(source_path))
-                            clip["quality"] = export_quality.validate(
-                                served, expected_duration=expected_seconds, output_format=output_format,
-                                audio_expected=audio_expected)
+                        if verify_export:
+                            if not inspected_export or "valid" not in inspected_export:
+                                inspected_export = export_quality.validate(
+                                    served, expected_duration=export_seconds, output_format=output_format,
+                                    audio_expected=audio_expected, expected_fps=expected_fps, expected_size=output_size)
+                            clip["quality"] = inspected_export
                             if not clip["quality"]["valid"]:
                                 print(f"   ❌ Clip {i+1} failed validation. " + " ".join(clip["quality"]["issues"]))
                                 return False
@@ -4508,7 +4883,9 @@ if __name__ == '__main__':
             # 6, not 3: measured side by side on the GPU host at load 48-67, a 7-clip
             # job finished 16% sooner with the same CPU, and the peak VRAM stayed
             # at 12 GB of 20 (bench, 25-sep-2026).
-            clip_workers = max(int(os.environ.get("CLIP_WORKERS", "6")), 1)
+            clip_workers = max(int(os.environ.get("CLIP_WORKERS", "") or default_clip_workers()), 1)
+            if source_short_edge:
+                clip_workers = 1
             if staged_source:
                 clip_workers = livestream.render_workers(clip_workers, output_dir)
             shorts = clips_data['shorts']

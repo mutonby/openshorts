@@ -56,13 +56,19 @@ def editor(monkeypatch):
 
     class Fake:
         writes = True
+        uploads = []   # (event, handle): the provider-side copies of the clip
 
         def __init__(self, api_key):
             pass
 
         def upload_video(self, path):
             assert os.path.exists(path)
-            return object()
+            upload = object()
+            Fake.uploads.append(("uploaded", upload))
+            return upload
+
+        def delete_uploaded(self, upload):
+            Fake.uploads.append(("deleted", upload))
 
         def get_ffmpeg_filter(self, *a, **kw):
             return {"filter": "null"}
@@ -80,6 +86,10 @@ def editor(monkeypatch):
 def test_the_edit_becomes_the_clips_file(job, editor):
     resp = _request({"job_id": JOB_ID, "clip_index": 0})
     assert resp.status_code == 200, resp.text
+    # The upload is a copy of the clip on the provider's servers: never left there.
+    fake = editor[0]
+    assert [e for e, _ in fake.uploads] == ["uploaded", "deleted"]
+    assert fake.uploads[0][1] is fake.uploads[1][1]
     url = resp.json()["new_video_url"]
     assert url.startswith(f"/videos/{JOB_ID}/edited_") and url.endswith("_t_clip_1.mp4")
     assert (job["dir"] / os.path.basename(url)).read_bytes() == b"edited:clip1"

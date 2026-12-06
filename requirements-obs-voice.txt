@@ -1,0 +1,3 @@
+# Optional offline voice markers for the self-hosted OBS replay workflow.
+vosk==0.3.45
+srt==3.5.3

@@ -47,6 +47,7 @@ import re
 import shutil
 import tempfile
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from youtube_io import normalize_audio_language
@@ -70,6 +71,140 @@ def _float_env(name, default):
 LIGHT = "light"
 LIGHT_SHARE = 0.25          # of SOURCE_CACHE_MAX_GB
 _variant = contextvars.ContextVar("source_cache_variant", default="")
+
+
+def _staged_audio_directory(output_dir):
+    return Path(output_dir).resolve() / ".staged-audio-cache"
+
+
+def _staged_audio_path(source, output_dir):
+    if _float_env("STAGED_AUDIO_CACHE_HOURS", 24) <= 0 or _float_env("STAGED_AUDIO_CACHE_GB", 6) <= 0:
+        return None
+    info = getattr(source, "info", None)
+    audio = getattr(source, "audio", None)
+    if (not isinstance(info, dict) or not isinstance(audio, dict) or not info.get("id")
+            or info.get("availability") not in (None, "public") or info.get("is_live")):
+        return None
+    # A completed public VOD must still be resolved by the provider for every
+    # job. The cache never substitutes for fresh source or access validation.
+    # Signed media URLs expire and are never stored here.
+    fingerprint = [source.kind, info["id"], round(source.duration, 3), info.get("release_timestamp"),
+                   info.get("timestamp"), audio.get("format_id"), audio.get("language"), audio.get("acodec"),
+                   audio.get("vcodec"), audio.get("ext"), audio.get("asr"), audio.get("filesize")]
+    name = hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest()
+    root = _staged_audio_directory(Path(output_dir).resolve().parent)
+    return root / f"{name}.audio"
+
+
+def _cached_audio_entry(path, now):
+    meta_path = path.with_suffix(".json")
+    meta = _read_json(meta_path) or {}
+    size, stored = meta.get("size"), meta.get("stored_at")
+    try:
+        stat = path.stat()
+        if (type(size) is int and stat.st_size == size and size > 0 and type(stored) in (float, int)
+                and 0 <= now - stored <= 3600 * _float_env("STAGED_AUDIO_CACHE_HOURS", 24)):
+            return meta_path.stat().st_mtime, size
+    except OSError:
+        pass
+    return None
+
+
+def reuse_staged_audio(source, output_dir, dest):
+    path = _staged_audio_path(source, output_dir)
+    if path is None or not path.parent.is_dir():
+        return False
+    try:
+        with _staged_audio_lock(path.parent):
+            if _cached_audio_entry(path, time.time()) is None:
+                return False
+            _link_or_copy(path, dest)
+            with contextlib.suppress(OSError):
+                os.utime(path.with_suffix(".json"))
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(dest)
+        return False
+
+
+def forget_staged_audio(source, output_dir):
+    path = _staged_audio_path(source, output_dir)
+    if path is not None and path.parent.is_dir():
+        with contextlib.suppress(OSError), _staged_audio_lock(path.parent):
+            _drop_staged_audio(path)
+
+
+@contextlib.contextmanager
+def _staged_audio_lock(directory):
+    with (directory / ".lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _drop_staged_audio(path):
+    for item in (path.with_suffix(".json"), path):
+        with contextlib.suppress(OSError):
+            item.unlink()
+
+
+def _staged_audio_limit():
+    return int(min(1024.0, _float_env("STAGED_AUDIO_CACHE_GB", 6)) * 1024 ** 3)
+
+
+def _prune_staged_audio_locked(directory, now, limit):
+    entries = []
+    for item in directory.glob("*.audio"):
+        if entry := _cached_audio_entry(item, now):
+            entries.append((*entry, item))
+        else:
+            with contextlib.suppress(OSError):
+                if item.with_suffix(".json").exists() or now - item.stat().st_ctime > 3600:
+                    _drop_staged_audio(item)
+    total = sum(size for _, size, _ in entries)
+    for _, size, item in sorted(entries):
+        if total <= limit:
+            break
+        _drop_staged_audio(item)
+        total -= size
+
+
+def prune_staged_audio(output_dir):
+    directory = _staged_audio_directory(output_dir)
+    if directory.is_dir():
+        with _staged_audio_lock(directory):
+            _prune_staged_audio_locked(directory, time.time(), _staged_audio_limit())
+
+
+def keep_staged_audio(source, output_dir, audio_file):
+    """Publish a duration-checked audio file and bound storage across local jobs."""
+    path = _staged_audio_path(source, output_dir)
+    if path is None:
+        return
+    limit = _staged_audio_limit()
+    temporary = None
+    try:
+        size = os.path.getsize(audio_file)
+        if not 0 < size <= limit:
+            return
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _staged_audio_lock(path.parent):
+            now = time.time()
+            if _cached_audio_entry(path, now):
+                return
+            fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".audio-")
+            os.close(fd)
+            _link_or_copy(audio_file, temporary)
+            os.replace(temporary, path)
+            _write_json(path.with_suffix(".json"), {"size": size, "stored_at": now})
+            _prune_staged_audio_locked(path.parent, now, limit)
+    except OSError:
+        # A shared cache is optional. The job already has the validated file.
+        pass
+    finally:
+        if temporary:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
 
 
 def cache_dir():

@@ -128,38 +128,8 @@ def test_sports_detector_requires_installed_weights(monkeypatch, tmp_path):
     load_model = Mock()
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=load_model))
 
-    assert sports_framing.ball_detector() is None
     assert sports_framing.sample_detections("unused.mp4", [0]) == ()
     load_model.assert_not_called()
-
-
-def test_sports_detector_uses_the_models_ball_class_and_confidence(monkeypatch, tmp_path):
-    weights = tmp_path / "local.pt"
-    weights.touch()
-    monkeypatch.setenv("YOLO_MODEL_PATH", str(weights))
-    frame = np.zeros((200, 400, 3), dtype=np.uint8)
-    valid = SimpleNamespace(xyxy=[[220, 90, 260, 110]], conf=[0.83])
-    weak = SimpleNamespace(xyxy=[[20, 20, 50, 50]], conf=[0.10])
-
-    class FakeModel:
-        names = {0: "person", 7: "sports ball"}
-
-        def __call__(self, image, **options):
-            assert image is frame
-            assert options["classes"] == [7]
-            assert options["conf"] == sports_framing.MIN_CONFIDENCE
-            assert options["save"] is False
-            return [SimpleNamespace(boxes=[valid, weak])]
-
-    def load_model(path):
-        assert path == str(weights)
-        return FakeModel()
-
-    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=load_model))
-
-    detector = sports_framing.ball_detector()
-
-    assert detector(frame) == [Ball(0.6, 0.5, 0.83)]
 
 
 def test_custom_local_model_reads_ball_and_athlete_labels_in_one_pass(monkeypatch, tmp_path):

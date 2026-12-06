@@ -30,6 +30,9 @@ def test_windows_are_padded_clamped_and_merged():
 def test_window_format_asks_for_http_avc1_up_to_the_height():
     spec = ls.window_format(1080)
     assert "height<=1080" in spec and "protocol^=http" in spec and "avc1" in spec
+    # HLS only when there is no DASH stream at all: it is the last choice.
+    assert spec.split("/")[-1] == "best[vcodec^=avc1][height<=1080][protocol^=m3u8]"
+    assert "protocol^=m3u8" not in "/".join(spec.split("/")[:-1])
     assert "height<=360" in ls.light_format(360) and "bestaudio[ext=m4a]" in ls.light_format(360)
 
 
@@ -185,3 +188,73 @@ def test_a_window_is_the_source_at_the_same_time(tmp_path):
     # 15.5 s of source is 3.5 s into the window, pixel for pixel.
     a, b = _frame_at(src, 15.5), _frame_at(out, 15.5 - s0)
     assert np.array_equal(a, b)
+
+
+# --- HLS (a video with no DASH stream) ----------------------------------------------
+
+PLAYLIST = """#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-TARGETDURATION:7
+#EXTINF:3.066666,
+https://cdn.example/v/sq/0/file.ts
+#EXTINF:4.466666,
+sq/1/file.ts
+#EXTINF:7.0,
+/abs/sq/2/file.ts
+#EXT-X-ENDLIST
+"""
+
+
+def test_parse_m3u8_puts_segments_on_the_timeline():
+    segs = ls.parse_m3u8(PLAYLIST, "https://cdn.example/v/index.m3u8")
+    assert [s[2] for s in segs] == ["https://cdn.example/v/sq/0/file.ts",
+                                    "https://cdn.example/v/sq/1/file.ts",
+                                    "https://cdn.example/abs/sq/2/file.ts"]
+    assert segs[1][:2] == pytest.approx((3.066666, 7.533332))
+    assert segs[2][1] == pytest.approx(14.533332)
+    assert ls.segments_for(segs, 5.0, 8.0) == segs[1:]
+
+
+@pytest.mark.parametrize("bad", [
+    "",                                                              # not a playlist
+    PLAYLIST.replace("#EXT-X-ENDLIST\n", ""),                        # still growing
+    PLAYLIST.replace("#EXT-X-VERSION:3", '#EXT-X-KEY:METHOD=AES-128,URI="k"'),
+    PLAYLIST.replace("#EXT-X-VERSION:3", '#EXT-X-MAP:URI="init.mp4"'),
+    PLAYLIST.replace("#EXT-X-VERSION:3", "#EXT-X-BYTERANGE:100@0"),
+    PLAYLIST.replace("#EXTINF:7.0,", "#EXT-X-DISCONTINUITY\n#EXTINF:7.0,"),
+    PLAYLIST.replace("#EXTINF:7.0,", "#EXTINF:nan,"),
+    PLAYLIST.replace("#EXTINF:7.0,", "#EXTINF:600,"),
+    PLAYLIST.replace("#EXTINF:7.0,\n", ""),                          # a segment with no duration
+    PLAYLIST.replace("sq/1/file.ts", "http://cdn.example/plain.ts"),  # not https
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n#EXT-X-ENDLIST\n",  # a master playlist
+    "#EXTM3U\n#EXT-X-ENDLIST\n",                                    # empty
+])
+def test_parse_m3u8_refuses_what_it_does_not_read(bad):
+    with pytest.raises(ls.WindowFetchError):
+        ls.parse_m3u8(bad, "https://cdn.example/v/index.m3u8")
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg")
+def test_a_short_hls_segment_is_not_a_window(tmp_path):
+    hls = tmp_path / "hls"
+    hls.mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=30", "-t", "12", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                    "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", str(hls / "s%02d.ts"), str(hls / "i.m3u8")],
+                   check=True)
+    segs = ls.parse_m3u8((hls / "i.m3u8").read_text(), "https://cdn.example/h/i.m3u8")
+
+    def whole(url):
+        return (hls / url.rsplit("/", 1)[1]).read_bytes()
+    s0, s1, n = ls.fetch_window_hls(whole, segs, 3.0, 7.0, str(tmp_path / "w.ts"))
+    assert (s0, round(s1, 2)) == (2.0, 8.0) and n > 0
+
+    def short(url):
+        data = whole(url)
+        return data[:len(data) // 3] if url.endswith("s02.ts") else data
+    with pytest.raises(ls.WindowFetchError):
+        ls.fetch_window_hls(short, segs, 3.0, 7.0, str(tmp_path / "w2.ts"))
+    assert not (tmp_path / "w2.ts.in").exists()

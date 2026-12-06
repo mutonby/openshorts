@@ -25,7 +25,11 @@ supported European languages (e.g. Japanese/Chinese/Arabic uploads).
 GPU Whisper retries accelerator failures with multilingual small INT8 on CPU.
 WHISPER_BATCH_SIZE enables an optional batched decoding pass.
 """
+from collections import deque
+import hashlib
+import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -33,6 +37,7 @@ import tempfile
 import threading
 import time
 
+from jsonfile import write_json_atomic
 from subtitles import (
     DEFAULT_WHISPER_MODEL,
     get_whisper_config,
@@ -54,6 +59,10 @@ PARAKEET_LANGS = {
 # (CTranslate2 models are thread-safe and that matches the old behavior).
 _ASR_SLOTS = int(os.environ.get("ASR_GPU_CONCURRENCY", "1"))
 _ASR_GATE = threading.Semaphore(_ASR_SLOTS)
+# Draining takes every slot one at a time: two drains at once (two in-API
+# transcriptions finishing together) could each hold part of them and wait
+# for the rest forever when ASR_GPU_CONCURRENCY > 1. One drain at a time.
+_ASR_DRAIN = threading.Lock()
 
 
 # Host-wide cap on GPU transcriptions, across job processes AND across the two
@@ -586,34 +595,108 @@ def merge_ranges(ranges, pad=0.0, total=None):
     return out
 
 
-def transcribe_ranges(media_path, ranges, *, pad=8.0, total=None):
+def _focused_checkpoint_key(media_path, checkpoint_dir, params):
+    if checkpoint_dir is None:
+        return None, None
+    try:
+        with open(media_path, "rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            identity = hashlib.sha256(json.dumps(
+                [1, size, get_whisper_config(), _whisper_cpu_fallback_model(), _whisper_batch_size(), params],
+                sort_keys=True).encode())
+            for offset in (0, size // 2, max(0, size - 65536)):
+                source.seek(offset)
+                identity.update(source.read(65536))
+        directory = Path(checkpoint_dir, ".highlight", "transcript")
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return directory, identity.hexdigest()
+    except (OSError, TypeError, ValueError):
+        return None, None
+
+
+def _focused_checkpoint(directory, fingerprint, lo, hi, language):
+    if directory is None:
+        return None, None
+    key = hashlib.sha256(json.dumps([fingerprint, lo, hi, language]).encode()).hexdigest()
+    path = directory / f"{key}.json"
+    try:
+        with path.open() as stream:
+            segment = json.load(stream)
+        if (isinstance(segment, dict) and isinstance(segment.get("segments"), list)
+                and all(isinstance(item, dict) for item in segment["segments"])
+                and (segment.get("language") is None or isinstance(segment["language"], str))):
+            return path, segment
+    except (OSError, ValueError):
+        pass
+    return path, None
+
+
+def transcribe_ranges(media_path, ranges, *, pad=8.0, total=None, checkpoint_dir=None, max_chunk=None,
+                      priority=(), on_piece=None):
     """Whisper over chosen stretches of a recording only (stage 2 of the hype
     engine): the candidate windows plus ``pad`` seconds either side, so a
     trim can still find its words. Times are on the recording's timeline.
 
     The returned transcript says what it covers (``coverage``); everything
-    outside it is unknown, not silent. Same shared progress ladder and
-    first-piece language as a chunked transcription."""
+    outside it is unknown, not silent. A priority cut can move its existing
+    piece earlier after the first piece establishes the recording language.
+    ``on_piece`` receives each completed piece with its source-clock words."""
     bounds = merge_ranges(ranges, pad, total)
+    pieces = []
+    for lo, hi in bounds:
+        while max_chunk and hi - lo > max_chunk:
+            pieces.append((lo, lo + max_chunk))
+            lo += max_chunk
+        pieces.append((lo, hi))
+    earlier = list(dict.fromkeys(piece for start, end in priority for piece in pieces
+                                if piece[0] <= start and end <= piece[1]))
     covered = sum(hi - lo for lo, hi in bounds)
-    print(f"🎙️ [ASR] focused transcription: {len(bounds)} stretch(es), "
+    print(f"🎙️ [ASR] focused transcription: {len(pieces)} stretch(es), "
           f"{covered / 60:.1f} min of audio", flush=True)
     progress = _TranscribeProgress(covered)
     params = dict(WHISPER_TRANSCRIBE_PARAMS)
     language = params.get("language")
+    directory, fingerprint = _focused_checkpoint_key(media_path, checkpoint_dir, params)
     out_segments, done = [], 0.0
-    for lo, hi in bounds:
-        audio = _decode_whisper_audio(media_path, start=lo, duration=hi - lo)
-        if language:
-            params["language"] = language
-        # The progress meter runs on the covered seconds, not the recording.
-        segments, info = run_whisper_transcription(
-            audio, batch_size=_whisper_batch_size(), progress=progress, offset=done, **params)
-        del audio
+    reused = 0
+    pending = deque(pieces)
+    while pending:
+        lo, hi = pending.popleft()
+        path, saved = _focused_checkpoint(directory, fingerprint, lo, hi, language)
+        if saved is None:
+            audio = _decode_whisper_audio(media_path, start=lo, duration=hi - lo)
+            if language:
+                params["language"] = language
+            # The progress meter runs on the covered seconds, not the recording.
+            segments, info = run_whisper_transcription(
+                audio, batch_size=_whisper_batch_size(), progress=progress, offset=done, **params)
+            words = [s for s in _segment_dicts(segments, lo) if s["start"] < hi]
+            del audio
+            saved = {"segments": words, "language": language or getattr(info, "language", None)}
+            if path is not None:
+                try:
+                    write_json_atomic(path, saved)
+                except OSError:
+                    print("⚠️ Could not save focused transcription progress.", flush=True)
+        else:
+            reused += 1
         done += hi - lo
-        language = language or getattr(info, "language", None)
-        out_segments.extend(s for s in _segment_dicts(segments, lo) if s["start"] < hi)
+        progress.update(done)
+        language = saved.get("language")
+        out_segments.extend(saved["segments"])
+        if earlier and language:
+            priority_order = {piece: index for index, piece in enumerate(earlier)}
+            pending = deque(sorted(pending, key=lambda piece: priority_order.get(piece, len(priority_order))))
+            earlier.clear()
+        if on_piece is not None:
+            piece = _transcript_from(saved["segments"], language)
+            piece["coverage"] = [[round(lo, 3), round(hi, 3)]]
+            on_piece(lo, hi, piece)
+    if reused:
+        print(f"♻️ Reused transcription of {reused} saved candidate range(s).", flush=True)
     progress.update(progress.total)
+    if priority:
+        out_segments.sort(key=lambda segment: segment["start"])
     transcript = _transcript_from(out_segments, language)
     transcript["coverage"] = [[round(lo, 3), round(hi, 3)] for lo, hi in bounds]
     return transcript
@@ -796,14 +879,15 @@ def _drop_parakeet():
     video Parakeet rejected still held ~7 GB of the card when whisper loaded,
     whisper hit CUDA OOM and the whole transcription went to the CPU."""
     global _parakeet_model
-    for _ in range(_ASR_SLOTS):
-        _ASR_GATE.acquire()
-    try:
-        with _parakeet_lock:
-            parakeet, _parakeet_model = _parakeet_model, None
-    finally:
+    with _ASR_DRAIN:
         for _ in range(_ASR_SLOTS):
-            _ASR_GATE.release()
+            _ASR_GATE.acquire()
+        try:
+            with _parakeet_lock:
+                parakeet, _parakeet_model = _parakeet_model, None
+        finally:
+            for _ in range(_ASR_SLOTS):
+                _ASR_GATE.release()
     if parakeet is None:
         return
     del parakeet
@@ -829,17 +913,18 @@ def release_models():
     model being dropped, and both loaders fetch their model inside the gate.
     """
     global _whisper_model, _whisper_key, _parakeet_model
-    for _ in range(_ASR_SLOTS):
-        _ASR_GATE.acquire()
-    try:
-        with _whisper_lock:
-            whisper, whisper_key = _whisper_model, _whisper_key
-            _whisper_model, _whisper_key = None, None
-        with _parakeet_lock:
-            parakeet, _parakeet_model = _parakeet_model, None
-    finally:
+    with _ASR_DRAIN:
         for _ in range(_ASR_SLOTS):
-            _ASR_GATE.release()
+            _ASR_GATE.acquire()
+        try:
+            with _whisper_lock:
+                whisper, whisper_key = _whisper_model, _whisper_key
+                _whisper_model, _whisper_key = None, None
+            with _parakeet_lock:
+                parakeet, _parakeet_model = _parakeet_model, None
+        finally:
+            for _ in range(_ASR_SLOTS):
+                _ASR_GATE.release()
     # A CPU decoder can still own this instance. Its reference keeps it
     # alive until it finishes reading the generator.
     if whisper is not None and (whisper_key is None or whisper_key[1] != "cpu"):

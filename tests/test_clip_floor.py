@@ -176,3 +176,26 @@ def test_a_capped_plan_gets_its_cap_however_long_the_source(monkeypatch):
     out = main.get_viral_clips(_transcript(480), 7200.0)
     assert len(calls) == 1 and len(calls[0]) == 10          # the old shortlist, one call
     assert len(out["shorts"]) == 2
+
+
+def test_duplicates_count_against_the_floor_not_after_it(monkeypatch):
+    # Six clips back, two of them the same moment (windows overlap): the
+    # floor must see five distinct clips and ask for more, instead of being
+    # satisfied by six and shipping five after the dedupe.
+    first = [_clip(i * 60, f"window_{i + 1:03d}") for i in range(5)]
+    first.append({**_clip(2.0, "window_002"), "predicted_score": 70})
+    second = [_clip(420, "window_008")]
+    clips, calls = _run(monkeypatch, [first, second])
+    assert len([c for c in calls if c[0] == "detail"]) == 2
+    assert len(clips) == 6
+
+
+def test_model_times_outside_the_source_are_clamped_or_dropped(monkeypatch):
+    # 600 s source: one clip entirely past the end, one reversed, one running
+    # past the end. None may reach the cut as the model wrote it.
+    odd = [_clip(i * 60, f"window_{i + 1:03d}") for i in range(5)]
+    odd += [{**_clip(700, "window_006")}, {**_clip(300, "window_007"), "end": 290},
+            {**_clip(585, "window_008"), "end": 640}]
+    clips, _ = _run(monkeypatch, [odd, []])
+    assert all(0 <= c["start"] < c["end"] <= 600.0 for c in clips)
+    assert not any(c["start"] >= 600 for c in clips)

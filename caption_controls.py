@@ -1,16 +1,37 @@
 """Clip-relative caption edits shared by the editor, burn, and downloads."""
 
 import math
+import re
 
 
 MAX_OVERRIDES = 2000
+SPEAKER_IDS = frozenset(str(i) for i in range(1, 9))
 
 
 class CaptionControlError(ValueError):
     pass
 
 
-def normalize_overrides(overrides, duration_seconds=None):
+def normalize_speakers(speakers):
+    """Validate the clip's named speaker colors before they reach the render."""
+    if speakers is None:
+        return {}
+    if not isinstance(speakers, dict) or len(speakers) > len(SPEAKER_IDS):
+        raise CaptionControlError("A clip can have up to eight caption speakers.")
+    result = {}
+    for ident, style in speakers.items():
+        if ident not in SPEAKER_IDS or not isinstance(style, dict):
+            raise CaptionControlError("Invalid caption speaker.")
+        name, color = style.get("name"), style.get("color")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 32 or re.search(r"[\x00-\x1f\x7f]", name):
+            raise CaptionControlError("Enter a speaker name of up to 32 characters.")
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise CaptionControlError("Choose a valid speaker color.")
+        result[ident] = {"name": name.strip(), "color": color.upper()}
+    return result
+
+
+def normalize_overrides(overrides, duration_seconds=None, *, speakers=None):
     """Validate the body-relative millisecond ranges from the caption editor."""
     if overrides is None:
         return []
@@ -22,29 +43,43 @@ def normalize_overrides(overrides, duration_seconds=None):
         if not isinstance(item, dict):
             raise CaptionControlError("Invalid caption override.")
         start, end = item.get("startMs"), item.get("endMs")
-        hidden, y = item.get("hidden", False), item.get("y")
+        hidden, y, group = item.get("hidden", False), item.get("y"), item.get("group", False)
+        speaker = item.get("speaker")
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= bound:
             raise CaptionControlError("A caption override must stay within the clip.")
         if not isinstance(hidden, bool):
             raise CaptionControlError("Invalid caption visibility.")
+        if not isinstance(group, bool):
+            raise CaptionControlError("Invalid caption grouping.")
         if y is not None and (type(y) not in (float, int) or not 0.10 <= y <= 0.90):
             raise CaptionControlError("A caption position must be between 10% and 90%.")
-        if hidden or y is not None:
+        if speaker is not None and (not isinstance(speaker, str) or speaker not in SPEAKER_IDS
+                                    or (speakers is not None and speaker not in speakers)):
+            raise CaptionControlError("Choose an existing caption speaker.")
+        if hidden or y is not None or group or speaker is not None:
             result.append({"startMs": start, "endMs": end, "hidden": hidden,
-                           "y": round(y, 3) if y is not None else None})
+                           "y": round(y, 3) if y is not None else None,
+                           **({"group": True} if group else {}),
+                           **({"speaker": speaker} if speaker else {})})
     result.sort(key=lambda item: item["startMs"])
     if any(a["endMs"] > b["startMs"] for a, b in zip(result, result[1:])):
         raise CaptionControlError("Caption overrides cannot overlap.")
     return result
 
 
-def with_overrides(transcript, overrides):
+def with_overrides(transcript, overrides, speakers=None):
     """Attach saved controls without modifying the shared source transcript."""
     try:
         controls = normalize_overrides(overrides)
     except CaptionControlError:
         controls = []
-    return {**transcript, "caption_overrides": controls} if controls else transcript
+    if not controls:
+        return transcript
+    try:
+        roster = normalize_speakers(speakers)
+    except CaptionControlError:
+        roster = {}
+    return {**transcript, "caption_overrides": controls, **({"caption_speakers": roster} if roster else {})}
 
 
 def recut_caption_state(words, overrides, spans):

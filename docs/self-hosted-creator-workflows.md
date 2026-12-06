@@ -133,6 +133,18 @@ quality parity.
 - Self-hosted publishing exposes profiles, the calendar, rescheduling,
   cancellation, and engagement analytics through configured provider accounts.
   Local hosting does not grant authorization to external social networks.
+- Postiz publishing (`postiz_publish.py`): with a Postiz API key under server
+  providers (`POSTIZ_API_KEY`, and `POSTIZ_URL` for a self-hosted Postiz,
+  usually `https://<host>/api`; empty means Postiz Cloud), the post dialog
+  offers "Send via Postiz". It lists the channels connected in Postiz
+  (`GET /api/postiz/channels`), uploads the clip or its finished edit and
+  publishes, schedules or saves it as a Postiz draft
+  (`POST /api/postiz/post`). YouTube, TikTok, Instagram, X, Facebook, LinkedIn,
+  Threads, Mastodon, Bluesky, Telegram and Nostr get the settings a short video
+  needs, filled here; a channel that needs a choice only Postiz can make
+  (Pinterest board, subreddit, Discord channel...) goes only as a draft. Only
+  Postiz's public HTTP API is used. Not on the Cloud edition, where posting
+  goes through the managed Upload-Post account and its plan checks.
 - Campaigns provide briefs, selected platforms, fixed rewards, spending caps,
   submission review, recorded view evidence, earnings owed, and settlement
   receipts. Provider post IDs normalize duplicate URLs. Approval reserves budget

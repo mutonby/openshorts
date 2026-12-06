@@ -34,6 +34,7 @@ from http.client import HTTPException
 SETTLE_SECONDS = 600
 RECENT = 5
 UNCONFIRMED = "unconfirmed"
+REFUSAL_LIMIT = 4
 
 
 def listing(channel):
@@ -117,6 +118,11 @@ class State:
             job_id TEXT, submitted REAL)""")
         # A channel seen with no VODs yet must not be "first sight" again later.
         self.db.execute("CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY, first_seen REAL)")
+        for column in ("refusals INTEGER NOT NULL DEFAULT 0", "next_try REAL"):
+            try:
+                self.db.execute(f"ALTER TABLE vods ADD COLUMN {column}")
+            except sqlite3.OperationalError:
+                pass   # already there
 
     def get(self, vod):
         row = self.db.execute("SELECT duration, stable_since, job_id FROM vods WHERE id=?", (vod,)).fetchone()
@@ -146,6 +152,25 @@ class State:
         with self.db:
             return self.db.execute("UPDATE vods SET job_id=?, submitted=? WHERE id=? AND job_id IS NULL",
                                    (UNCONFIRMED, now, vod)).rowcount == 1
+
+    def waiting(self, vod, now):
+        """True while a refused VOD's back-off has not run out."""
+        row = self.db.execute("SELECT next_try FROM vods WHERE id=?", (vod,)).fetchone()
+        return bool(row and row[0] and row[0] > now)
+
+    def refused(self, vod, status, now):
+        """The API refused this VOD: try again later, each time later (10 min
+        doubling to a day), and give up on a refusal that cannot change (a 4xx
+        other than payment, rate limit or full disk) after REFUSAL_LIMIT tries.
+        It was retried on every pass forever, a metadata call and a probe each."""
+        row = self.db.execute("SELECT refusals FROM vods WHERE id=?", (vod,)).fetchone()
+        count = (row[0] or 0) + 1 if row else 1
+        final = 400 <= status < 500 and status not in (402, 408, 429) and count >= REFUSAL_LIMIT
+        delay = min(24 * 3600, 600 * 2 ** (count - 1))
+        with self.db:
+            self.db.execute("UPDATE vods SET refusals=?, next_try=?, job_id=?, submitted=NULL WHERE id=?",
+                            (count, now + delay, "refused" if final else None, vod))
+        return final
 
     def retry_submission(self, vod):
         with self.db:
@@ -215,6 +240,8 @@ def check(state, channels, *, api, settle=SETTLE_SECONDS, backfill=0, now=None,
             if vod["live"]:
                 state.seen(vod["id"], channel, None, now)
                 continue
+            if state.waiting(vod["id"], now):
+                continue
             try:
                 duration = duration_of(vod["url"])
             except Exception as exc:
@@ -246,9 +273,10 @@ def check(state, channels, *, api, settle=SETTLE_SECONDS, backfill=0, now=None,
             elif status < 300:
                 print(f"[watch] {vod['url']}: response had no job ID; check job history.", flush=True)
             else:
-                state.retry_submission(vod["id"])
+                final = state.refused(vod["id"], status, now)
                 detail = payload.get("detail") if isinstance(payload, dict) else payload
-                print(f"[watch] {vod['url']}: the API refused it ({status}: {str(detail)[:200]})", flush=True)
+                print(f"[watch] {vod['url']}: the API refused it ({status}: {str(detail)[:200]})"
+                      + ("; giving up on it." if final else "; will retry later."), flush=True)
     return jobs
 
 

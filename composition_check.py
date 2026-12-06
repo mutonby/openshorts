@@ -150,7 +150,8 @@ def duplicate_faces(path, duration):
     return same_face_twice(sampled), len(sampled)
 
 
-def verify(path, *, expected_duration, output_format="vertical", audio_expected=True, planned=None):
+def verify(path, *, expected_duration, output_format="vertical", audio_expected=True, planned=None,
+           expected_fps=None, expected_size=None):
     """The rendered clip's report: ``planned`` (describe's dict) plus what
     the file shows. Adds ``needs_review`` and ``review_reasons``."""
     report = dict(planned or {})
@@ -158,7 +159,8 @@ def verify(path, *, expected_duration, output_format="vertical", audio_expected=
     try:
         import export_quality
         quality = export_quality.validate(path, expected_duration=expected_duration,
-                                          output_format=output_format, audio_expected=audio_expected)
+                                          output_format=output_format, audio_expected=audio_expected,
+                                          expected_fps=expected_fps, expected_size=expected_size)
         report["export"] = quality
         for issue in quality.get("issues") or []:
             text = issue.lower()

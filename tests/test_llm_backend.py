@@ -148,4 +148,4 @@ def test_score_batch_shrinks_for_local_models(local, monkeypatch):
     assert main.score_batch_size() == 5
     monkeypatch.delenv("LLM_BASE_URL")
     monkeypatch.delenv("LLM_SCORE_BATCH")
-    assert main.score_batch_size() == 8
+    assert main.score_batch_size() == 24

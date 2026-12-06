@@ -3,7 +3,6 @@ import asyncio
 import json
 import shutil
 import subprocess
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -144,9 +143,11 @@ def test_api_saves_and_reapplies_cues_until_explicitly_cleared(tmp_path, monkeyp
             recut = await client.post("/api/clip/rerender", json=body)
             assert recut.status_code == 200
             assert recut.json()["cue_effects"] == [cue]
-            reframe = await api._reframe_locked(
-                SimpleNamespace(job_id=ident, clip_index=0, reapply_captions=False), None, job, {})
-            assert reframe["cue_effects"] == [cue]
+            reframe = await client.post("/api/clip/reframe", json={
+                "job_id": ident, "clip_index": 0, "reapply_captions": False, "crop_overrides": {"0": 0.4},
+            })
+            assert reframe.status_code == 200, reframe.text
+            assert reframe.json()["cue_effects"] == [cue]
             assert all(call["picture_layers"][-1].func is cue_effects.render for call in calls)
 
             cleared = await client.post("/api/clip/rerender", json={**body, "cue_effects": []})

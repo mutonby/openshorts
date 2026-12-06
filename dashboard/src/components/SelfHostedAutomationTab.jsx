@@ -80,7 +80,10 @@ export default function SelfHostedAutomationTab({ canPublish, publishProfile, on
     useEffect(() => {
         if (!pending) return undefined;
         const controller = new AbortController();
-        const timer = setInterval(() => refresh(controller.signal), 8000);
+        const timer = setInterval(() => {
+            // Nobody is looking at a hidden tab; the next tick after it shows catches up.
+            if (!document.hidden) refresh(controller.signal);
+        }, 8000);
         return () => { clearInterval(timer); controller.abort(); };
     }, [pending, refresh]);
 

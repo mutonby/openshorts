@@ -68,8 +68,10 @@ class TestResolvePostProfileSelfHosted:
             app_module.resolve_post_profile(None, None)
         assert exc.value.status_code == 400
 
-    def test_async_status_accepts_a_recorded_self_host_owner(self, monkeypatch):
-        monkeypatch.setattr(app_module, "_post_request_owners", {"recorded-self-host": None})
+    def test_async_status_accepts_a_recorded_self_host_owner(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+        registry = app_module.operation_status
+        registry.save(tmp_path, registry.SOCIAL_POST, "recorded-self-host", {"user_id": None})
         async def resolve(request, key):
             return "test-key", None
         monkeypatch.setattr(app_module, "resolve_upload_post", resolve)

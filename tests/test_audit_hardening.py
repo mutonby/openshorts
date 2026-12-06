@@ -188,6 +188,16 @@ def test_child_env_drops_server_secrets(monkeypatch):
         assert env[name] == "keep"
 
 
+def test_job_only_options_never_come_from_the_server_environment(monkeypatch):
+    """The caption vocabulary is read by the pipeline, but only as the job's
+    own option: a value in the server's environment is dropped."""
+    import caption_vocabulary
+    monkeypatch.setenv(caption_vocabulary.OPTION, '{"rules": []}')
+    assert caption_vocabulary.OPTION in app_module.CHILD_ENV_JOB_ONLY
+    assert caption_vocabulary.OPTION not in app_module.CHILD_ENV_DENYLIST  # not a secret
+    assert caption_vocabulary.OPTION not in app_module.child_env()
+
+
 def test_pipeline_code_reads_none_of_the_dropped_secrets():
     """If main.py (or anything it imports) ever needs one of these, the
     denylist would silently break jobs: fail here instead."""
@@ -244,9 +254,11 @@ def cloud_as(monkeypatch):
     return who
 
 
-def test_publish_status_is_owner_only(cloud_as, monkeypatch):
-    monkeypatch.setattr(app_module, "publish_jobs", {
-        "p1": {"status": "done", "result": {"ok": 1}, "error": None, "user_id": "owner"}})
+def test_publish_status_is_owner_only(cloud_as, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+    registry = app_module.operation_status
+    registry.save(tmp_path, registry.THUMBNAIL_POST, "p1",
+                  {"status": "done", "result": {"ok": 1}, "error": None, "user_id": "owner"})
     cloud_as["user"] = _User("stranger")
     assert _client_call("get", "/api/thumbnail/publish/status/p1").status_code == 404
     cloud_as["user"] = None
@@ -257,13 +269,17 @@ def test_publish_status_is_owner_only(cloud_as, monkeypatch):
     assert resp.json() == {"status": "done", "result": {"ok": 1}, "error": None}
 
 
-def test_render_status_is_owner_only(cloud_as, monkeypatch):
-    monkeypatch.setattr(app_module, "_render_owners", {"r-1": "owner"})
+def test_render_status_is_owner_only(cloud_as, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+    registry = app_module.operation_status
+    render_id = "0d3c2b1a-1111-4222-8333-944455556666"
+    registry.save(tmp_path, registry.RENDER, render_id, {"user_id": "owner", "job_id": render_id,
+                  "filename": f"remotion_{render_id}.mp4", "clip_index": 0})
     cloud_as["user"] = _User("stranger")
-    assert _client_call("get", "/api/render/r-1").status_code == 404
-    # An id this instance never issued is not proxied at all.
+    assert _client_call("get", f"/api/render/{render_id}").status_code == 404
+    # An unrecorded UUID is never proxied to the renderer.
     cloud_as["user"] = _User("owner")
-    assert _client_call("get", "/api/render/unknown-id").status_code == 404
+    assert _client_call("get", "/api/render/1d3c2b1a-1111-4222-8333-944455556666").status_code == 404
 
 
 def test_thumbnail_generate_refuses_someone_elses_session(cloud_as, monkeypatch):
@@ -348,7 +364,7 @@ class TestSafetyCap:
         assert self._seconds(path) >= 149
 
 
-def test_render_requests_are_bounded_and_scoped(monkeypatch):
+def test_render_requests_are_bounded_and_scoped(monkeypatch, tmp_path):
     """The render service trusts its caller: it writes under OUTPUT_DIR/<jobId>
     and loads videoUrl in a headless browser."""
     import uuid as _uuid
@@ -356,13 +372,18 @@ def test_render_requests_are_bounded_and_scoped(monkeypatch):
     import app as _app
 
     jid = str(_uuid.uuid4())
+    directory = tmp_path / jid
+    directory.mkdir()
+    (directory / "clip_1.mp4").touch()
+    (directory / "fixture_metadata.json").write_text("{}")
     ok = {"jobId": jid, "clipIndex": 0, "props": {
-        "videoUrl": f"/videos/{jid}/clip.mp4", "durationInFrames": 900,
+        "videoUrl": f"/videos/{jid}/clip_1.mp4", "durationInFrames": 900,
         "fps": 30, "width": 1080, "height": 1920}}
 
     async def _owner_ok(request, record):
         return None
     monkeypatch.setattr(_app, "BILLING_ENABLED", True)
+    monkeypatch.setattr(_app, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(_app, "_assert_job_owner", _owner_ok)
     monkeypatch.setitem(_app.jobs, jid, {"user_id": "u1"})
     import asyncio as _asyncio

@@ -155,9 +155,10 @@ def test_card_survives_caption_and_hook_replacements_once(body, tmp_path, monkey
 
 
 def test_archive_keeps_the_body_under_an_end_card():
-    from cloud.videos import _twins_to_archive, _superseded_names
+    from cloud.videos import _snapshot_dependencies
     body = "subtitled_1_hooked_2_video_clip_1.mp4"
     served = f"endcard_deadbeef_{body}"
-    twins = _twins_to_archive(f"wm_{served}", "video", 0)
-    assert served in twins and body in twins and "hooked_2_video_clip_1.mp4" in twins
-    assert body not in _superseded_names(body, "video_clip_1.mp4", served, "video", 0)
+    _, deps = _snapshot_dependencies("job", "video_metadata.json", {
+        "shorts": [{"video_url": f"/videos/job/wm_{served}"}]
+    })
+    assert {served, body, "hooked_2_video_clip_1.mp4"} <= deps.keys()

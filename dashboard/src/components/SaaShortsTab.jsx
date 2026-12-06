@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Globe, Sparkles, Download, Copy, Check, ChevronRight, ChevronLeft, Loader2, AlertCircle, Volume2, User, Film, Terminal, ChevronDown, RefreshCw, Share2, Calendar, Upload } from 'lucide-react';
 import { getApiUrl } from '../config';
-import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
+import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
 import { SOCIAL_PLATFORMS, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
 import StepIndicator from './ui/StepIndicator';
 import SegmentedControl from './ui/SegmentedControl';
@@ -82,6 +82,15 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
   const [actorGallery, setActorGallery] = useState([]);
   const [loadingGallery, setLoadingGallery] = useState(false);
   const [uploadedActorPreview, setUploadedActorPreview] = useState(null); // {localPreview, serverUrl}
+  const [actorUploadError, setActorUploadError] = useState('');
+  const actorUpload = useRef(null);
+
+  useEffect(() => () => {
+    if (actorUpload.current) {
+      actorUpload.current.controller.abort();
+      URL.revokeObjectURL(actorUpload.current.url);
+    }
+  }, []);
 
   // Step 3: Generate
   const [generating, setGenerating] = useState(false);
@@ -148,41 +157,68 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [actorGender, language]);
 
-  // Poll generation status
+  // Poll generation status. One request at a time (a chained timeout, not an
+  // interval that could stack slow requests), backing off while the server is
+  // unreachable or erroring, and ending on an answer that will never change
+  // (gone, or no longer yours): those used to be ignored, leaving the screen on
+  // "processing" for good.
   useEffect(() => {
-    let interval;
-    if (jobId && genStatus === 'processing') {
-      interval = setInterval(async () => {
-        try {
-          const res = await apiFetch(`/api/saasshorts/status/${jobId}`);
-          if (res.status === 404) {
-            // Job lost (server restart) — treat as failed so Retry appears
-            setGenStatus('failed');
-            setGenerating(false);
-            setGenLogs((prev) => [...prev, 'Job lost after server restart. Click Retry to resume from cached assets.']);
-            clearInterval(interval);
-            return;
-          }
-          if (!res.ok) return;
+    if (!jobId || genStatus !== 'processing') return undefined;
+    let stopped = false;
+    let timer;
+    let delay = 2000;
+    const fail = (message) => {
+      stopped = true;
+      setGenStatus('failed');
+      setGenerating(false);
+      setGenLogs((prev) => [...prev, message]);
+    };
+    const tick = async () => {
+      try {
+        const res = await apiFetch(`/api/saasshorts/status/${jobId}`);
+        if (stopped) return;
+        if (res.status === 404 || res.status === 410) {
+          fail('Job lost after server restart. Click Retry to resume from cached assets.');
+          return;
+        }
+        if (res.status === 401 || res.status === 403) {
+          fail('This job is no longer available to this session. Sign in again, then Retry.');
+          return;
+        }
+        if (!res.ok) {
+          delay = Math.min(delay * 2, 30000);
+        } else {
+          delay = 2000;
           const data = await res.json();
+          if (stopped) return;
           if (data.logs) setGenLogs(data.logs);
           if (data.status === 'completed') {
+            stopped = true;
             setGenStatus('completed');
             setGenResult(data.result);
             setGenerating(false);
             setStep(4);
-            clearInterval(interval);
-          } else if (data.status === 'failed') {
+            return;
+          }
+          if (data.status === 'failed') {
+            stopped = true;
             setGenStatus('failed');
             setGenerating(false);
-            clearInterval(interval);
+            return;
           }
-        } catch (e) {
-          console.error('Poll error:', e);
         }
-      }, 2000);
-    }
-    return () => clearInterval(interval);
+      } catch (e) {
+        if (stopped) return;
+        delay = Math.min(delay * 2, 30000);
+        console.error('Poll error:', e);
+      }
+      if (!stopped) timer = setTimeout(tick, delay);
+    };
+    timer = setTimeout(tick, delay);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [jobId, genStatus]);
 
   const fetchVoices = async () => {
@@ -289,7 +325,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         scriptToSend.full_narration = editedNarration;
       }
 
-      const res = await apiFetch('/api/saasshorts/generate', {
+      const data = await apiJson('/api/saasshorts/generate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -306,18 +342,45 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         }),
       });
 
-      if (!res.ok) {
-        let msg = 'Generation failed';
-        try { const err = await res.json(); msg = err.detail || msg; } catch { msg = await res.text() || msg; }
-        throw new Error(msg);
-      }
-
-      const data = await res.json();
       setJobId(data.job_id);
     } catch (e) {
       setGenStatus('failed');
-      setGenLogs((prev) => [...prev, `Error: ${e.message}`]);
+      setGenLogs((prev) => [...prev, `Error: ${e.detail || e.message}`]);
       setGenerating(false);
+    }
+  };
+
+  const handleActorUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    event.target.value = '';
+    if (actorUpload.current) {
+      actorUpload.current.controller.abort();
+      URL.revokeObjectURL(actorUpload.current.url);
+    }
+    const controller = new AbortController();
+    const localPreview = URL.createObjectURL(file);
+    actorUpload.current = { controller, url: localPreview };
+    setUploadedActorPreview({ localPreview, serverUrl: null });
+    setActorUploadError('');
+    setSelectedActor(null);
+
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const data = await apiJson('/api/saasshorts/actor-upload', {
+        method: 'POST', body, signal: controller.signal,
+      });
+      if (!data.url) throw new Error('The actor photo is unavailable.');
+      if (controller.signal.aborted) return;
+      setUploadedActorPreview({ localPreview, serverUrl: data.url });
+      setSelectedActor(current => current ?? data.url);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      URL.revokeObjectURL(localPreview);
+      actorUpload.current = null;
+      setUploadedActorPreview(null);
+      setActorUploadError(error.detail || 'Could not upload the actor photo. Choose the photo to retry.');
     }
   };
 
@@ -946,48 +1009,25 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                         type="file"
                         accept="image/*"
                         className="hidden"
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          // Show instant preview
-                          const localPreview = URL.createObjectURL(file);
-                          setUploadedActorPreview({ localPreview, serverUrl: null });
-                          setSelectedActor(null);
-
-                          const formData = new FormData();
-                          formData.append('file', file);
-                          try {
-                            const res = await apiFetch('/api/saasshorts/actor-upload', {
-                              method: 'POST',
-                              body: formData,
-                            });
-                            if (res.ok) {
-                              const data = await res.json();
-                              if (data.url) {
-                                setUploadedActorPreview({ localPreview, serverUrl: data.url });
-                                setSelectedActor(data.url);
-                              }
-                            }
-                          } catch (err) { console.error('Upload failed:', err); }
-                          e.target.value = '';
-                        }}
+                        onChange={handleActorUpload}
                       />
                     </label>
                     {uploadedActorPreview && (
                       <button
+                        disabled={!uploadedActorPreview.serverUrl}
                         onClick={() => {
                           if (uploadedActorPreview.serverUrl) {
                             setSelectedActor(uploadedActorPreview.serverUrl);
                           }
                         }}
                         className={`relative w-16 h-20 rounded-input overflow-hidden border-2 transition-colors duration-200 flex-shrink-0 ${
-                          selectedActor === uploadedActorPreview.serverUrl
+                          uploadedActorPreview.serverUrl && selectedActor === uploadedActorPreview.serverUrl
                             ? 'border-brass'
                             : 'border-rule hover:border-rule2'
                         }`}
                       >
                         <img src={uploadedActorPreview.localPreview} alt="Uploaded" className="w-full h-full object-cover" />
-                        {selectedActor === uploadedActorPreview.serverUrl && (
+                        {uploadedActorPreview.serverUrl && selectedActor === uploadedActorPreview.serverUrl && (
                           <div className="absolute top-1 right-1 w-4 h-4 bg-brass rounded-full flex items-center justify-center">
                             <Check size={8} className="text-brassink" />
                           </div>
@@ -1000,6 +1040,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                       </button>
                     )}
                   </div>
+                  {actorUploadError && <p role="alert" className="text-xs text-danger mt-2">{actorUploadError}</p>}
                 </div>
 
                 {/* Generate New Actors */}

@@ -221,24 +221,6 @@ class TestArchiveTwins:
             "hooked_2_t_clip_1.mp4"]
         assert videos._twins_to_archive("t_clip_1.mp4", "t", 0) == []
 
-    def test_superseded_never_touches_master_or_original(self):
-        videos = pytest.importorskip("cloud.videos")
-        # An edit on a free job: the previous marked file and its clean twin go.
-        assert videos._superseded_names(
-            "wm_subtitled_1_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == [
-            "wm_subtitled_1_t_clip_1.mp4", "subtitled_1_t_clip_1.mp4"]
-        # Back to the canonical (captions removed): the canonical survives.
-        assert videos._superseded_names(
-            "wm_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == ["wm_t_clip_1.mp4"]
-        # The pristine original (and its twin) survive too.
-        assert videos._superseded_names(
-            "wm_subtitled_0_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == []
-        assert videos._superseded_names(None, None, "x.mp4", "t", 0) == []
-
-
 class TestUnmarkedState:
     def test_replaces_marked_names_and_reports_changes(self):
         videos = pytest.importorskip("cloud.videos")

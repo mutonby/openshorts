@@ -233,7 +233,7 @@ export default function PricingSection({ onRequireLogin }) {
             <Repeat size={18} className="text-ok shrink-0 mt-0.5" />
             <p className="leading-relaxed"><b className="text-ink">Autopilot.</b> Connect your YouTube channel and every new video is clipped on
               its own; the best clips are scheduled to your socials, one a day, at the hour you pick. You upload as usual,
-              the shorts come out by themselves. <a href="/auto-clip" className="underline underline-offset-2 hover:text-ink" target="_blank" rel="noopener">How it works</a>.</p>
+              the shorts come out by themselves. <a href="/platforms/youtube#autopilot" className="underline underline-offset-2 hover:text-ink" target="_blank" rel="noopener">How it works</a>.</p>
           </div>
         </div>
         <p className="text-xs text-muted mt-4 pt-3 border-t border-rule">
