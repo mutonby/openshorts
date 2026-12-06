@@ -189,11 +189,11 @@ _DETECTOR_LOCK = threading.Lock()
 def _detector():
     global _DETECTOR
     if _DETECTOR is None:
-        import mediapipe as mp
-        # model_selection=1: the full-range model, so the small faces of a
-        # GENERAL (blurred-backdrop) layout are found too.
-        _DETECTOR = mp.solutions.face_detection.FaceDetection(
-            model_selection=1, min_detection_confidence=0.5)
+        import mediapipe_tasks
+        # Full-range BlazeFace, so the small faces of a GENERAL (blurred-backdrop)
+        # layout are found too.
+        _DETECTOR = mediapipe_tasks.create_face_detector(
+            min_detection_confidence=0.5, lazy=False)
     return _DETECTOR
 
 
