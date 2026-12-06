@@ -6218,6 +6218,7 @@ def _reject_short_source(duration: float):
 LAYOUT_ENV = {
     "split": "SPLIT_LAYOUT",          # two speakers stacked
     "screencast": "SCREENCAST_LAYOUT",  # slides/screen share over the speaker
+    "inset": "CAMERA_INSET",          # gameplay / screen with a corner webcam
     "speaker_cut": "SPEAKER_CUT",     # hard cuts to whoever is talking
     "punch_in": "PUNCH_IN",           # small push on the clip's beats
 }
