@@ -549,6 +549,7 @@ def test_repair_failure_keeps_parakeet_text(monkeypatch):
 
 # --- 18-nov-2026: two long videos jammed both host slots for an hour ---------
 
+@pytest.mark.skipif(not _HAS_FLOCK, reason="requires fcntl file locking (Linux only)")
 class TestLongMediaSlots:
     def test_long_media_never_takes_the_last_slot(self, tmp_path):
         long_a = tb.host_asr_slot(slots=2, lock_dir=str(tmp_path), poll=0.01,
