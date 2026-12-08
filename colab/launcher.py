@@ -34,6 +34,7 @@ VENV = HOME / "venv"
 CACHE = HOME / "cache"
 RUNS = Path(os.environ.get("OPENSHORTS_COLAB_RUNS", "/content/openshorts-clips"))
 LOG = HOME / "server.log"
+PID = HOME / "server.pid"
 PORT = int(os.environ.get("OPENSHORTS_COLAB_PORT", "8000"))
 DRIVE_ROOT = Path("/content/drive")
 
@@ -55,6 +56,7 @@ YTDLP_FLOOR = "2026.11.23"
 BGUTIL_REPO = "https://github.com/Brainicism/bgutil-ytdlp-pot-provider"
 BGUTIL_TAG = "2.0.2"
 NODE_WHEEL = "nodejs-wheel==24.19.0"
+BGUTIL_SCRIPT = HOME / "bgutil" / "server" / "build" / "generate_once.js"
 APT_PACKAGES = ["ffmpeg", "fontconfig", "fonts-liberation", "fonts-noto-core",
                 "fonts-noto-color-emoji", "libgles2", "libegl1"]
 SECRET_NAMES = ("GEMINI_API_KEY", "YOUTUBE_COOKIES", "UPLOAD_POST_API_KEY",
@@ -296,7 +298,7 @@ def _models():
 
 
 def _bgutil(node_dir):
-    script = HOME / "bgutil" / "server" / "build" / "generate_once.js"
+    script = BGUTIL_SCRIPT
     if script.exists():
         return script
     target = HOME / "bgutil"
@@ -379,7 +381,9 @@ def _env():
     cuda = []
     if _settings.get("_gpu", has_gpu()):
         cuda = nvidia_library_dirs(_site_dirs(_venv_python()))
-    return server_env(os.environ, _settings, cuda_dirs=cuda, bgutil_script=_settings.get("_bgutil"))
+    bgutil = _settings.get("_bgutil") or BGUTIL_SCRIPT
+    return server_env(os.environ, _settings, cuda_dirs=cuda,
+                      bgutil_script=bgutil if Path(bgutil).exists() else None)
 
 
 # --- the dashboard ----------------------------------------------------------
@@ -399,19 +403,34 @@ def proxy_url():
     return url.rstrip("/") + "/"
 
 
+def _running_pid():
+    """The API this module started, even from before a runtime restart (the
+    process outlives the kernel): its pid, or None."""
+    if _server and _server.poll() is None:
+        return _server.pid
+    try:
+        pid = int(PID.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
 def start(wait=180):
     """Start the API (it serves the dashboard too) in the background and show
-    the link. Jobs keep running while the Colab session lives."""
+    the link. Jobs keep running while the Colab session lives. Run it again to
+    get the link again: a running API is reused, not started twice."""
     global _server
-    if not (_server and _server.poll() is None):
+    if not _running_pid():
         if not _venv_python().exists():
-            raise RuntimeError("Run osc.setup() first.")
+            raise RuntimeError("Run the install cell (osc.setup()) first.")
         if not _settings.get("GEMINI_API_KEY"):
             _say("⚠️ No Gemini key yet (osc.configure()): the dashboard will ask for one.")
         HOME.mkdir(parents=True, exist_ok=True)
         log = open(LOG, "ab")
         _server = subprocess.Popen([str(_venv_python()), "serve.py"], cwd=REPO, env=_env(),
                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        PID.write_text(str(_server.pid))
         deadline = time.time() + wait
         while not _ready():
             if _server.poll() is not None:
@@ -419,6 +438,8 @@ def start(wait=180):
             if time.time() > deadline:
                 raise RuntimeError(f"The API did not answer in {wait} s:\n{logs(40, show=False)}")
             time.sleep(1)
+    elif not _ready(timeout=10):
+        raise RuntimeError(f"The API is running but not answering:\n{logs(40, show=False)}")
     _say(f"✅ API up on port {PORT} (log: {LOG})")
     if in_colab():
         from IPython.display import HTML, display
@@ -432,23 +453,35 @@ def start(wait=180):
 def logs(lines=60, show=True):
     text = "\n".join(LOG.read_text(errors="replace").splitlines()[-lines:]) if LOG.exists() else ""
     if show:
-        print(text)
+        print(text or "(no log yet: the dashboard has not been started)")
     return text
 
 
 def stop(timeout=60):
     """Stop the API. It lets running jobs drain first (up to ``timeout`` s)."""
     global _server
-    if not (_server and _server.poll() is None):
+    pid = _running_pid()
+    if not pid:
         _say("Not running.")
         return
-    os.killpg(_server.pid, signal.SIGTERM)
-    try:
-        _server.wait(timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(_server.pid, signal.SIGKILL)
+    os.killpg(pid, signal.SIGTERM)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _server and _server.pid == pid:
+            if _server.poll() is not None:
+                break
+        else:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+        time.sleep(0.5)
+    else:
+        os.killpg(pid, signal.SIGKILL)
+    if _server and _server.pid == pid:
         _server.wait()
     _server = None
+    PID.unlink(missing_ok=True)
     _say("Stopped.")
 
 
@@ -473,9 +506,9 @@ def run(source, output_format="auto", show=3, out_dir=None):
     no dashboard needed, and show the first ``show`` clips here. Returns
     [(clip path, title)]."""
     if not _venv_python().exists():
-        raise RuntimeError("Run osc.setup() first.")
+        raise RuntimeError("Run the install cell (osc.setup()) first.")
     if not _settings.get("GEMINI_API_KEY"):
-        raise RuntimeError("No Gemini key: run osc.configure() first.")
+        raise RuntimeError("No Gemini key: run the keys cell (osc.configure()) first.")
     is_link = str(source).startswith(("http://", "https://"))
     if not is_link and not Path(source).is_file():
         raise FileNotFoundError(source)
@@ -502,7 +535,14 @@ def run(source, output_format="auto", show=3, out_dir=None):
 
 def download(clips_dir=None):
     """Zip a run's clips and download the zip to this computer."""
-    src = Path(clips_dir) if clips_dir else max(RUNS.iterdir(), key=lambda p: p.stat().st_mtime)
+    if clips_dir:
+        src = Path(clips_dir)
+    else:
+        runs = [p for p in RUNS.iterdir() if p.is_dir()] if RUNS.exists() else []
+        if not runs:
+            _say("No clips yet: run the 'Clip a video' cell first.")
+            return None
+        src = max(runs, key=lambda p: p.stat().st_mtime)
     archive = shutil.make_archive(str(src), "zip", src, ".")
     if in_colab():
         from google.colab import files

@@ -114,3 +114,52 @@ def test_notebook_uses_the_launcher():
     called = set(re.findall(r"osc\.(\w+)\(", code))
     assert called <= {n for n in dir(launcher) if not n.startswith("_")}, called
     assert nb["metadata"]["accelerator"] == "GPU"
+
+
+def _code_cells():
+    nb = json.loads((ROOT / "colab" / "OpenShorts.ipynb").read_text())
+    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+def test_every_cell_after_the_first_imports_the_launcher_itself():
+    # After a runtime restart any cell can run on its own (cell 1 left a .pth).
+    first, *rest = _code_cells()
+    assert "openshorts_colab.pth" in first and 'os.symlink(os.path.join(REPO_DIR, "colab"), link)' in first
+    for cell in rest:
+        assert "import openshorts_colab.launcher as osc" in cell, cell[:60]
+
+
+def test_run_all_never_runs_a_placeholder_link():
+    clip_cell = next(c for c in _code_cells() if "osc.run(" in c)
+    assert 'SOURCE = ""' in clip_cell and "if source:" in clip_cell
+
+
+def test_badges_point_at_the_notebook():
+    url = "https://colab.research.google.com/github/PhatChungus/openshorts/blob/main/colab/OpenShorts.ipynb"
+    badge = f"[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({url})"
+    assert badge in (ROOT / "README.md").read_text()
+    assert badge in (ROOT / "colab" / "OpenShorts.ipynb").read_text()
+    assert url.endswith("/" + str((ROOT / "colab" / "OpenShorts.ipynb").relative_to(ROOT)))
+
+
+def test_download_without_runs_says_so(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(launcher, "RUNS", tmp_path / "none")
+    assert launcher.download() is None
+    assert "No clips yet" in capsys.readouterr().out
+
+
+def test_a_server_from_before_a_restart_is_found(monkeypatch, tmp_path):
+    import subprocess, sys
+    monkeypatch.setattr(launcher, "_server", None)
+    monkeypatch.setattr(launcher, "PID", tmp_path / "server.pid")
+    assert launcher._running_pid() is None
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        launcher.PID.write_text(str(proc.pid))
+        assert launcher._running_pid() == proc.pid
+        launcher.stop(timeout=5)
+        assert proc.wait(5) is not None and not launcher.PID.exists()
+    finally:
+        proc.kill()
+    launcher.PID.write_text("999999999")          # stale pid file
+    assert launcher._running_pid() is None
