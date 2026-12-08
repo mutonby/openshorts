@@ -27,7 +27,8 @@ import math
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-import mediapipe as mp
+import mediapipe  # noqa: F401  (fail at import, like before, when it is missing)
+import mediapipe_compat
 # import whisper (replaced by faster_whisper inside function)
 from google import genai
 from google.genai import types as genai_types
@@ -108,9 +109,10 @@ OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by pre
 model = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
 
 # --- MediaPipe Setup ---
-# Use standard Face Detection (BlazeFace) for speed
-mp_face_detection = mp.solutions.face_detection
-face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+# Use standard Face Detection (BlazeFace) for speed. mediapipe_compat serves
+# the legacy API where mediapipe has it, the Tasks API where it does not
+# (Python 3.13 builds, e.g. Google Colab).
+face_detection = mediapipe_compat.face_detection(model_selection=1, min_detection_confidence=0.5)
 
 # Consecutive detections a large target move must survive before the camera
 # follows it (see SmoothedCameraman.update_target). Env-overridable so the

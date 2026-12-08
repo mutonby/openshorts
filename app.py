@@ -6081,6 +6081,10 @@ async def get_config(response: Response):
         # Self-host only: tells the dashboard the Gemini key is optional
         # because the moment picker runs on an OpenAI-compatible server.
         "localLlm": None if BILLING_ENABLED else llm_backend.describe(),
+        # Self-host only: the server has GEMINI_API_KEY (a .env, Colab
+        # Secrets), so the dashboard need not ask for one. Never the key itself.
+        "serverGeminiKey": False if BILLING_ENABLED else bool(
+            (os.environ.get("GEMINI_API_KEY") or "").strip()),
     }
 
 async def _probe_youtube_quality(url: str) -> dict:
@@ -11937,3 +11941,25 @@ async def saasshorts_voices(
         ],
         "source": "defaults",
     }
+
+
+# Self-host on ONE port: DASHBOARD_DIR names a built dashboard (dashboard/dist,
+# `npm run build`) that the API serves at "/" itself, so the app and /api share
+# an origin. Google Colab needs this (its port proxy gives one URL per port,
+# and the dashboard calls /api on its own origin); docker-compose keeps the
+# separate Vite server. Mounted here, at the end of the module, so it answers
+# only what no route above does. Never in the Cloud edition, whose dashboard is
+# deployed on its own.
+def _dashboard_dir():
+    path = (os.environ.get("DASHBOARD_DIR") or "").strip()
+    if not path or BILLING_ENABLED:
+        return None
+    if not os.path.isfile(os.path.join(path, "index.html")):
+        print(f"⚠️ DASHBOARD_DIR has no index.html (run `npm run build` in dashboard/): {path}")
+        return None
+    return os.path.abspath(path)
+
+
+if _dashboard_dir():
+    app.mount("/", StaticFiles(directory=_dashboard_dir(), html=True), name="dashboard")
+    print(f"🖥️ Serving the dashboard from {_dashboard_dir()} at /")
