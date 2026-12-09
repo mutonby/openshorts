@@ -632,7 +632,7 @@ unsafe fn run(input: &str, plan: &Plan, output: &str) -> usize {
                     ff::av_frame_unref(frame);
                     continue;
                 }
-                t_raw - ss_clip
+                (t_raw - ss_clip).max(0.0)
             } else {
                 t_raw
             };
@@ -655,7 +655,7 @@ unsafe fn run(input: &str, plan: &Plan, output: &str) -> usize {
             if let Some(o) = &overlay {
                 blend(&cu, k_blend, out, o, ow, oh);
             }
-            let out_t = out_start[si] + (t - scene.ss);
+            let out_t = (out_start[si] + (t - scene.ss)).max(0.0);
             let mut pts = (out_t / enc_tbf).round() as i64;
             if pts <= last_pts {
                 pts = last_pts + 1;
