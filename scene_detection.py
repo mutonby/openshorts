@@ -39,14 +39,15 @@ _TN2_LOCK = threading.Lock()
 _tn2_model = None
 
 
-def detect_scenes(video_path):
+def detect_scenes(video_path, precomputed_frames=None, precomputed_fps=None):
     """Detect scenes. Returns (scene_list, fps) where scene_list is a list of
     (FrameTimecode, FrameTimecode) pairs — the same contract PySceneDetect's
     SceneManager.get_scene_list() has always given callers."""
     engine = os.environ.get("SCENE_ENGINE", "transnetv2").strip().lower()
     if engine != "pyscenedetect":
         try:
-            return _detect_transnetv2(video_path)
+            return _detect_transnetv2(video_path, precomputed_frames=precomputed_frames,
+                                      precomputed_fps=precomputed_fps)
         except Exception as e:
             print(f"   ⚠️ TransNetV2 scene detection failed "
                   f"({type(e).__name__}: {e}) — falling back to PySceneDetect")
@@ -76,6 +77,24 @@ def _get_tn2_model():
         model.eval()
         _tn2_model = model
     return _tn2_model
+
+
+def warm_model():
+    """Pre-load TransNetV2 and run a tiny dummy pass on CUDA so cuDNN kernel
+    selection finishes once before parallel clip workers contend on _TN2_LOCK."""
+    import torch
+    with _TN2_LOCK:
+        model = _get_tn2_model()
+        if getattr(model, "device", None) is not None and str(model.device).startswith("cuda"):
+            dummy = torch.zeros((100, _TN2_H, _TN2_W, 3), dtype=torch.uint8, device=model.device)
+            use_fp16 = os.environ.get("TRANSNETV2_FP16", "1").strip() != "0"
+            with torch.inference_mode():
+                if use_fp16:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        model.predict_frames(dummy, quiet=True)
+                else:
+                    model.predict_frames(dummy, quiet=True)
+            del dummy
 
 
 def _extract_frames_small(video_path):
@@ -111,14 +130,23 @@ def _predict(frames):
     """TransNetV2's per-frame shot-boundary probabilities for ``frames``."""
     import torch
     model = _get_tn2_model()
-    with _TN2_LOCK, torch.no_grad():
-        tensor = torch.from_numpy(np.ascontiguousarray(frames)).to(model.device)
-        single_frame_pred, _ = model.predict_frames(tensor, quiet=True)
-        single_frame_pred = single_frame_pred.cpu()
+    arr = np.array(frames, copy=True) if not frames.flags.writeable else np.ascontiguousarray(frames)
+    use_fp16 = (getattr(model, "device", None) is not None
+                and str(model.device).startswith("cuda")
+                and os.environ.get("TRANSNETV2_FP16", "1").strip() != "0")
+    with _TN2_LOCK, torch.inference_mode():
+        tensor = torch.from_numpy(arr).to(model.device)
+        if use_fp16:
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                single_frame_pred, _ = model.predict_frames(tensor, quiet=True)
+        else:
+            single_frame_pred, _ = model.predict_frames(tensor, quiet=True)
+        single_frame_pred = single_frame_pred.float().cpu()
         del tensor
-        # torch's caching allocator keeps the peak of this pass reserved for
-        # the rest of the process; eight jobs doing that filled a 20 GB card.
-        if torch.cuda.is_available():
+        # Only flush torch's caching allocator when its reserved pool grows
+        # large (e.g. a very long source); calling empty_cache() on every 30 s
+        # clip forces a full CUDA device synchronize across all worker threads.
+        if torch.cuda.is_available() and torch.cuda.memory_reserved() > 1_500_000_000:
             torch.cuda.empty_cache()
     return single_frame_pred.numpy().ravel()
 
@@ -234,13 +262,17 @@ def _prepared_for(video_path, n, fps):
     return probs[np.clip(idx, 0, len(probs) - 1)]
 
 
-def _detect_transnetv2(video_path):
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-
-    frames = _extract_frames_small(video_path)
+def _detect_transnetv2(video_path, precomputed_frames=None, precomputed_fps=None):
+    if precomputed_frames is not None and precomputed_fps:
+        frames = precomputed_frames
+        fps = float(precomputed_fps)
+        total_frames = len(frames)
+    else:
+        cap = cv2.VideoCapture(video_path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        frames = _extract_frames_small(video_path)
     model = _get_tn2_model()
     threshold = float(os.environ.get("TRANSNETV2_THRESHOLD", "0.5"))
 

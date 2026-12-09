@@ -278,6 +278,40 @@ def whisper_cpu_threads():
     return n if n > 0 else max(1, min(8, os.cpu_count() or 1))
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _hf_offline():
+    """Temporarily force HuggingFace Hub offline mode (env + cached constant).
+
+    huggingface_hub evaluates ``HF_HUB_OFFLINE`` into ``constants.HF_HUB_OFFLINE``
+    at import time, so setting only ``os.environ`` after an earlier import has
+    no effect. Patching both avoids per-file ETag round-trips on cached models
+    without changing any model constructor signature.
+    """
+    prev_env = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    hfc = sys.modules.get("huggingface_hub.constants")
+    if hfc is None:
+        try:
+            import huggingface_hub.constants as hfc
+        except Exception:
+            hfc = None
+    prev_const = getattr(hfc, "HF_HUB_OFFLINE", None) if hfc is not None else None
+    if hfc is not None:
+        hfc.HF_HUB_OFFLINE = True
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_env
+        if hfc is not None and prev_const is not None:
+            hfc.HF_HUB_OFFLINE = prev_const
+
+
 def _get_whisper_model():
     """Process-wide WhisperModel singleton, rebuilt if the env config changes.
 
@@ -294,8 +328,13 @@ def _get_whisper_model():
         if _whisper_model is None or _whisper_key != key:
             from faster_whisper import WhisperModel
             kwargs = {"cpu_threads": whisper_cpu_threads()} if key[1] == "cpu" else {}
-            _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
-                                          **kwargs)
+            try:
+                with _hf_offline():
+                    _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
+                                                  **kwargs)
+            except Exception:
+                _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
+                                              **kwargs)
             _whisper_key = key
     return _whisper_model, cfg["device"]
 
@@ -535,12 +574,20 @@ def _load_parakeet(onnx_asr):
     fresh cache while an old one still works. Same files from a plain
     directory load fine, so that is the fallback."""
     kwargs = dict(providers=parakeet_providers(), sess_options=parakeet_session_options())
+
+    def _try_load():
+        try:
+            return onnx_asr.load_model(PARAKEET_MODEL_ID, **kwargs)
+        except Exception as e:
+            if "External data path" not in str(e):
+                raise
+        return onnx_asr.load_model(PARAKEET_MODEL_ID, _plain_parakeet_dir(), **kwargs)
+
     try:
-        return onnx_asr.load_model(PARAKEET_MODEL_ID, **kwargs)
-    except Exception as e:
-        if "External data path" not in str(e):
-            raise
-    return onnx_asr.load_model(PARAKEET_MODEL_ID, _plain_parakeet_dir(), **kwargs)
+        with _hf_offline():
+            return _try_load()
+    except Exception:
+        return _try_load()
 
 
 def _get_parakeet_model():
@@ -549,7 +596,11 @@ def _get_parakeet_model():
         if _parakeet_model is None:
             import onnx_asr
             model = _load_parakeet(onnx_asr)
-            vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
+            try:
+                with _hf_offline():
+                    vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
+            except Exception:
+                vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
             _parakeet_model = model.with_vad(
                 vad, batch_size=PARAKEET_VAD_BATCH).with_timestamps()
             PARAKEET_DEVICE = onnxruntime_device()
@@ -790,19 +841,40 @@ def language_outside_parakeet(wav_path):
 
 
 def _transcribe_with_parakeet(media_path):
-    wav_path = _extract_wav(media_path)
+    # When the language probe is off and Parakeet isn't loaded yet, overlap
+    # ffmpeg WAV extraction with ONNX/CUDA model loading so extraction is free.
+    overlap_load = (_parakeet_model is None and not language_probe_enabled())
+    wav_holder = [None, None]  # [path, exc]
+    wav_thread = None
+    if overlap_load:
+        def _bg_wav():
+            try:
+                wav_holder[0] = _extract_wav(media_path)
+            except BaseException as exc:
+                wav_holder[1] = exc
+        wav_thread = threading.Thread(target=_bg_wav, daemon=True)
+        wav_thread.start()
+        wav_path = None
+    else:
+        wav_path = _extract_wav(media_path)
     try:
-        # 16kHz mono s16le wav -> 32000 bytes per second of audio.
-        try:
-            duration = os.path.getsize(wav_path) / 32000.0
-        except OSError:
-            duration = 0.0
-        outside = language_outside_parakeet(wav_path)
-        if outside:
-            raise ParakeetSkipped(
-                f"spoken language '{outside[0]}' ({outside[1]:.2f}) is not one of parakeet's")
+        if not overlap_load:
+            outside = language_outside_parakeet(wav_path)
+            if outside:
+                raise ParakeetSkipped(
+                    f"spoken language '{outside[0]}' ({outside[1]:.2f}) is not one of parakeet's")
         with _ASR_GATE:
             model = _get_parakeet_model()  # inside the gate: see release_models
+            if wav_thread is not None:
+                wav_thread.join()
+                if wav_holder[1] is not None:
+                    raise wav_holder[1]
+                wav_path = wav_holder[0]
+            # 16kHz mono s16le wav -> 32000 bytes per second of audio.
+            try:
+                duration = os.path.getsize(wav_path) / 32000.0
+            except OSError:
+                duration = 0.0
             progress = _TranscribeProgress(duration)
             results = []
             for seg in model.recognize(wav_path):
@@ -818,10 +890,14 @@ def _transcribe_with_parakeet(media_path):
         _repair_script_drift(transcript, wav_path)
         return transcript
     finally:
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+        if wav_thread is not None and wav_thread.is_alive():
+            wav_thread.join(timeout=5.0)
+            wav_path = wav_path or wav_holder[0]
+        if wav_path:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
 
 
 def _parakeet_transcript(results):

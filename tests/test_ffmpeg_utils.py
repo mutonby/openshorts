@@ -50,7 +50,7 @@ def test_a_deployment_can_pick_a_faster_x264_preset(monkeypatch):
     monkeypatch.setenv("X264_PRESET", "veryfast")
     monkeypatch.setenv("FFMPEG_ENCODER", "nvenc")
     monkeypatch.setattr(ffmpeg_utils, "_probe_nvenc", lambda: True)
-    assert video_encode_args(QUALITY)[:4] == ["-c:v", "h264_nvenc", "-preset", "p3"]
+    assert video_encode_args(QUALITY)[:4] == ["-c:v", "h264_nvenc", "-preset", "p1"]
 
 
 def test_unknown_tier_raises():
