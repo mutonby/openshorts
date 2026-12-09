@@ -178,6 +178,22 @@ def test_a_window_is_the_source_at_the_same_time(tmp_path):
     part, out = tmp_path / "part.mp4", tmp_path / (ls.WINDOW_PREFIX + "0.mp4")
     s0, s1, _n = ls.fetch_window_video(get, 13.0, 21.0, str(part))
     assert s0 <= 13.0 and s1 >= 21.0 and (s0, s1) == (12.0, 22.0)
+    # Reusing a pre-fetched sidx index produces byte-identical window output
+    # with zero extra header reads.
+    calls = []
+    def counted_get(a, b):
+        calls.append((a, b))
+        return blob[a:b + 1]
+    init_bytes, segs, head_n = ls.fetch_sidx_index(counted_get)
+    assert head_n > 0 and len(calls) >= 1
+    header_calls = len(calls)
+    part2 = tmp_path / "part2.mp4"
+    s0_b, s1_b, n_b = ls.fetch_window_video(counted_get, 13.0, 21.0, str(part2),
+                                            index=(init_bytes, segs))
+    assert (s0_b, s1_b) == (s0, s1)
+    assert part2.read_bytes() == part.read_bytes()
+    assert len(calls) == header_calls + 1 and calls[-1][0] > 0
+    assert n_b == calls[-1][1] - calls[-1][0] + 1
     ls.mux_window(str(part), str(light), s0, s1, str(out))
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time,width",

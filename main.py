@@ -1380,12 +1380,19 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                         return resp.read()
 
                 segments = None
+                sidx_index = None
                 if hls:
                     playlist = _get_whole(fmt["url"])
                     total += len(playlist)
                     segments = light_source.parse_m3u8(
                         playlist.decode("utf-8", "replace"), fmt["url"])
-                for k, (s, e) in enumerate(spans):
+                else:
+                    init_bytes, dash_segs, head_n = light_source.fetch_sidx_index(_get)
+                    total += head_n
+                    sidx_index = (init_bytes, dash_segs)
+
+                def _fetch_one(item):
+                    k, (s, e) = item
                     part = os.path.join(output_dir, f".light-part-{k}.{'ts' if hls else 'mp4'}")
                     out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
                     try:
@@ -1394,14 +1401,41 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                                 _get_whole, segments, s + offset, e + offset, part)
                         else:
                             s0, s1, n = light_source.fetch_window_video(
-                                _get, s + offset, e + offset, part)
-                        total += n
+                                _get, s + offset, e + offset, part, index=sidx_index)
                         s0, s1 = s0 - offset, s1 - offset
                         light_source.mux_window(part, light_copy, s0, s1, out)
                     finally:
                         with contextlib.suppress(OSError):
                             os.remove(part)
-                    fetched.append({"file": out, "start": s0, "end": s1, "bytes": n})
+                    return k, {"file": out, "start": s0, "end": s1, "bytes": n}
+
+                try:
+                    win_workers = max(1, int(os.environ.get("LIGHT_WINDOW_WORKERS", "6") or 6))
+                except ValueError:
+                    win_workers = 6
+                items = list(enumerate(spans))
+                if win_workers > 1 and len(items) > 1:
+                    results = [None] * len(items)
+                    with ThreadPoolExecutor(max_workers=min(win_workers, len(items))) as ex:
+                        futs = [ex.submit(_fetch_one, it) for it in items]
+                        first_err = None
+                        for fut in futs:
+                            try:
+                                k, entry = fut.result()
+                                results[k] = entry
+                                fetched.append(entry)
+                                total += entry["bytes"]
+                            except Exception as exc:
+                                if first_err is None:
+                                    first_err = exc
+                        if first_err is not None:
+                            raise first_err
+                    fetched = [r for r in results if r is not None]
+                else:
+                    for it in items:
+                        _k, entry = _fetch_one(it)
+                        total += entry["bytes"]
+                        fetched.append(entry)
         ok = True
     except Exception as e:
         err = f"{type(e).__name__}: {str(e)[:200]}"
@@ -3250,10 +3284,30 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                 video_duration=video_duration, language=language,
                 windows_json=json.dumps(_payload(ws), ensure_ascii=False))
 
-        for batch in score_batches(windows, SCORE_BATCH):
-            scored.extend(_run_stage_split(
-                client, model_name, batch, _score_prompt,
-                gemini_worker.ScoreResponse, "windows", costs, "score"))
+        try:
+            llm_workers = max(1, int(os.environ.get(
+                "LLM_CONCURRENCY", "2" if llm_backend.active() else "6") or 1))
+        except ValueError:
+            llm_workers = 2 if llm_backend.active() else 6
+
+        batches = list(score_batches(windows, SCORE_BATCH))
+        if llm_workers > 1 and len(batches) > 1:
+            def _run_score_batch(batch):
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", local_costs, "score")
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(batches))) as ex:
+                for res, local_costs in ex.map(_run_score_batch, batches):
+                    scored.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for batch in batches:
+                scored.extend(_run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", costs, "score"))
 
         # Shortlist the top windows; scale with duration so long videos surface
         # more candidates without exploding the detail call.
@@ -3293,10 +3347,26 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             return build
 
         shorts = []
-        for group, (lo, hi) in zip(groups, bands):
-            shorts.extend(_run_stage_split(client, model_name, group,
-                                           _detail_prompt_for(lo, hi),
-                                           gemini_worker.DetailResponse, "shorts", costs, "detail"))
+        detail_jobs = list(zip(groups, bands))
+        if llm_workers > 1 and len(detail_jobs) > 1:
+            def _run_detail_group(item):
+                group, (lo, hi) = item
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, group,
+                    _detail_prompt_for(lo, hi),
+                    gemini_worker.DetailResponse, "shorts", local_costs, "detail")
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(detail_jobs))) as ex:
+                for res, local_costs in ex.map(_run_detail_group, detail_jobs):
+                    shorts.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for group, (lo, hi) in detail_jobs:
+                shorts.extend(_run_stage_split(client, model_name, group,
+                                               _detail_prompt_for(lo, hi),
+                                               gemini_worker.DetailResponse, "shorts", costs, "detail"))
         if len(groups) > 1:
             shorts.sort(key=lambda s: float(s.get("start") or 0))
 

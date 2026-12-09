@@ -3388,16 +3388,16 @@ def _light_partial_ok(partial) -> bool:
 
 
 def _apply_light_source(env, free, partial, url=None):
-    """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
-    too, while the light copy of the whole video is the cheaper fetch
-    (``_light_partial_ok``); and only a YouTube link: an upload
-    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
-    as a remote worker's light job (it would wait for windows nobody sends).
-    A remote worker is sent the light copy only if it asks for windows
-    (``_remote_light_source``)."""
-    if (free and _light_partial_ok(partial) and _light_source_link(url)
-            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
+    """Download a light copy and fetch only the clips' windows in full quality
+    (light_source.py) for eligible YouTube links: free jobs when
+    ``FREE_LIGHT_SOURCE=1`` and paid jobs when ``PAID_LIGHT_SOURCE=1``.
+    Partial jobs also qualify while the light copy of the whole video is the
+    cheaper fetch (``_light_partial_ok``). Uploads never run light (no windows
+    to fetch). A remote worker is sent the light copy only if it asks for
+    windows (``_remote_light_source``)."""
+    want_free = free and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"
+    want_paid = (not free) and os.environ.get("PAID_LIGHT_SOURCE", "").strip() == "1"
+    if (want_free or want_paid) and _light_partial_ok(partial) and _light_source_link(url):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)

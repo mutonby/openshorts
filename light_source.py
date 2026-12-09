@@ -189,10 +189,13 @@ class WindowFetchError(RuntimeError):
     pass
 
 
-def fetch_window_video(get, start, end, out_path):
-    """Write the init segment and the media segments covering [start, end]
-    to ``out_path``. ``get(first_byte, last_byte) -> bytes`` reads a byte range
-    of the stream. Returns ``(seg_start, seg_end, bytes_read)``."""
+def fetch_sidx_index(get):
+    """Fetch and parse the DASH init segment + sidx segment table ONCE.
+
+    Returns ``(init_bytes, segments, bytes_read)`` so multiple clip windows on
+    the same stream can download their byte ranges in parallel without
+    re-fetching the MP4 header per window.
+    """
     head = get(0, HEAD_BYTES - 1)
     parsed = parse_sidx(head)
     want = HEAD_BYTES
@@ -205,13 +208,26 @@ def fetch_window_video(get, start, end, out_path):
     init_len, segments = parsed
     if not segments:
         raise WindowFetchError("the segment index is empty or nested")
+    return head[:init_len], segments, len(head)
+
+
+def fetch_window_video(get, start, end, out_path, index=None):
+    """Write the init segment and the media segments covering [start, end]
+    to ``out_path``. ``get(first_byte, last_byte) -> bytes`` reads a byte range
+    of the stream. Pass ``index=(init_bytes, segments)`` from
+    ``fetch_sidx_index`` to avoid re-reading the MP4 header per window.
+    Returns ``(seg_start, seg_end, bytes_read)``."""
+    if index is not None:
+        init_bytes, segments = index
+        read = 0
+    else:
+        init_bytes, segments, read = fetch_sidx_index(get)
     sel = segments_for(segments, start, end)
     if not sel:
         raise WindowFetchError("no segment covers the window")
     first, last = sel[0][2], sel[-1][3]
-    read = len(head)
     with open(out_path, "wb") as f:
-        f.write(head[:init_len])
+        f.write(init_bytes)
         cur = first
         while cur <= last:
             stop = min(cur + CHUNK_BYTES - 1, last)

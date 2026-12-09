@@ -419,6 +419,14 @@ def test_only_a_free_youtube_link_runs_light(monkeypatch):
     assert not light(url="https://www.twitch.tv/videos/1")
     assert not light(url="https://notyoutube.com/watch?v=x")
     assert not light(free=False)
+    # Paid YouTube jobs also run light when PAID_LIGHT_SOURCE=1, respecting the
+    # same URL and partial-ratio guards.
+    monkeypatch.setenv("PAID_LIGHT_SOURCE", "1")
+    assert light(free=False)
+    assert not light(free=False, url=None)
+    assert not light(free=False, url="https://www.twitch.tv/videos/1")
+    monkeypatch.delenv("PAID_LIGHT_SOURCE")
+    assert not light(free=False)
     # A partial job, while the light copy of the whole video is the cheaper
     # fetch: up to 5 times the minutes read up to the stretch's end.
     monkeypatch.setattr(app_module, "LIGHT_PARTIAL_MAX_RATIO", 5.0)
