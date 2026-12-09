@@ -208,7 +208,11 @@ unsafe fn run_batch(batch: &BatchSpec) -> usize {
     }
     let tb = (*st).time_base;
     let tbf = tb.num as f64 / tb.den as f64;
-    let fr = ff::av_guess_frame_rate(ictx, st, null_mut());
+    let fr = if (*st).avg_frame_rate.num > 0 && (*st).avg_frame_rate.den > 0 {
+        (*st).avg_frame_rate
+    } else {
+        ff::av_guess_frame_rate(ictx, st, null_mut())
+    };
     let src_fps = if fr.num > 0 && fr.den > 0 {
         fr.num as f64 / fr.den as f64
     } else {
