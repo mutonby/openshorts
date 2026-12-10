@@ -48,7 +48,7 @@ jobs:
           sqlalchemy greenlet numpy opencv-python-headless python-dotenv
           google-genai fastapi boto3 PyJWT email-validator python-multipart asyncpg
       - name: Run tests
-        run: pytest tests/ -v -n auto
+        run: pytest tests/ -v -n 2 --dist loadfile
 
   frontend-build:
     runs-on: ubuntu-latest
