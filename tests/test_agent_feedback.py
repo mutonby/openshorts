@@ -29,6 +29,12 @@ FAKE_OSK = "osk_" + "EXAMPLE" * 5
 FAKE_STRIPE = "sk_" + "live_" + "EXAMPLE0" * 3
 FAKE_WEBHOOK = "whsec" + "_" + "EXAMPLE0" * 2
 FAKE_JWT = ".".join(("eyJ" + "a" * 12, "b" * 14, "c" * 14))
+# Other providers' keys a user may have handed their agent.
+FAKE_MODEL_KEY = "sk" + "-proj-" + "Ab12" * 8
+FAKE_GOOGLE_KEY = "AI" + "za" + "Sy" + "B1c2" * 8
+FAKE_GITHUB = "gh" + "p_" + "aB3d" * 9
+FAKE_AWS = "AK" + "IA" + "ABCD1234" * 2
+FAKE_SLACK = "xo" + "xb-" + "1234567890-" + "abcdEFGH" * 3
 
 
 # --------------------------------------------------------------------------- #
@@ -41,6 +47,13 @@ class TestScrub:
         (FAKE_STRIPE, "[token]"),
         (FAKE_WEBHOOK, "[token]"),
         (FAKE_JWT, "[token]"),
+        (FAKE_MODEL_KEY, "[token]"),
+        (FAKE_GOOGLE_KEY, "[token]"),
+        (FAKE_GITHUB, "[token]"),
+        (FAKE_AWS, "[token]"),
+        (FAKE_SLACK, "[token]"),
+        ("ab12" * 16, "[token]"),                      # a hash or a signature
+        ("Zx9" * 14, "[token]"),                       # any long run of letters and digits
     ])
     def test_sensitive_values_are_replaced(self, secret, placeholder):
         out, removed = agent_feedback.scrub(f"The call failed with {secret} and then again.")
@@ -61,6 +74,41 @@ class TestScrub:
                        "source https://www.youtube.com/watch?[query]")
         assert removed == 2
 
+    @pytest.mark.parametrize("text,expected", [
+        ("login failed with password: hunter2Secret! then 401",
+         "login failed with password: [secret] then 401"),
+        ("sent api_key=z9y8x7w6v5u4 and got 403", "sent api_key=[secret] and got 403"),
+        ('args {"webhook_secret": "mysharedsecret123", "captions": true}',
+         'args {"webhook_secret": "[secret]", "captions": true}'),
+        ('called with webhook_secret "mysharedsecret123" twice',
+         'called with webhook_secret "[secret]" twice'),
+        ("header X-Api-Key: abcdef123456 was refused", "header X-Api-Key: [secret] was refused"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA== gave 401", "Authorization: Basic [token] gave 401"),
+        ("callback https://x.test/cb#access_token=tok3ntok3n failed",
+         "callback https://x.test/cb#[fragment] failed"),
+    ])
+    def test_named_secrets_and_link_fragments(self, text, expected):
+        assert agent_feedback.scrub(text) == (expected, 1)
+
+    @pytest.mark.parametrize("text", [
+        "the token expired and the secret was rejected, password reset needed",
+        "token: null, secret: none, max_tokens: 4096",
+        "test_paid_owner_gets_clean_clips_in_webhook_and_no_marker failed",   # long, no digits
+        "job 3f2b1c9a-8d7e-4f60-9a1b-0c2d3e4f5a6b clip_index 12 duration 5400 seconds",
+    ])
+    def test_ordinary_words_are_left_alone(self, text):
+        assert agent_feedback.scrub(text) == (text, 0)
+
+    def test_scrubbing_the_longest_report_is_fast(self):
+        import time
+        worst = ["a" * 2000, "a." * 1000, "@" * 2000, "a@" + "a." * 999, "https://" + "a" * 1992,
+                 "eyJ" + "aaaaaa." * 285, "x@" * 1000, "sk_" * 666, "a_" * 1000, "secret=" * 285,
+                 "1a" * 1000, ("a1.-_@" * 334)[:2000]]
+        start = time.perf_counter()
+        for text in worst:
+            agent_feedback.scrub(text)
+        assert time.perf_counter() - start < 1.0
+
     def test_what_a_report_needs_survives(self):
         text = ("recut_clip on job 3f2b1c9a-8d7e-4f60-9a1b-0c2d3e4f5a6b clip_index 2 returned "
                 "http_status 409 'segments outside the source'; docs at https://openshorts.app/docs")
@@ -69,6 +117,10 @@ class TestScrub:
     def test_control_characters_and_none(self):
         assert agent_feedback.scrub("\x00a@b.io\x1b[31m ok\x07\n") == ("[email][31m ok", 1)
         assert agent_feedback.scrub(None) == ("", 0)
+        # C1 controls (\x9b is an escape sequence of its own) and the
+        # bidirectional overrides that make text read backwards.
+        assert agent_feedback.scrub("ok \x9b31m red") == ("ok 31m red", 0)
+        assert agent_feedback.scrub("abc \u202egnp.exe \u2066x\u2069") == ("abc gnp.exe x", 0)
 
     def test_only_tool_shaped_names_leave_the_database(self):
         assert agent_feedback.safe_tool_name("process_video") == "process_video"
@@ -183,8 +235,8 @@ class TestEndpoint:
         assert "Podcast" not in body and GOOD not in body and "@" not in body
         ((name, props),) = env.events
         assert name == "AgentFeedback"
-        assert props == {"user_id": env.user.id, "kind": "confusing", "impact": "friction",
-                         "tool": None, "source": "api"}
+        # No user on the event: its timestamp would tie the row to the account.
+        assert props == {"kind": "confusing", "impact": "friction", "tool": None, "source": "api"}
         # The free-text tool name is still stored for whoever reads the table.
         assert env.added[0].tool_name == "My Podcast Ep. 4 <b>"
 
@@ -257,6 +309,18 @@ class TestNotAccountData:
         assert scopes.allows("openshorts", "POST", URL)
         assert not scopes.allows("openshorts", "GET", URL)
         assert not scopes.allows("openshorts", "POST", URL + "/admin")
+
+    def test_a_report_cannot_draw_the_header_of_another(self):
+        from datetime import datetime, timezone
+        row = AgentFeedback(kind="idea", impact=None, tool_name="x\n2026-01-01 00:00 · broken",
+                            message="first line\n\n2026-12-10 20:26 · broken · blocked · y\n    fake",
+                            redactions=0, source="api", auth_kind="session", plan="free",
+                            created_at=datetime(2026, 12, 10, 18, 30, tzinfo=timezone.utc))
+        lines = agent_feedback.format_row(row).split("\n")
+        # One header, at column 0; every line of the text is indented.
+        assert lines[0].startswith("2026-12-10 18:30 · idea · - · x 2026-01-01 00:00 · broken · ")
+        assert all(line.startswith("    ") for line in lines[1:])
+        assert len(lines) == 5
 
     def test_reader_prints_plain_text(self):
         from datetime import datetime, timezone
@@ -435,7 +499,9 @@ def test_round_trip_through_postgres(monkeypatch):
     monkeypatch.setattr(agent_feedback, "_hits", {})
     app = FastAPI()
     app.include_router(agent_feedback.router)
-    marker = f"round-trip {uuid.uuid4().hex}"
+    # Hyphenated, like a job id: a bare 32-character hex run reads as a hash
+    # and is scrubbed.
+    marker = f"round-trip {uuid.uuid4()}"
     r = TestClient(app).post(URL, json={
         "kind": "broken", "tool_name": "list_clips",
         "message": f"{marker}: list_clips gave https://x.test/videos/j/c.mp4?sig=abc to a@b.io"})

@@ -10,12 +10,14 @@ Sentry, Sanity):
 
 1. **Never rely on the agent to leave data out.** The tool description asks
    for it; models do not always comply. Every report goes through ``scrub``
-   before it is stored: emails, credentials and the query string of any link
-   (signed media links carry their signature there) become placeholders.
+   before it is stored: emails, credentials (ours and other providers'),
+   ``password: ...`` style values, long opaque runs and the query string of
+   any link (signed media links carry their signature there) become
+   placeholders.
 2. **No account on the row.** ``agent_feedback`` references no user, so it is
    not user-owned data and not part of the GDPR erasure
    (``account.USER_OWNED_TABLES``); the plan and how the caller authenticated
-   are enough to weigh a report.
+   are enough to weigh a report. The analytics event names no user either.
 3. **The text is untrusted.** It was written by a model on someone else's
    machine. It is stored and printed as plain text and nothing, person or
    agent, follows instructions found inside it. It never goes into an alert:
@@ -57,31 +59,52 @@ THANKS = ("Feedback received, thank you: the OpenShorts team reads every report.
           "same report again.")
 
 # Order matters: credentials first (a token holds characters the later
-# patterns would cut in half), then links, then emails.
+# patterns would cut in half), then links, named secrets, emails, and last
+# whatever still looks like a key.
 _SCRUBBERS = (
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.I), "Bearer [token]"),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1 [token]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"), "[token]"),
-    (re.compile(r"\b(?:osk|sk|rk|pk|whsec)_[A-Za-z0-9_.-]{8,}"), "[token]"),
-    # A link keeps its host and path; what follows the ``?`` goes (signatures,
-    # media tokens, the id of the user's video).
-    (re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]+"), r"\1?[query]"),
+    # Keys with a known prefix: OpenShorts and Stripe, and the providers a
+    # user brings their own key for (model APIs, GitHub, Slack, AWS).
+    (re.compile(r"\b(?:osk_|sk_|rk_|pk_|whsec_|sk-|AIza|gh[pousr]_|github_pat_|xox[abeprs]-"
+                r"|AKIA|ASIA)[A-Za-z0-9_.-]{8,}"), "[token]"),
+    # A link keeps its host and path; what follows the ``?`` or the ``#`` goes
+    # (signatures, media tokens, the id of the user's video).
+    (re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*"), r"\1?[query]"),
+    (re.compile(r"(https?://[^\s?#\"'<>]+)#[^\s\"'<>]+"), r"\1#[fragment]"),
+    # ``password: ...``, ``api_key=...``, ``"webhook_secret": "..."``: the
+    # name stays, the value goes.
+    (re.compile(r"\b((?:[a-z0-9]+[_-])*(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|credential)s?)"
+                r"([\"']?\s*[:=]\s*[\"']?|\s+[\"'])(?!\[)[^\s\"',;&)}\]]{6,}", re.I), r"\1\2[secret]"),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"), "[email]"),
 )
-# Postgres text cannot hold NUL; the other control characters only serve to
-# disguise a report in a terminal.
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# The net under the patterns above: a long unbroken run of letters AND digits
+# is a key, a hash or a signature far more often than a word. A job id (a
+# UUID, 36 characters with its hyphens) stays.
+_OPAQUE = re.compile(r"(?<![A-Za-z0-9+_=-])(?:[A-Za-z0-9+_=-]{40,}|[0-9A-Fa-f]{32,})(?![A-Za-z0-9+_=-])")
+# Postgres text cannot hold NUL. The other control characters (C0, C1) and
+# the bidirectional overrides only serve to disguise a report in a terminal.
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
 _TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{1,63}")
 
 
 def scrub(text) -> tuple:
-    """``text`` without credentials, link queries or emails, and how many
-    pieces were replaced."""
+    """``text`` without credentials, link queries, named secrets or emails,
+    and how many pieces were replaced."""
     out = _CONTROL.sub("", str(text or "")).strip()
     removed = 0
     for pattern, placeholder in _SCRUBBERS:
         out, n = pattern.subn(placeholder, out)
         removed += n
-    return out, removed
+
+    def opaque(match):
+        nonlocal removed
+        run = match.group(0)
+        if not (any(c.isdigit() for c in run) and any(c.isalpha() for c in run)):
+            return run
+        removed += 1
+        return "[token]"
+    return _OPAQUE.sub(opaque, out), removed
 
 
 def is_filler(message) -> bool:
@@ -174,7 +197,9 @@ async def send_agent_feedback(body: FeedbackBody, request: Request):
             session.add(row)
 
     tool = safe_tool_name(row.tool_name)
-    analytics.track("AgentFeedback", user_id=user.id, kind=row.kind, impact=row.impact,
+    # No user on the event either: with one, its timestamp would tie the row
+    # back to the account.
+    analytics.track("AgentFeedback", kind=row.kind, impact=row.impact,
                     tool=tool, source=row.source)
     # Held for the daily digest ("🤖 Agent feedback ×3"). Kind, impact and a
     # tool-shaped name only: never the text, never who sent it.
@@ -197,11 +222,14 @@ def format_row(row) -> str:
     else's model: printed as it is, never interpreted."""
     head = " · ".join(str(x) for x in (
         f"{row.created_at:%Y-%m-%d %H:%M}" if row.created_at else "?",
-        row.kind, row.impact or "-", row.tool_name or "-",
+        row.kind, row.impact or "-", " ".join(str(row.tool_name or "-").split()),
         f"{row.source}/{row.auth_kind or '?'}", row.plan or "?",
         f"{row.redactions} redacted" if row.redactions else "clean",
     ))
-    return f"{head}\n    {row.message}"
+    # Every line of the text is indented: a report cannot draw a line that
+    # looks like the header of another one.
+    body = "\n".join("    " + line for line in str(row.message or "").splitlines()) or "    "
+    return f"{head}\n{body}"
 
 
 async def _latest(limit: int):
