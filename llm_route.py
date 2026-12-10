@@ -51,11 +51,15 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
-import fcntl
 import json
 import os
 import time
 from typing import Callable, Iterable, List, Optional, Tuple, Type
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # Windows: no cross-process file lock; fail-open by design
 
 import httpx
 
@@ -204,7 +208,8 @@ def _locked(name: str):
     path = os.path.join(d, name)
     fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
         data = _read_json(path)
         before = json.dumps(data, sort_keys=True)
         yield data
@@ -212,7 +217,8 @@ def _locked(name: str):
             _write_json(path, data)
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
         finally:
             os.close(fd)
 

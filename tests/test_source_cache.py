@@ -1,6 +1,7 @@
 """The download cache: a YouTube video downloaded whole is reused by the next
 jobs that ask for it instead of spending a YouTube account request again."""
 import os
+import sys
 import threading
 import time
 
@@ -201,6 +202,7 @@ def test_storing_a_new_download_drops_the_old_transcript(tmp_path):
     assert source_cache.fetch_transcript(URL, 600.0) is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires fcntl file locking (Linux only)")
 def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path):
     order = []
     started = threading.Event()

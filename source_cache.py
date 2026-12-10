@@ -39,7 +39,6 @@ it always did.
 """
 import contextlib
 import contextvars
-import fcntl
 import hashlib
 import json
 import os
@@ -48,6 +47,11 @@ import shutil
 import tempfile
 import time
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # Windows: no cross-process download lock; fail-open by design
 
 _ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
@@ -265,7 +269,8 @@ def claim(url, light=False):
             told = False
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
@@ -289,7 +294,8 @@ def claim(url, light=False):
     finally:
         if fd is not None:
             with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
 
