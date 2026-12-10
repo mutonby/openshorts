@@ -1526,6 +1526,7 @@ snippets for Claude Desktop, Cursor, n8n and curl.</p>
 <tr><td><code>get_quota</code></td><td>Plan and remaining minutes, so an agent can check before starting a large job.</td></tr>
 <tr><td><code>add_subtitles</code></td><td>Restyles the burned-in captions of one clip: presets (default, hormozi, pill, lime, oneword, clean), size, word-by-word reveal, a box behind the active word or one word at a time.</td></tr>
 <tr><td><code>publish_clip</code></td><td>Posts or schedules one clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky through the connected account.</td></tr>
+<tr><td><code>send_feedback</code></td><td>Optional: the agent tells the OpenShorts team about a tool that is missing, keeps failing or is confusing. It describes the tools, never the user's videos.</td></tr>
 </tbody>
 </table>
 <p>In clients that support the MCP Apps extension (ChatGPT apps, mcp-ui hosts),
@@ -1605,7 +1606,7 @@ balance as the dashboard, so automation does not change the price of anything.</
 ${faqBlock([
   {
     q: 'Does OpenShorts have an MCP server?',
-    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip. Authentication is an API key created in the dashboard, sent as a Bearer token.',
+    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip, plus send_feedback, which lets the agent report a tool problem to the team. Authentication is an API key created in the dashboard, sent as a Bearer token.',
   },
   {
     q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
