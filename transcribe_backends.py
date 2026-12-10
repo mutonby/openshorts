@@ -237,11 +237,13 @@ def _card_full(error):
     return any(hint in text for hint in _CARD_FULL_HINTS)
 
 
-def wait_for_card(need_mb, seconds=None, sleep=time.sleep, poll=3.0):
+def wait_for_card(need_mb, seconds=None, sleep=None, poll=3.0):
     """True once the card has ``need_mb`` free, waiting up to ``seconds``.
 
     False when the wait is off, the time is up or the card cannot be read:
     the caller then does what it did before there was a wait."""
+    if sleep is None:
+        sleep = time.sleep
     seconds = ASR_CARD_WAIT if seconds is None else seconds
     if seconds <= 0 or need_mb <= 0:
         return False

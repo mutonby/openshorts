@@ -47,6 +47,8 @@ def test_lists_are_copies():
 
 def test_probe_uses_the_same_lists(monkeypatch):
     metering = pytest.importorskip("cloud.metering")
+    import security_utils
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
     monkeypatch.setenv("BGUTIL_SCRIPT_PATH", "/opt/gen.js")
     monkeypatch.delenv("BGUTIL_BASE_URL", raising=False)
     monkeypatch.setenv("STATIC_PROXY_URLS", "")

@@ -2418,6 +2418,9 @@ async def _resume_scan():
             print(f"⚠️ Resume scan failed: {e}")
 
 
+_DRAIN_POLL_SECONDS = 1.0
+
+
 async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
                            hard_exit_after=None):
     """Wait for running jobs (bounded), let the proxy notice we are not ready,
@@ -2429,7 +2432,7 @@ async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
     # A delivery (R2 upload, webhook, emails) runs after its job left the GPU
     # slot: wait for those too, so a deploy cuts none of them.
     while (_running_jobs or _delivering_jobs) and time.time() < deadline:
-        await asyncio.sleep(1)
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, max(0.01, deadline - time.time())))
     if _running_jobs or _delivering_jobs:
         print(f"⏱️ Drain timeout after {timeout}s with {len(_running_jobs)} job(s) still "
               f"running and {len(_delivering_jobs)} delivering — they will resume on "

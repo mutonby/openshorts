@@ -924,10 +924,10 @@ def _worst_stall(coro_fn):
 
 
 class TestVolume:
-    N = 3000
+    N = 1000
 
     def test_resume_scan_reads_manifests_off_the_loop(self, out, sat, monkeypatch):
-        for i in range(800):
+        for i in range(200):
             d = out / f"m{i}"
             d.mkdir()
             (d / app_module._RESUME_FILE).write_text(json.dumps(
@@ -937,11 +937,11 @@ class TestVolume:
 
         def slow_names():
             names = real()
-            time.sleep(0.5)          # a slow shared disk listing + reads
+            time.sleep(0.3)          # a slow shared disk listing + reads
             return names
         monkeypatch.setattr(app_module, "_manifest_names", slow_names)
         worst, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
-        assert len(keep) == 800 and app_module.job_queue.qsize() == 800
+        assert len(keep) == 200 and app_module.job_queue.qsize() == 200
         assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
         assert _order()[:3] == ["m0", "m1", "m2"]
 

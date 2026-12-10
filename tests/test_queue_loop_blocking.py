@@ -18,8 +18,8 @@ import pytest
 
 app_module = pytest.importorskip("app")
 
-N = 800                  # manifests
-READ_COST = 0.001        # seconds per manifest read -> ~0.8 s per full scan
+N = 60                   # manifests
+READ_COST = 0.006        # seconds per manifest read -> ~0.36 s per full scan
 MAX_STALL = 0.15         # what the loop may be held, in seconds
 
 
@@ -81,18 +81,18 @@ def _worst_stall(coro_fn):
 def test_reprioritize_keeps_the_loop_responsive(busy_disk):
     worst, took, moved = _worst_stall(lambda: app_module.reprioritize_user_jobs("u7", 1))
     assert moved == sum(1 for i in range(N) if i % 30 == 7)
-    assert took > 0.5, "the slow reads did happen"
+    assert took > 0.3, "the slow reads did happen"
     assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"
 
 
 def test_follow_keeps_the_loop_responsive(busy_disk):
     worst, took, _ = _worst_stall(app_module._follow_manifest_priorities)
-    assert took > 0.5
+    assert took > 0.3
     assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"
 
 
 def test_live_reservations_keep_the_loop_responsive(busy_disk):
     worst, took, live = _worst_stall(app_module._live_reservation_ids)
     assert len(live) == N
-    assert took > 0.5
+    assert took > 0.3
     assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"

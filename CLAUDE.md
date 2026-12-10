@@ -18,7 +18,8 @@ npm run lint                     # ESLint, --max-warnings 0
 
 pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8000
-pytest tests/ -v                 # CI runs this without the heavy ML stack
+pytest tests/test_foo.py -q      # fast targeted test while iterating
+pytest tests/ -q                 # full suite without the heavy ML stack (CI runs pytest tests/ -v)
 ```
 
 ## Pipeline

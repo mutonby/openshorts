@@ -160,7 +160,6 @@ def test_nvenc_slot_takes_a_free_lock(monkeypatch, tmp_path):
 def test_nvenc_slot_wait_goes_to_the_job_log(monkeypatch, tmp_path):
     """Same line as bin/ffmpeg: seconds waited, for the job's JOB_CPU."""
     import fcntl
-    import threading
     locks = tmp_path / "locks"
     locks.mkdir()
     log = tmp_path / "wait.log"
@@ -172,7 +171,15 @@ def test_nvenc_slot_wait_goes_to_the_job_log(monkeypatch, tmp_path):
     assert not log.exists()                      # no wait, no line
     busy = open(locks / ".nvenc-0.lock", "a")
     fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    threading.Timer(1.5, busy.close).start()
+    clock = {"t": 100.0}
+
+    def fake_sleep(_s):
+        clock["t"] += 1.5
+        if not busy.closed:
+            busy.close()
+
+    monkeypatch.setattr(gpu_render.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(gpu_render.time, "sleep", fake_sleep)
     with gpu_render.nvenc_slot():
         pass
     waits = [int(x) for x in log.read_text().split()]
