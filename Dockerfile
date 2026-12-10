@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Base images are pinned by digest (@sha256): the tag is only a label.
 # To update one: docker buildx imagetools inspect <tag> and paste the new digest.
 # Multi-stage build for smaller final image
@@ -56,13 +57,18 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
 # final stage installs, so both stages must stay on the same Debian release.
 FROM rust:1-slim-trixie@sha256:7eab7ce19273ce785e0ca7578bdf7bc1fcbae621775a8197379a04c9f6e03cd5 AS osrender
 ARG GPU=0
-COPY osrender /src/osrender
-RUN mkdir -p /out && if [ "$GPU" = "1" ]; then \
+# Install build deps BEFORE copying source so edits under osrender/ never re-run apt-get.
+RUN if [ "$GPU" = "1" ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         pkg-config clang libclang-dev libavcodec-dev libavformat-dev libavutil-dev \
         libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev libass-dev \
-      && rm -rf /var/lib/apt/lists/* \
-      && cd /src/osrender && cargo build --release --locked \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY osrender /src/osrender
+RUN --mount=type=cache,id=openshorts-cargo-reg,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=openshorts-osrender-target,target=/src/osrender/target,sharing=locked \
+    mkdir -p /out && if [ "$GPU" = "1" ]; then \
+      cd /src/osrender && cargo build --release --locked \
       && cp target/release/osrender /out/; \
     fi
 
@@ -129,8 +135,11 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 # challenges fail and every format goes missing).
 RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" bgutil-ytdlp-pot-provider
 
-# Copy application code
-COPY . .
+# Create non-root user before COPY so COPY --chown avoids duplicating the full /app layer.
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+
+# Copy application code directly owned by appuser
+COPY --chown=appuser:appuser . .
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
 # and filter threads (docs/architecture/jobs-and-deploys.md). Uncapped, each
@@ -145,15 +154,11 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && cp fonts/openshorts-fontmap.conf /etc/fonts/conf.d/60-openshorts.conf \
     && fc-cache -f
 
-# Create a non-root user (Moved up)
-RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
-
 # Create directories including Ultralytics cache config. /app/.cache/huggingface
 # exists in-image (appuser-owned via the chown below) so a persistent volume
 # mounted there inherits writable ownership for the ASR model downloads.
-RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics
-# Fix permissions: /app for code/uploads, /tmp/Ultralytics for AI cache
-RUN chown -R appuser:appuser /app /tmp/Ultralytics
+RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics \
+    && chown appuser:appuser /app /app/uploads /app/output /app/.cache /app/.cache/huggingface /tmp/Ultralytics
 
 # Switch to non-root user
 USER appuser
@@ -182,7 +187,7 @@ EXPOSE 8000
 # for this: when the Coolify health check is enabled it replaces this
 # HEALTHCHECK with its own curl/wget command, and an image without either
 # reports unhealthy forever and every deploy rolls back (2026-08-25).
-HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=2 \
+HEALTHCHECK --interval=3s --timeout=3s --start-period=5s --retries=10 \
   CMD curl -sf http://127.0.0.1:8000/health/ready > /dev/null || exit 1
 
 # serve.py starts uvicorn with exactly those flags: one process by default,
