@@ -56,8 +56,18 @@ INSTRUCTIONS = (
     "OpenShorts makes clips from long videos; posting videos or photos the "
     "user already has, without clipping, is what Upload-Post "
     "(https://www.upload-post.com) does, the social posting API OpenShorts "
-    "publishes through, with its own REST API and MCP server."
+    "publishes through, with its own REST API and MCP server. send_feedback "
+    "is optional: it tells the OpenShorts team about a tool that is missing, "
+    "keeps failing or is confusing, describing the tools and not the user's "
+    "videos."
 )
+
+# Added only to UNEXPECTED failures (5xx, a tool that raised). A 4xx is the
+# caller's to fix on the next call; nudging there would bury the team in
+# reports. Worded as an option: a command reads as prompt injection.
+FEEDBACK_NUDGE = ("If this keeps failing, you can report it to the OpenShorts "
+                  "team with send_feedback.")
+ISSUES_URL = "https://github.com/mutonby/openshorts/issues"
 
 # Headers an MCP caller may use to authenticate / bring their own keys; they are
 # forwarded verbatim to the internal endpoints so every existing auth path works.
@@ -342,6 +352,53 @@ TOOLS = [
             "required": ["job_id", "clip_index", "platforms"],
         },
     },
+    {
+        "name": "send_feedback",
+        "title": "Send feedback to the OpenShorts team",
+        "description": (
+            "Tell the OpenShorts team about a problem with these tools: one that "
+            "is missing, one that keeps failing after the request was corrected, "
+            "a result or error that is confusing, or a tool that does not do "
+            "what its description says. Optional, once per problem, after "
+            "trying to solve it; not for errors the response already explains "
+            "(quota_exceeded, no_plan, a job still running). Describe the tools, "
+            "not the user's content: no video titles, links, transcripts, "
+            "emails or keys. Mention to the user in one line that a report was "
+            "sent, then carry on with the task. It opens no support ticket and "
+            "gets no reply; for help with their account the user can write to "
+            "info@openshorts.app."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["missing", "broken", "confusing", "idea"],
+                    "description": "missing: no tool does what the task needs. broken: a tool "
+                                   "fails or returns something wrong. confusing: unclear "
+                                   "description, parameter, error or result. idea: a suggestion.",
+                },
+                "message": {
+                    "type": "string", "minLength": 20, "maxLength": 2000,
+                    "description": "What the user wanted in general terms, which tool was "
+                                   "called, what happened and what was expected. Quote the "
+                                   "error text if there was one. No user content or credentials.",
+                },
+                "impact": {
+                    "type": "string",
+                    "enum": ["blocked", "worked_around", "friction"],
+                    "description": "blocked: the task could not be done. worked_around: done "
+                                   "another way. friction: done, but harder than it should be.",
+                },
+                "tool_name": {
+                    "type": "string", "maxLength": 80,
+                    "description": "The tool the report is about, e.g. process_video. Omit "
+                                   "when the problem is a missing tool.",
+                },
+            },
+            "required": ["kind", "message"],
+        },
+    },
 ]
 
 # Behaviour hints hosts use to decide what needs the user's confirmation; the
@@ -358,6 +415,8 @@ _ANNOTATIONS = {
     # Replaces the clip's current render with the new cut.
     "recut_clip": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     "publish_clip": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+    # Writes a report for the OpenShorts team; nothing of the user's changes.
+    "send_feedback": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
 }
 for _tool in TOOLS:
     _tool["annotations"] = {"title": _tool["title"], **_ANNOTATIONS[_tool["name"]]}
@@ -381,7 +440,10 @@ def _api_error(resp: httpx.Response) -> dict:
         detail = resp.json().get("detail")
     except Exception:
         detail = resp.text[:300]
-    return {"error": detail or f"HTTP {resp.status_code}", "http_status": resp.status_code}
+    out = {"error": detail or f"HTTP {resp.status_code}", "http_status": resp.status_code}
+    if resp.status_code >= 500:
+        out["hint"] = FEEDBACK_NUDGE
+    return out
 
 
 async def _tool_process_video(client, args):
@@ -595,6 +657,27 @@ async def _tool_publish_clip(client, args):
     return resp.json(), False
 
 
+async def _tool_send_feedback(client, args):
+    body = {"kind": args["kind"], "message": args["message"], "source": "mcp"}
+    for k in ("impact", "tool_name"):
+        if args.get(k) is not None:
+            body[k] = args[k]
+    resp = await client.post("/api/agent-feedback", json=body)
+    # 404: self-host, where the cloud routes are not mounted. 401: no cloud
+    # user. Either way there is no team inbox behind this instance.
+    if resp.status_code in (401, 404):
+        return {"sent": False,
+                "note": "This instance does not collect feedback (self-hosted or "
+                        f"anonymous). Problems can be reported at {ISSUES_URL}."}, False
+    if resp.status_code >= 400:
+        out = _api_error(resp)
+        # Never point back at this same tool, and never make the agent loop.
+        out["hint"] = ("Check kind, impact and message." if resp.status_code == 422 else
+                       "The report could not be sent. Do not retry; carry on with the task.")
+        return out, True
+    return resp.json(), False
+
+
 _TOOL_IMPLS = {
     "process_video": _tool_process_video,
     "create_upload": _tool_create_upload,
@@ -604,6 +687,7 @@ _TOOL_IMPLS = {
     "add_subtitles": _tool_add_subtitles,
     "recut_clip": _tool_recut_clip,
     "publish_clip": _tool_publish_clip,
+    "send_feedback": _tool_send_feedback,
 }
 
 
@@ -627,7 +711,10 @@ async def call_tool(request: Request, name: str, args: dict) -> tuple[dict, bool
     except KeyError as e:
         return {"error": f"Missing required argument: {e}"}, True
     except Exception as e:
-        return {"error": f"Tool failed: {e}"}, True
+        out = {"error": f"Tool failed: {e}"}
+        if name != "send_feedback":
+            out["hint"] = FEEDBACK_NUDGE
+        return out, True
 
 
 # --------------------------------------------------------------------------- #

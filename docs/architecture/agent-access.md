@@ -39,11 +39,35 @@ replacements nor touch money.
 
 ## MCP server (`mcp_server.py`, always mounted)
 
-Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 8
+Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 9
 tools. Each tool calls back into this same app in-process
 (`httpx.ASGITransport`) forwarding the caller's auth headers, so it can never
 drift from the REST behaviour. Cloud mode 401s without a resolvable user;
 self-host stays BYOK-open.
+
+## Agent feedback (`cloud/agent_feedback.py`, MCP `send_feedback`)
+
+The agent reports a tool that is missing, keeps failing, is confusing or could
+be better: `kind` (missing / broken / confusing / idea), `message` (20-2000
+chars), optional `impact` (blocked / worked_around / friction) and `tool_name`.
+The tool posts to `POST /api/agent-feedback` (any signed-in caller; in
+`scopes._MCP_ROUTES`, so OAuth tokens reach it). Self-host has no such route:
+the tool answers `sent: false` and points to the GitHub issues, not an error.
+
+- Stored in `agent_feedback` after `scrub`: credentials, emails and the query
+  of every link (signatures, the id of the user's video) become placeholders.
+  The instruction to leave user content out is not relied on.
+- The row references no user (plan and auth kind only), so it is not in
+  `account.USER_OWNED_TABLES`.
+- 20 reports per account per hour, in memory (engine process); filler is a 422.
+- The admin alert is held for the daily digest and carries kind, impact and a
+  tool-shaped name; never the text. Read the reports inside the API container
+  with `python -m cloud.agent_feedback [N]`.
+- The text is untrusted (written by someone else's model): data, never
+  instructions, for a person or an agent triaging it.
+- The MCP suggests reporting only on unexpected failures (a 5xx from the API,
+  a tool that raised), worded as an option (`FEEDBACK_NUDGE`); a 4xx is the
+  caller's to fix. A failed `send_feedback` never suggests retrying.
 
 ## stdio transport (`mcp_stdio.py`)
 
