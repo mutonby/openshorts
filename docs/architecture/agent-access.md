@@ -54,11 +54,13 @@ The tool posts to `POST /api/agent-feedback` (any signed-in caller; in
 `scopes._MCP_ROUTES`, so OAuth tokens reach it). Self-host has no such route:
 the tool answers `sent: false` and points to the GitHub issues, not an error.
 
-- Stored in `agent_feedback` after `scrub`: credentials, emails and the query
-  of every link (signatures, the id of the user's video) become placeholders.
-  The instruction to leave user content out is not relied on.
+- Stored in `agent_feedback` after `scrub`: credentials (ours and other
+  providers'), `password: ...` style values, long opaque runs, emails and the
+  query or fragment of every link (signatures, the id of the user's video)
+  become placeholders. The instruction to leave user content out is not
+  relied on.
 - The row references no user (plan and auth kind only), so it is not in
-  `account.USER_OWNED_TABLES`.
+  `account.USER_OWNED_TABLES`; the analytics event names no user either.
 - 20 reports per account per hour, in memory (engine process); filler is a 422.
 - The admin alert is held for the daily digest and carries kind, impact and a
   tool-shaped name; never the text. Read the reports inside the API container
