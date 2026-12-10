@@ -297,8 +297,8 @@ LLM_MODEL=qwen2.5:14b                                # any chat model that follo
 # LLM_API_KEY=...                                    # only if your server checks one (vLLM --api-key, OpenRouter)
 ```
 
-Works with Ollama, LM Studio, vLLM, llama.cpp server, LocalAI and OpenRouter.
-The dashboard stops asking for a Gemini key when this is set. Two things to
+Works with Ollama, LM Studio, vLLM, llama.cpp server, LocalAI, Rapid-MLX and OpenRouter.
+The dashboard stops asking for a Gemini key when this is set. Three things to
 know:
 
 - **Context length.** A scoring call carries three transcript windows
@@ -312,6 +312,12 @@ know:
   and silent videos (no speech to clip by). Without a Gemini key those fall
   back to the plain face-tracking crop, and a silent video fails with a
   message that says so. Add a key alongside `LLM_BASE_URL` and you get both.
+- **Rapid-MLX on a Mac.** Rapid-MLX listens on port 8000 by default, which the
+  backend container already publishes. Start it on another port
+  (`rapid-mlx serve <model> --port 8001`), then set
+  `LLM_BASE_URL=http://host.docker.internal:8001/v1` and use the model id from
+  its `/v1/models` as `LLM_MODEL`. No `LLM_API_KEY` is needed unless you start
+  it with `--api-key`.
 
 ## Technical Pipeline
 
