@@ -23,7 +23,6 @@ so ``main.py`` sees one shape regardless of provider.
 """
 from __future__ import annotations
 
-import json
 import os
 from typing import Optional, Tuple, Type
 

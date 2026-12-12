@@ -17,8 +17,6 @@ Accounting model (all serialized by a per-user ``SELECT ... FOR UPDATE`` lock):
 Probing input duration (ffprobe / yt-dlp metadata) lives here too.
 """
 import asyncio
-import json
-import math
 import contextlib
 import os
 from urllib.parse import urlparse
@@ -31,7 +29,7 @@ import youtube_io
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select, update, func, and_
+from sqlalchemy import select, func, and_
 
 from . import config, database
 from .models import User, Subscription, CreditTopup, UsageLedger, FirstVideoGrant

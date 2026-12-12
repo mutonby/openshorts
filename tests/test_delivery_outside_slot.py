@@ -179,20 +179,21 @@ class TestSlotGoesFirst:
 
 
 class TestDeployHandover:
-    def test_drain_waits_for_deliveries(self, env):
+    def test_drain_waits_for_deliveries(self, env, monkeypatch):
+        monkeypatch.setattr(app_module, "_DRAIN_POLL_SECONDS", 0.02)
         calls = []
         app_module._delivering_jobs.add("d1")
 
         async def scenario():
             async def finish_soon():
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.08)
                 app_module._delivering_jobs.discard("d1")
             asyncio.create_task(finish_soon())
             t = time.time()
             await app_module._drain_then_exit(lambda sig, frame: calls.append(sig),
                                               timeout=5, proxy_grace=0, hard_exit_after=0)
             return time.time() - t
-        assert asyncio.run(scenario()) >= 0.2 and calls
+        assert asyncio.run(scenario()) >= 0.08 and calls
 
     def test_cut_delivery_resumes_without_rendering_again(self, env, monkeypatch):
         """Drain timeout mid-upload: the manifest survives with the steps done;

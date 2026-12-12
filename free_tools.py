@@ -37,7 +37,6 @@ import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import os
 import random
 import re
-import tempfile
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque

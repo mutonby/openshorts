@@ -23,8 +23,8 @@ Chat reacts seconds after the event. ``chat_lag`` estimates that delay per
 stream by cross-correlating the two curves; without a clear answer it uses
 HIGHLIGHT_CHAT_DELAY (7 s). Standard library + numpy + scipy only.
 """
+import env_numbers
 import math
-import os
 import re
 import subprocess
 import threading
@@ -54,18 +54,7 @@ _CLIP_REQUEST = re.compile(r"^\s*!clip\b|\bclip (?:it|that|this)\b", re.I)
 _QUESTION_SPAM = re.compile(r"^\s*\?{3,}\s*$")
 
 
-def _setting(name, default, lo=None, hi=None):
-    try:
-        value = float(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        value = default
-    if not math.isfinite(value):
-        value = default
-    if lo is not None:
-        value = max(lo, value)
-    if hi is not None:
-        value = min(hi, value)
-    return value
+_setting = env_numbers.number   # one definition for both engines
 
 
 def reaction_of(text):

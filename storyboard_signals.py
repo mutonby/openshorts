@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
-import math
 import time
 from urllib.parse import urlsplit
 

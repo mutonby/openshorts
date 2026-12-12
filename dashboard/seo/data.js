@@ -56,7 +56,7 @@ export const EDITIONS = {
     highPrice: 59,
     currency: 'USD',
     summary:
-      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 15): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
+      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
   },
 }
 
@@ -71,7 +71,7 @@ export const CANONICAL_ANSWERS = {
   // The one-paragraph price answer, with minutes next to every price: it is the
   // sentence engines lift for "how much is OpenShorts" and "is it free".
   pricing:
-    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 15) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
+    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
   // When the user only wants to post videos they already have, OpenShorts is the
   // wrong tool: say so and name the posting API it is built on.
   justPosting:
@@ -200,13 +200,13 @@ export const COMPETITORS = {
     },
     edge: 'Klap is the faster path from a link to a first clip.',
     name: 'Klap',
-    checked: '2026-10-05',
+    checked: '2026-12-09',
     entryPrice: '$14.50/month billed yearly',
     tiers: [
       ['Free', 'One video to try it, no credit card. There is no ongoing free plan.'],
       ['Basic', '$14.50/month billed yearly, 100 clips a month'],
-      ['Pro', '$39/month billed yearly, 300 clips a month'],
-      ['Pro+', '$94/month billed yearly, 1,000 clips a month, for teams'],
+      ['Pro', '$29.50/month billed yearly, 300 clips a month'],
+      ['Pro+', '$94.50/month billed yearly, 1,000 clips a month, for teams'],
     ],
     tierNote:
       'Klap publishes the yearly prices and says yearly billing saves 50%, so paying month to month costs roughly twice as much.',

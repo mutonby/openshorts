@@ -21,7 +21,6 @@ from functools import partial
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import os
 import math
 import numpy as np
 from tqdm import tqdm
@@ -48,13 +47,13 @@ import llm_route
 import yt_account
 import sponsor_segments
 import twitch_signals
-from clip_selection import (build_transcript_windows, clip_count_targets,
+from clip_selection import (build_transcript_windows,
                             clip_duration_bounds, dedupe_overlapping,
                             detail_plan, vision_targets,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best,
                             vision_segments)
-from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
+from ffmpeg_utils import (video_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
 from dotenv import load_dotenv
 import json
@@ -421,16 +420,83 @@ class SpeakerTracker:
 # coords and YOLO boxes are scaled back up. Running them on a ≤640px copy cuts
 # per-frame preprocessing cost hard, which is what dominates CPU-only renders.
 DETECT_MAX_WIDTH = 640
-# The global MediaPipe graph and YOLO model are NOT thread-safe; clips render
-# in parallel, so every inference goes through this lock. Contention is small
-# (a few ms per call) — the ffmpeg renders are where the parallel time goes.
+# Loaded on first use, never at import (the API and the tests import main
+# without the ML stack). Each render thread gets its own MediaPipe detector
+# (_mp_local), so parallel clips never queue on one graph; construction alone
+# is serialised (_MP_INIT_LOCK: TFLite graph init is not thread-safe). YOLO
+# has its own lock, so it never blocks MediaPipe.
 DETECT_LOCK = threading.Lock()
-_face_detector = None
+_YOLO_LOCK = threading.Lock()
+_MP_INIT_LOCK = threading.Lock()
+_mp_local = threading.local()
 _person_detector = None
+_yolo_device_ready = False
 # Detect every Nth frame; SmoothedCameraman interpolates between updates.
 DETECT_STRIDE = max(int(os.environ.get("DETECT_STRIDE", "4")), 1)
 # YOLO fallback (no face found) is far heavier than MediaPipe — extra throttle.
 YOLO_FALLBACK_STRIDE = DETECT_STRIDE * 2
+
+
+def _get_face_detector():
+    """This thread's MediaPipe FaceDetection, made on its first use."""
+    det = getattr(_mp_local, "face_detection", None)
+    if det is None:
+        with _MP_INIT_LOCK:
+            from mediapipe import solutions
+            det = solutions.face_detection.FaceDetection(
+                model_selection=1, min_detection_confidence=0.5)
+        _mp_local.face_detection = det
+    return det
+
+
+def _person_model():
+    """The YOLO person model, loaded on first use (YOLO_MODEL_PATH lets a
+    deployment point at pre-downloaded weights) and moved to the GPU once
+    when there is one (YOLO_GPU=0 keeps it on the CPU). Call under _YOLO_LOCK."""
+    global _person_detector, _yolo_device_ready
+    if _person_detector is None:
+        from ultralytics import YOLO
+        _person_detector = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
+    if not _yolo_device_ready:
+        _yolo_device_ready = True
+        if _gpu_for_yolo():
+            try:
+                _person_detector.to("cuda")
+            except Exception as e:  # noqa: BLE001 - the CPU still works
+                print(f"⚠️ YOLO stays on the CPU: {type(e).__name__}: {e}")
+    return _person_detector
+
+
+def _gpu_for_yolo():
+    """A CUDA device YOLO may use (YOLO_GPU=0 says no)."""
+    if os.environ.get("YOLO_GPU", "1").strip() == "0":
+        return False
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception as e:  # noqa: BLE001 - no torch / no driver: the CPU
+        print(f"⚠️ No GPU for YOLO ({type(e).__name__}: {e}); it runs on the CPU.")
+        return False
+
+
+def warm_person_detector():
+    """Load YOLO onto the GPU before parallel clip workers start, so they do
+    not all wait on the first load. Nothing without a GPU: there the model
+    is only a fallback, loaded when a clip needs it."""
+    if not _gpu_for_yolo():
+        return
+    with _YOLO_LOCK:
+        _person_model()
+
+
+def _yolo_predict(images):
+    """YOLO person boxes (class 0) for one frame or a list of frames, under
+    _YOLO_LOCK; half precision on a GPU."""
+    with _YOLO_LOCK:
+        model = _person_model()
+        if str(getattr(model, "device", "")).startswith("cuda"):
+            return model(images, verbose=False, classes=[0], half=True)
+        return model(images, verbose=False, classes=[0])
 
 
 def _detection_frame(frame):
@@ -445,41 +511,71 @@ def _detection_frame(frame):
     return small, scale
 
 
+def _face_boxes(results, width, height):
+    """MediaPipe detections as [{'box': [x, y, w, h], 'score': area}] in a
+    ``width`` x ``height`` frame (its coordinates are relative, so the
+    mapping back from a downscaled copy is exact)."""
+    if not results.detections:
+        return []
+    candidates = []
+    for detection in results.detections:
+        bbox = detection.location_data.relative_bounding_box
+        x = int(bbox.xmin * width)
+        y = int(bbox.ymin * height)
+        w = int(bbox.width * width)
+        h = int(bbox.height * height)
+        candidates.append({'box': [x, y, w, h], 'score': w * h})
+    return candidates
+
+
+def detect_face_candidates_rgb(rgb_frame):
+    """Face detection on an already-downscaled RGB24 frame (skips cvtColor + resize)."""
+    height, width, _ = rgb_frame.shape
+    if not rgb_frame.flags.c_contiguous:
+        rgb_frame = np.ascontiguousarray(rgb_frame)
+    return _face_boxes(_get_face_detector().process(rgb_frame), width, height)
+
+
 def detect_face_candidates(frame, full_resolution=False):
     """
     Returns list of all detected faces using lightweight FaceDetection.
     Boxes are in ORIGINAL frame coordinates (detection runs downscaled;
     MediaPipe's relative coords make the mapping exact).
     """
-    global _face_detector
     height, width, _ = frame.shape
     small = frame if full_resolution else _detection_frame(frame)[0]
     rgb_frame = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-    with DETECT_LOCK:
-        if _face_detector is None:
-            from mediapipe import solutions
-            _face_detector = solutions.face_detection.FaceDetection(
-                model_selection=1, min_detection_confidence=0.5)
-        results = _face_detector.process(rgb_frame)
-    
-    candidates = []
-    
-    if not results.detections:
+    return _face_boxes(_get_face_detector().process(rgb_frame), width, height)
+
+
+def _best_person_box(result, scale):
+    best_box = None
+    max_area = 0
+    for box in result.boxes:
+        x1, y1, x2, y2 = [int(i * scale) for i in box.xyxy[0]]
+        w = x2 - x1
+        h = y2 - y1
+        area = w * h
+        if area > max_area:
+            max_area = area
+            best_box = [x1, y1, w, int(h * 0.4)]
+    return best_box
+
+
+def detect_persons_yolo_batch(frames):
+    """YOLO person detection over several BGR frames in ONE call (batched,
+    half precision on a GPU)."""
+    if not frames:
         return []
-        
-    for detection in results.detections:
-        bboxC = detection.location_data.relative_bounding_box
-        x = int(bboxC.xmin * width)
-        y = int(bboxC.ymin * height)
-        w = int(bboxC.width * width)
-        h = int(bboxC.height * height)
-        
-        candidates.append({
-            'box': [x, y, w, h],
-            'score': w * h # Area as score
-        })
-            
-    return candidates
+    prepped = []
+    scales = []
+    for f in frames:
+        small, sc = _detection_frame(f)
+        prepped.append(small if small.flags.c_contiguous else np.ascontiguousarray(small))
+        scales.append(sc)
+    results = _yolo_predict(prepped)
+    return [_best_person_box(r, sc) for r, sc in zip(results, scales)]
+
 
 def detect_person_yolo(frame):
     """
@@ -487,36 +583,11 @@ def detect_person_yolo(frame):
     Returns [x, y, w, h] of the person's 'upper body' approximation, in
     ORIGINAL frame coordinates (inference runs on a downscaled copy).
     """
-    global _person_detector
     small, scale = _detection_frame(frame)
-    with DETECT_LOCK:
-        if _person_detector is None:
-            from ultralytics import YOLO
-            _person_detector = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
-        results = _person_detector(small, verbose=False, classes=[0])
-
+    results = _yolo_predict(small)
     if not results:
         return None
-
-    best_box = None
-    max_area = 0
-
-    for result in results:
-        boxes = result.boxes
-        for box in boxes:
-            x1, y1, x2, y2 = [int(i * scale) for i in box.xyxy[0]]
-            w = x2 - x1
-            h = y2 - y1
-            area = w * h
-            
-            if area > max_area:
-                max_area = area
-                # Focus on the top 40% of the person (head/chest) for framing
-                # This approximates where the face is if we can't detect it directly
-                face_h = int(h * 0.4)
-                best_box = [x1, y1, w, face_h]
-                
-    return best_box
+    return _best_person_box(results[0], scale)
 
 def create_general_frame(frame, output_width, output_height):
     """
@@ -581,13 +652,39 @@ def create_general_frame(frame, output_width, output_height):
 # that contain the failure mode; this corpus has almost none.
 
 
-def analyze_scenes_strategy(video_path, scenes):
+def analyze_scenes_strategy(video_path, scenes, analysis=None):
     """
     Analyzes each scene to determine if it should be TRACK (Single person) or GENERAL (Group/Wide).
     Returns list of strategies corresponding to scenes.
     """
-    cap = cv2.VideoCapture(video_path)
     strategies = []
+    if analysis is not None:
+        fps = analysis.fps or 30.0
+        counts_per_scene = [[] for _ in scenes]
+        for si, (start, end) in enumerate(scenes):
+            s_f, e_f = start.get_frames(), end.get_frames()
+            margin = min(2, max(0, (e_f - s_f - 1) // 2))
+            frames_to_check = sorted(set(
+                int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
+            ))
+            for f_idx in frames_to_check:
+                frame = analysis.frame_at(f_idx)
+                if frame is None or frame.mean() < 16:
+                    continue
+                candidates = analysis.faces_at(f_idx, orig_coords=False)
+                counts_per_scene[si].append(len(candidates))
+        for face_counts in counts_per_scene:
+            avg_faces = sum(face_counts) / len(face_counts) if face_counts else 0
+            strategies.append('GENERAL' if (avg_faces > 1.2 or avg_faces < 0.5) else 'TRACK')
+        max_flip_frames = int(2.0 * fps)
+        for i in range(1, len(strategies) - 1):
+            dur = scenes[i][1].get_frames() - scenes[i][0].get_frames()
+            if (dur < max_flip_frames
+                    and strategies[i - 1] == strategies[i + 1] != strategies[i]):
+                strategies[i] = strategies[i - 1]
+        return strategies
+
+    cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
         return ['TRACK'] * len(scenes)
@@ -1396,12 +1493,19 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                         return resp.read()
 
                 segments = None
+                sidx_index = None
                 if hls:
                     playlist = _get_whole(fmt["url"])
                     total += len(playlist)
                     segments = light_source.parse_m3u8(
                         playlist.decode("utf-8", "replace"), fmt["url"])
-                for k, (s, e) in enumerate(spans):
+                else:
+                    init_bytes, dash_segs, head_n = light_source.fetch_sidx_index(_get)
+                    total += head_n
+                    sidx_index = (init_bytes, dash_segs)
+
+                def _fetch_one(item):
+                    k, (s, e) = item
                     part = os.path.join(output_dir, f".light-part-{k}.{'ts' if hls else 'mp4'}")
                     out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
                     try:
@@ -1410,14 +1514,41 @@ def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, ro
                                 _get_whole, segments, s + offset, e + offset, part)
                         else:
                             s0, s1, n = light_source.fetch_window_video(
-                                _get, s + offset, e + offset, part)
-                        total += n
+                                _get, s + offset, e + offset, part, index=sidx_index)
                         s0, s1 = s0 - offset, s1 - offset
                         light_source.mux_window(part, light_copy, s0, s1, out)
                     finally:
                         with contextlib.suppress(OSError):
                             os.remove(part)
-                    fetched.append({"file": out, "start": s0, "end": s1, "bytes": n})
+                    return k, {"file": out, "start": s0, "end": s1, "bytes": n}
+
+                try:
+                    win_workers = max(1, int(os.environ.get("LIGHT_WINDOW_WORKERS", "6") or 6))
+                except ValueError:
+                    win_workers = 6
+                items = list(enumerate(spans))
+                if win_workers > 1 and len(items) > 1:
+                    results = [None] * len(items)
+                    with ThreadPoolExecutor(max_workers=min(win_workers, len(items))) as ex:
+                        futs = [ex.submit(_fetch_one, it) for it in items]
+                        first_err = None
+                        for fut in futs:
+                            try:
+                                k, entry = fut.result()
+                                results[k] = entry
+                                fetched.append(entry)
+                                total += entry["bytes"]
+                            except Exception as exc:
+                                if first_err is None:
+                                    first_err = exc
+                        if first_err is not None:
+                            raise first_err
+                    fetched = [r for r in results if r is not None]
+                else:
+                    for it in items:
+                        _k, entry = _fetch_one(it)
+                        total += entry["bytes"]
+                        fetched.append(entry)
         ok = True
     except Exception as e:
         err = f"{type(e).__name__}: {str(e)[:200]}"
@@ -2479,9 +2610,9 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
                 print(f"   ⚠️ Combined hook+captions pass failed ({detail}) — "
                       f"burning them one at a time.")
                 # Never leave a half-written subtitled_ (or wm_ copy) behind.
-                for partial in (captioned, marked[2] if marked else None):
-                    if partial and os.path.exists(partial):
-                        os.remove(partial)
+                for leftover in (captioned, marked[2] if marked else None):
+                    if leftover and os.path.exists(leftover):
+                        os.remove(leftover)
         note(add_hook_to_video(clip_path, text, out_path, duration=seconds,
                                style=style, **place))
         print(f"   🪝 Hook burned ({style}, {seconds:g}s): {text}")
@@ -3647,10 +3778,34 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                            "reaction without context, routine driving and menu navigation are weak.")
             return prompt + guidance
 
-        for batch in score_batches(windows, SCORE_BATCH):
-            scored.extend(_run_stage_split(
-                client, model_name, batch, _score_prompt,
-                gemini_worker.ScoreResponse, "windows", costs, "score", checkpoint))
+        try:
+            llm_workers = max(1, int(os.environ.get(
+                "LLM_CONCURRENCY", "2" if llm_backend.active() else "6") or 1))
+        except ValueError:
+            print("⚠️ LLM_CONCURRENCY is not a whole number; using the default.")
+            llm_workers = 2 if llm_backend.active() else 6
+
+        # Batches run in parallel (LLM_CONCURRENCY); each keeps its own costs
+        # so the merged list stays in batch order, and each is still saved to
+        # and reused from the job's checkpoint.
+        batches = list(score_batches(windows, SCORE_BATCH))
+        if llm_workers > 1 and len(batches) > 1:
+            def _run_score_batch(batch):
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", local_costs, "score", checkpoint)
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(batches))) as ex:
+                for res, local_costs in ex.map(_run_score_batch, batches):
+                    scored.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for batch in batches:
+                scored.extend(_run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", costs, "score", checkpoint))
 
         # Shortlist the top windows; scale with duration so long videos surface
         # more candidates without exploding the detail call.
@@ -3733,10 +3888,27 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
             return build
 
         shorts = []
-        for group, (lo, hi) in zip(groups, bands):
-            shorts.extend(_run_stage_split(client, model_name, group,
-                                           _detail_prompt_for(lo, hi),
-                                           gemini_worker.DetailResponse, "shorts", costs, "detail", checkpoint))
+        detail_jobs = list(zip(groups, bands))
+        if llm_workers > 1 and len(detail_jobs) > 1:
+            def _run_detail_group(item):
+                group, (lo, hi) = item
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, group,
+                    _detail_prompt_for(lo, hi),
+                    gemini_worker.DetailResponse, "shorts", local_costs, "detail", checkpoint)
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(detail_jobs))) as ex:
+                for res, local_costs in ex.map(_run_detail_group, detail_jobs):
+                    shorts.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for group, (lo, hi) in detail_jobs:
+                shorts.extend(_run_stage_split(client, model_name, group,
+                                               _detail_prompt_for(lo, hi),
+                                               gemini_worker.DetailResponse, "shorts", costs, "detail",
+                                               checkpoint))
         if len(groups) > 1:
             shorts.sort(key=lambda s: float(s.get("start") or 0))
         if signals:
@@ -4588,7 +4760,7 @@ if __name__ == '__main__':
     # A game is watched, not read (gaming_moments.py): the crash is on the
     # screen and nobody narrates it. Without Gemini the transcript still works.
     import candidate_review
-    import content_types
+    import content_types  # noqa: F811 - this block also runs on its own (tests exec it)
     import viral_edit
     gaming = not exact_range and content_types.is_gaming(os.environ.get(content_types.OPTION))
     if gaming and not args.audio_first and os.environ.get("GEMINI_API_KEY"):
@@ -4911,13 +5083,6 @@ if __name__ == '__main__':
         except Exception as e:
             print(f"⚠️ Layout choice skipped ({e}) — using the default layout.")
 
-    # A light copy is too small for the 12 frames at 1024px the choice is
-    # measured on: a light job chooses once its full-quality windows are in.
-    if (staged_source is None and not (args.review_candidates or exact_range)
-            and layout_picker.ENABLED and framing_method == "legacy"
-            and output_format != "horizontal" and not light_mode):
-        _pick_layout(input_video)
-
     # Subtitles already burned into the source: trim them off each cut clip so
     # our captions are the only text layer (burned_subtitles.py). Only when we
     # caption at all, and never on a vertical source, which is passed through.
@@ -4942,8 +5107,25 @@ if __name__ == '__main__':
     want_subtitle_band = (staged_source is None and not args.skip_analysis and not args.review_candidates
                           and not ((args.render_candidates or args.replace_clip) and framing.gameplay_like(framing_method))
                           and os.environ.get("AUTO_CAPTIONS", "1").strip() != "0")
-    if want_subtitle_band and not light_mode:
-        source_subtitle_band = _subtitle_band(input_video)
+    # The layout choice and the burned-subtitle check each cost a Gemini
+    # round trip: they run beside the transcription (one background thread)
+    # and their answer is collected before anything reads it. A light copy is
+    # too small for the 12 frames at 1024px the choice is measured on: a
+    # light job chooses once its full-quality windows are in (below).
+    layout_now = want_layout and not light_mode
+    band_now = want_subtitle_band and not light_mode
+    _bg_layout_pool = None
+    _bg_layout_future = None
+    if layout_now or band_now:
+        def _run_layout_and_band():
+            if layout_now:
+                _pick_layout(input_video)
+            return _subtitle_band(input_video) if band_now else None
+        if args.skip_analysis:
+            source_subtitle_band = _run_layout_and_band()   # no transcription to overlap
+        else:
+            _bg_layout_pool = ThreadPoolExecutor(max_workers=1)
+            _bg_layout_future = _bg_layout_pool.submit(_run_layout_and_band)
     source_has_captions = bool(source_subtitle_band)
 
     # 2. Decision: Analyze clips or process whole?
@@ -5215,6 +5397,17 @@ if __name__ == '__main__':
                     if want_subtitle_band:
                         source_subtitle_band = _subtitle_band(win_paths[0], frames=frames)
 
+            if _bg_layout_future is not None:
+                # The background layout choice and subtitle check: collected
+                # before the band is read (and cleared for gameplay) below.
+                try:
+                    source_subtitle_band = _bg_layout_future.result()
+                except Exception as e:
+                    print(f"⚠️ Background layout/subtitle check failed: {type(e).__name__}: {e}")
+                finally:
+                    _bg_layout_pool.shutdown(wait=False)
+                    _bg_layout_future = None
+                    _bg_layout_pool = None
             source_has_captions = bool(source_subtitle_band)
             if framing.gameplay_like(framing_method) or hook_grounding.screen_video():
                 source_subtitle_band = None
@@ -5295,6 +5488,256 @@ if __name__ == '__main__':
             if not args.replace_clip:  # a replacement commits only once its clip is rendered
                 write_json_atomic(metadata_file, clips_data, indent=2)
                 print(f"   Saved metadata to {metadata_file}")
+
+            def _fused_declined(clip):
+                """Why the fused GPU pass cannot make this clip, or None."""
+                if framing_method != "legacy":
+                    return f"framing {framing_method}"
+                if exact_range:
+                    return "exact range"
+                if export_preset:
+                    return "export size"
+                if generation_look != "original" or generation_intro:
+                    return "look or intro"
+                if generation_endcard or generation_campaign:
+                    return "end card or campaign"
+                if generation_captions is not None:
+                    return "caption preset"
+                if source_has_captions or (clip.get("assessment") or {}).get("source_captions"):
+                    return "captions in the source"
+                if caption_transcript is not transcript:
+                    return "captions from another transcript"
+                return None
+
+            def _try_fused_gpu_clip(i, clip, src_for_clip, clip_ss, clip_to, clip_final_path):
+                """Single-pass GPU pipeline:
+                1) `osrender analyze` (1 NVDEC pass directly on source [ss, to]) +
+                   parallel audio-only loudnorm extract
+                2) TransNetV2 + memoized MediaPipe + trajectory in RAM (zero extra decodes)
+                3) Projected hook placement (zero OpenCV/MediaPipe on reframed clip)
+                4) `osrender` fused 1-pass (direct seek + CUDA reframe + hook + libass +
+                   watermark + audio mux + parallel dual-NVENC -> clean + burned MP4s)
+                Returns True when the clip is completely finished & announced,
+                or False to fall back seamlessly to the standard cut_clip pipeline.
+                """
+                if (output_format != "vertical"
+                        or source_subtitle_band
+                        or os.environ.get("GPU_FUSED", "1").strip() == "0"
+                        or os.environ.get("PRO_MODE", "off").strip().lower() == "auto"):
+                    return None
+                # The fused pass draws the reframe, the default hook and
+                # captions and the free mark, nothing else: a clip that needs
+                # any other layer (a framing other than legacy, an exact
+                # range, an export size, a look, an intro, an end card or a
+                # campaign, a caption preset, captions already in the source
+                # or from another transcript) takes the normal path.
+                why = _fused_declined(clip)
+                if why:
+                    print(f"   Clip {i+1}: fused GPU render skipped ({why}).")
+                    return None
+                import ffmpeg_utils
+                import gpu_analyze
+                import gpu_burn
+                import gpu_render
+                import hooks
+                import layout_ranges as _layouts
+                import punch_in
+                import reframe_v2
+                import watermarked
+
+                if not (gpu_analyze.usable(src_for_clip) and gpu_render.usable(src_for_clip)):
+                    return None
+
+                start, end = clip['start'], clip['end']
+                try:
+                    cut_max_fps = float(os.environ.get("CUT_MAX_FPS", "0") or 0)
+                except ValueError:
+                    cut_max_fps = 0.0
+
+                audio_tmp = os.path.join(
+                    output_dir, f".aud_{i}_{uuid.uuid4().hex[:8]}.m4a")
+                hook_png = None
+                audio_pool = ThreadPoolExecutor(max_workers=1)
+                audio_future = audio_pool.submit(
+                    ffmpeg_utils.extract_audio_clip, src_for_clip, audio_tmp, clip_ss, clip_to)
+                analysis = None
+                try:
+                    t_fused = time.time()
+                    analysis = gpu_analyze.analyze_clip(
+                        src_for_clip, clip_ss, clip_to,
+                        max_fps=cut_max_fps, stride=DETECT_STRIDE)
+                    if analysis is None:
+                        return None
+
+                    audio_for_plan = audio_future.result() if punch_in.ENABLED else None
+                    plan = reframe_v2.plan_from_analysis(
+                        analysis, ASPECT_RATIO, audio_path=audio_for_plan)
+                    if plan is None:
+                        return None
+
+                    # Write layout ranges sidecar & check if hook grounding is needed.
+                    _layouts.write(clip_final_path, plan["layout_entries"])
+                    clip['layout_ranges'] = _layouts.read(clip_final_path)
+                    if hook_grounding.wanted(clip['layout_ranges'], end - start):
+                        return None
+
+                    out_w, out_h = plan["out_w"], plan["out_h"]
+                    split_ranges = _layouts.split_ranges(clip['layout_ranges'])
+                    want_hook = (os.environ.get("AUTO_HOOK") == "1"
+                                 and bool((clip.get('viral_hook_text') or '').strip()))
+                    want_mark = (os.environ.get("WATERMARK") == "1"
+                                 and os.path.exists(watermark_logo_path()))
+
+                    # Plan captions (.ass) without encoding
+                    cap_plan = auto_caption_clip(
+                        clip_final_path, transcript, start, end,
+                        split_ranges=split_ranges, plan_only=True)
+                    ass_spec = None
+                    if cap_plan:
+                        vf, gen_id, ass_path = cap_plan
+                        parsed_ass = gpu_burn.parse_ass(vf)
+                        if parsed_ass is None:
+                            return None
+                        ass_spec = {"file": parsed_ass[0], "fonts_dir": parsed_ass[1]}
+
+                    # Plan hook overlay using projected faces (zero OpenCV / MediaPipe!)
+                    hook_spec = None
+                    hooked_path = None
+                    hook_cfg = None
+                    hook_plan = None
+                    if want_hook:
+                        hook_text = (clip.get('viral_hook_text') or '').strip()
+                        hook_style = os.environ.get("AUTO_HOOK_STYLE", "pill")
+                        if hook_style not in hooks.HOOK_STYLES:
+                            hook_style = "pill"
+                        try:
+                            hook_secs = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
+                        except ValueError:
+                            hook_secs = 5.0
+                        proj_faces = analysis.project_faces_for_hook(
+                            plan["plan_scenes"], out_w, out_h, 0.0, hook_secs)
+                        hook_plan = hooks.plan_hook_overlay(
+                            hook_text, out_w, out_h,
+                            stem=os.path.splitext(os.path.basename(clip_final_path))[0],
+                            position="auto", duration=hook_secs, style=hook_style,
+                            layout_ranges=clip['layout_ranges'],
+                            has_captions=bool(cap_plan),
+                            precomputed_faces=proj_faces)
+                        hook_png = hook_plan["img_path"]
+                        hooked_path = os.path.join(
+                            output_dir, f"hooked_{int(time.time())}_{os.path.basename(clip_final_path)}")
+                        hook_spec = {
+                            "image": hook_png,
+                            "x": int(hook_plan["x"]),
+                            "y": int(hook_plan["y"]),
+                            "until": float(hook_secs) if hook_secs else None,
+                        }
+                        hook_cfg = {
+                            "text": hook_text, "style": hook_style, "position": "auto",
+                            "duration_seconds": hook_secs,
+                        }
+                        if hook_plan.get("y_frac") is not None:
+                            hook_cfg["y"] = hook_plan["y_frac"]
+
+                    # Plan watermark (in-process PNG via libswscale in osrender)
+                    mark_spec = None
+                    if want_mark:
+                        parsed_mark = gpu_burn.parse_mark(watermark_filter, out_w, out_h)
+                        if parsed_mark is None:
+                            return False
+                        _chain, mx, my = parsed_mark
+                        mark_spec = {
+                            "image": watermark_logo_path(),
+                            "scale_w": max(80, int(out_w * WATERMARK_WIDTH_RATIO)),
+                            "opacity": float(WATERMARK_OPACITY),
+                            "x": int(mx),
+                            "y": int(my),
+                            "until": None,
+                        }
+
+                    # Determine exact output files matching legacy naming conventions
+                    burn_outputs = [{"stage": "clean", "path": clip_final_path}]
+                    hook_lazy = bool(hook_spec and cap_plan and hooks.LAZY)
+                    clean_lazy = bool(want_mark and cap_plan and clean_twin.lazy())
+                    captioned_path = None
+                    marked_path = None
+
+                    if hook_spec and not hook_lazy:
+                        burn_outputs.append({"stage": "hook", "path": hooked_path})
+
+                    if cap_plan:
+                        base_for_subs = hooked_path if hook_spec else clip_final_path
+                        captioned_path = os.path.join(
+                            output_dir, f"subtitled_{gen_id}_{os.path.basename(base_for_subs)}")
+                        if not clean_lazy:
+                            burn_outputs.append({"stage": "ass", "path": captioned_path})
+                        if want_mark:
+                            marked_path = os.path.join(
+                                output_dir, watermarked.marked_name(captioned_path))
+                            burn_outputs.append({"stage": "mark", "path": marked_path})
+                    elif want_mark:
+                        base_for_mark = hooked_path if hook_spec else clip_final_path
+                        marked_path = os.path.join(
+                            output_dir, watermarked.marked_name(base_for_mark))
+                        burn_outputs.append({"stage": "mark", "path": marked_path})
+
+                    burn_cfg = {"outputs": burn_outputs}
+                    if hook_spec:
+                        burn_cfg["hook"] = hook_spec
+                    if ass_spec:
+                        burn_cfg["ass"] = ass_spec
+                    if mark_spec:
+                        burn_cfg["mark"] = mark_spec
+
+                    audio_ready = audio_for_plan if punch_in.ENABLED else audio_future.result()
+
+                    ok = gpu_render.render_fused(
+                        src_for_clip,
+                        plan["plan_scenes"],
+                        out_w, out_h, plan["fps"],
+                        plan["expected_frames"],
+                        ss_clip=clip_ss,
+                        to_clip=clip_to,
+                        keep_every=analysis.keep_every,
+                        audio_input=audio_ready,
+                        burn=burn_cfg,
+                    )
+                    if not ok:
+                        return False
+
+                    # Persist lazy recipes identically to hooks.add_hook_to_video / clean_twin
+                    if hook_lazy and hook_plan:
+                        hooks._write_recipe(
+                            hooked_path, clip_final_path, hook_png,
+                            hook_plan["x"], hook_plan["y"], hook_cfg["duration_seconds"])
+                    if clean_lazy and cap_plan:
+                        clean_twin.write_recipe(
+                            captioned_path,
+                            hooked_path if hook_spec else clip_final_path,
+                            cap_plan[2])
+                    if hook_cfg is not None:
+                        clip['auto_hook'] = hook_cfg
+                    # Pro-mode suggestion check (fast, runs only if PRO_MODE=suggest)
+                    if os.environ.get("PRO_MODE", "off").strip().lower() == "suggest":
+                        pro_clip(clip_final_path, clip, transcript)
+
+                    served = marked_path or captioned_path or hooked_path or clip_final_path
+                    print(f"   ⏱️ Fused clip {i+1} total: {time.time() - t_fused:.2f}s")
+                    print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
+                    return served
+                except Exception as e:
+                    print(f"   ⚠️ Fused GPU path error ({type(e).__name__}: {e}); falling back")
+                    return None
+                finally:
+                    if analysis is not None:
+                        analysis.close()
+                    audio_pool.shutdown(wait=False)
+                    for tmpf in (audio_tmp, hook_png):
+                        if tmpf and os.path.exists(tmpf):
+                            try:
+                                os.remove(tmpf)
+                            except OSError:
+                                pass
 
             # 5. Process clips in parallel: each worker cuts + renders one
             # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
@@ -5388,6 +5831,14 @@ if __name__ == '__main__':
                             "source_width": source_size[0], "source_height": source_size[1],
                             "upscaled": 0 < min(source_size) < min(output_size),
                         }
+                    # The fused GPU pass (one decode: reframe, hook, captions,
+                    # mark) when this host has it and the clip needs nothing
+                    # more; anything else, or any failure, renders below.
+                    fused_served = _try_fused_gpu_clip(
+                        i, clip, source_path, source_start, source_end, clip_final_path)
+                    if fused_served:
+                        print(f"CLIP_READY {i} {os.path.basename(fused_served)}")
+                        return True
                     # Layer order: the canonical reframe stays CLEAN, the hook
                     # is a derived hooked_ file, captions go last on top of
                     # whichever is current, and on the free plan the served
@@ -5650,6 +6101,19 @@ if __name__ == '__main__':
                 finally:
                     if os.path.exists(clip_temp_path):
                         os.remove(clip_temp_path)
+
+            # Pre-warm TransNetV2 + YOLO on GPU once before the clip worker pool
+            # starts so 6 parallel threads never pile up behind cold weight loads.
+            if os.environ.get("GPU_FUSED", "1").strip() != "0":
+                try:
+                    import scene_detection as _sd_warm
+                    _sd_warm.warm_model()
+                except Exception as e:  # noqa: BLE001 - a cold start is only slower
+                    print(f"⚠️ Scene model warm-up skipped: {type(e).__name__}: {e}")
+                try:
+                    warm_person_detector()
+                except Exception as e:  # noqa: BLE001 - a cold start is only slower
+                    print(f"⚠️ YOLO warm-up skipped: {type(e).__name__}: {e}")
 
             # 6, not 3: measured side by side on the GPU host at load 48-67, a 7-clip
             # job finished 16% sooner with the same CPU, and the peak VRAM stayed

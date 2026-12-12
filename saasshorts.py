@@ -23,7 +23,7 @@ import subprocess
 from ffmpeg_utils import video_encode_args, DELIVERY, mark_ai_generated
 import httpx
 from urllib.parse import urljoin, urlparse
-from typing import Optional, List, Dict, Callable
+from typing import List, Dict, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 

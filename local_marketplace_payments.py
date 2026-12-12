@@ -4,7 +4,6 @@ Payment calls require owner actions or the separately enabled automatic payout
 setting. Verified charges are funding, not escrow; a Connect transfer is not
 confirmation of a bank settlement.
 """
-import asyncio
 import hashlib
 import json
 import os
@@ -259,10 +258,10 @@ class Payments:
                     raise HTTPException(409, "This interrupted funding request needs provider-dashboard reconciliation before a new checkout is created.")
                 record = previous
             else:
-                outstanding = sum(__import__("json").loads(row[0])["amount_cents"] for row in connection.execute(
+                outstanding = sum(json.loads(row[0])["amount_cents"] for row in connection.execute(
                     "SELECT data FROM records WHERE collection='funding'")
-                    if __import__("json").loads(row[0])["campaign_id"] == campaign_id
-                    and __import__("json").loads(row[0])["status"] in ("creating", "open", "unconfirmed"))
+                    if json.loads(row[0])["campaign_id"] == campaign_id
+                    and json.loads(row[0])["status"] in ("creating", "open", "unconfirmed"))
                 if body.amount_cents + campaign.get("funded_cents", 0) + outstanding > campaign["budget_cents"]:
                     raise HTTPException(409, "Funding would exceed the campaign budget, including pending checkouts.")
                 record = {"id": ident, "request_id": str(body.request_id), "campaign_id": campaign_id, "amount_cents": body.amount_cents,

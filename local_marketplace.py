@@ -3,6 +3,7 @@
 Budgets are spending limits, not deposits. Settlement entries record receipts
 supplied by the operator; this module never moves money.
 """
+import asyncio
 import re
 import uuid
 from datetime import datetime, timezone
@@ -222,7 +223,7 @@ def build_router(output_dir):
     @router.post("/campaigns/{ident}/submissions")
     async def submit(ident: str, body: Submission, request: Request):
         require_local_admin(request)
-        await __import__("asyncio").to_thread(public_url, body.post_url)
+        await asyncio.to_thread(public_url, body.post_url)
         # Normalize the fragment away; the same post cannot earn twice.
         url = canonical_post(body.post_url, body.platform)
         import hashlib
@@ -253,7 +254,7 @@ def build_router(output_dir):
         existing = store().get("submissions", ident)
         if existing and (existing.get("native") or existing.get("tracked_post_id")):
             from local_campaign_rewards import Rewards
-            await __import__("asyncio").to_thread(Rewards(output_dir).review, ident, body.status, body.review_note)
+            await asyncio.to_thread(Rewards(output_dir).review, ident, body.status, body.review_note)
             return store().get("submissions", ident)
         from local_marketplace_payments import key, fingerprint
         provider_fingerprint = fingerprint(key(output_dir()) or "")
@@ -286,7 +287,7 @@ def build_router(output_dir):
     @router.put("/submissions/{ident}/metrics")
     async def metrics(ident: str, body: Metrics, request: Request):
         require_local_admin(request)
-        await __import__("asyncio").to_thread(public_url, body.source_url)
+        await asyncio.to_thread(public_url, body.source_url)
         if body.observed_at > datetime.now(timezone.utc):
             raise HTTPException(400, "The observation cannot be in the future")
         with store().transaction() as connection:

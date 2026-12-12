@@ -5,7 +5,6 @@ import os
 import tempfile
 import re
 import shutil
-import textwrap
 import subprocess
 import urllib.request
 import uuid
@@ -479,7 +478,7 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
 
 def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, style, font,
                 video_width, video_height, duration, ranges, has_captions, first_dims,
-                face_aware=True, start=0.0, design=None):
+                face_aware=True, start=0.0, design=None, precomputed_faces=None):
     """position='auto': pick the height (and, only if every height covers a
     face, a smaller text) with hook_placement. Returns {"image": (path, w, h),
     "y_px", "y", "scale"}, or None to fall back to the legacy top spot (no
@@ -488,14 +487,23 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
     import layout_ranges as _layouts
 
     window_end = start + (float(duration) if duration else hook_placement.DEFAULT_WINDOW)
-    if ranges is None:
+    if ranges is None and video_path:
         ranges = _layouts.read(video_path)
     ranges = _layouts.normalise(ranges)
     bands = hook_placement.caption_bands(ranges, start, window_end, has_captions)
     # A WIDE picture floats in blur: keep the hook in the blur when it fits,
     # and only fall back to the caption-only rule when it does not.
     pictures = hook_placement.content_bands(ranges, start, window_end)
-    frames = hook_placement.detect_faces(video_path, start, window_end) if face_aware else []
+    # Faces: the caller's (the fused GPU render already projected them, so
+    # the clip is not decoded again), none when face_aware is off (a plan
+    # made before the clip exists), else read from the video. None (nothing
+    # readable) keeps the top spot below.
+    if precomputed_faces is not None:
+        frames = precomputed_faces
+    elif not face_aware:
+        frames = []
+    else:
+        frames = hook_placement.detect_faces(video_path, start, window_end)
     if frames is None:
         print("   ℹ️ Hook placement: no frames read, keeping the top spot.")
         return None
@@ -554,7 +562,8 @@ def seam_hook_y(ranges, video_height, box_h):
 
 def _positioned_image(video_path, text, image_path, width, height, *, position,
                       font_scale, style, font, duration, layout_ranges,
-                      has_captions, face_aware, start=0.0, design=None):
+                      has_captions, face_aware, start=0.0, design=None,
+                      precomputed_faces=None):
     target_width = int(width * 0.9)
     _, box_w, box_h = create_hook_image(text, target_width, image_path,
                                         font_scale=font_scale, style=style, font=font,
@@ -564,7 +573,7 @@ def _positioned_image(video_path, text, image_path, width, height, *, position,
         placed = _auto_place(video_path, text, target_width, image_path, font_scale,
                              style, font, width, height, duration, layout_ranges,
                              has_captions, (box_w, box_h), face_aware, start=start,
-                             design=design)
+                             design=design, precomputed_faces=precomputed_faces)
         if placed:
             _, box_w, box_h = placed["image"]
     if placed:
@@ -644,6 +653,36 @@ def add_hook_and_cta_to_video(video_path, text, output_path, *, cta, position="a
         result = _run_encode(cmd, video_path, [output_path])
         if result.returncode != 0 and not finished_before_crash(result, [output_path]):
             raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
+
+
+def plan_hook_overlay(text, video_width, video_height, stem="clip", position="auto",
+                      font_scale=1.0, duration=5.0, style="pill", font=None,
+                      layout_ranges=None, has_captions=True, precomputed_faces=None,
+                      design=None):
+    """Build the hook PNG and compute where it goes without touching an
+    encoded clip, for the fused GPU render+burn path: placement uses the
+    face boxes it already projected (``precomputed_faces``) instead of
+    decoding the reframed clip again. Same drawing and placement as
+    plan_overlay / add_hook_to_video (one code path: _positioned_image).
+    Returns {"img_path", "x", "y", "y_frac", "scale", "height"}; the caller
+    removes ``img_path``."""
+    image = os.path.join(
+        tempfile.gettempdir(),
+        f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
+    x, y, box_h, placed = _positioned_image(
+        None, text, image, video_width, video_height, position=position,
+        font_scale=font_scale, style=style, font=font, duration=duration,
+        layout_ranges=layout_ranges, has_captions=has_captions, face_aware=True,
+        design=design, precomputed_faces=precomputed_faces)
+    print(f"🎬 Overlaying hook: '{text}' at {x},{y}")
+    return {
+        "img_path": image,
+        "x": x,
+        "y": y,
+        "y_frac": placed["y"] if placed else None,
+        "scale": placed["scale"] if placed else 1.0,
+        "height": round(box_h / video_height, 3),
+    }
 
 
 def add_hook_to_video(video_path, text, output_path, position="top", font_scale=1.0, duration=None, style="pill",

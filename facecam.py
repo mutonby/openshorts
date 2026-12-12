@@ -233,7 +233,6 @@ def _motion_columns(frames, pairs):
     """Changed pixels per column between frames ~0.1 s apart (the action),
     at analysis width. None without usable pairs."""
     import cv2
-    import numpy as np
 
     profile = None
     for a, b in zip(frames, pairs):

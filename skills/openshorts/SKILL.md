@@ -26,7 +26,9 @@ Two equivalent surfaces; prefer MCP when the client supports it:
 - **MCP** (streamable HTTP): `https://mcp.openshorts.app/mcp` with header
   `Authorization: Bearer osk_...`. Eight tools: `process_video`,
   `create_upload`, `get_job_status`, `list_clips`, `get_quota`, `add_subtitles`, `recut_clip`,
-  `publish_clip`.
+  `publish_clip`. A ninth, `send_feedback`, is optional: it reports a tool
+  that is missing, keeps failing or is confusing to the OpenShorts team
+  (describe the tools, never the user's videos or links).
 - **REST**: same key against `https://api.openshorts.app`. Exact payloads and
   error shapes are in `reference.md`; read it before the first HTTP call.
 

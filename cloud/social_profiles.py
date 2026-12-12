@@ -6,7 +6,7 @@ the user connects their socials on a page that looks like OpenShorts.
 
 Docs: https://docs.upload-post.com/guides/user-profile-integration
 """
-import httpx
+import httpx  # noqa: F401 - tests patch social_profiles.httpx
 import social_platforms
 from fastapi import APIRouter, Request, HTTPException
 from sqlalchemy.dialects.postgresql import insert as pg_insert

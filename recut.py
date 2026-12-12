@@ -16,7 +16,6 @@ Two render paths:
   with the same engine the pipeline used.
 """
 
-import json
 import math
 import os
 import shutil

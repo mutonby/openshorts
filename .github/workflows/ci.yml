@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
@@ -24,8 +28,8 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s
-          --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
     env:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/openshorts_test
     steps:
@@ -33,6 +37,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       # Everything the collected tests import at module level, WITHOUT the
       # heavy ML stack (torch/ultralytics/mediapipe/faster-whisper) — the
       # pipeline modules import those lazily behind their feature gates, and
@@ -46,15 +53,15 @@ jobs:
       # ships rather than whatever is newest.
       - name: Install test dependencies
         run: >
-          pip install -c requirements-cpu.lock -r requirements-billing.txt
-          pytest pillow httpx pydantic sqlalchemy greenlet numpy scipy
+          uv pip install --system -c requirements-cpu.lock -r requirements-billing.txt
+          pytest pytest-xdist pillow httpx pydantic sqlalchemy greenlet numpy scipy
           opencv-python-headless python-dotenv google-genai fastapi boto3
           PyJWT email-validator python-multipart asyncpg
       - name: Run tests
         shell: bash
         run: |
           set -o pipefail
-          pytest tests/ -v -rs | tee pytest.log
+          pytest tests/ -v -rs -n 2 --dist loadfile | tee pytest.log
       # A billing test that skips because its module cannot be imported is a
       # gap, not a pass.
       - name: No billing test skipped for a missing module

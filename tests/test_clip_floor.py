@@ -136,8 +136,12 @@ def test_a_two_hour_source_gives_the_clips_of_two_hours(monkeypatch):
     # It was 6-12 clips whatever the length. Now: four stretches of the video,
     # one detail call each, and at least a clip per five minutes.
     assert len(calls) == 4 and all(len(c) == 10 for c in calls)
-    starts = [float(w["start"]) for c in calls for w in c]
-    assert starts == sorted(starts)                         # each call its own stretch
+    # Each call its own stretch: the calls may run in parallel
+    # (LLM_CONCURRENCY), so they are put in order by where they start, and
+    # their windows must then run in order with no overlap between calls.
+    by_stretch = sorted(calls, key=lambda c: float(c[0]["start"]))
+    starts = [float(w["start"]) for c in by_stretch for w in c]
+    assert starts == sorted(starts) and len(set(starts)) == len(starts)
     assert 24 <= len(clips) <= 48
     assert max(c["start"] for c in clips) > 3600            # from the second hour too
     assert [c["start"] for c in clips] == sorted(c["start"] for c in clips)

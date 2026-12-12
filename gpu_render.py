@@ -369,8 +369,8 @@ def nvenc_slot():
         max_wait = int(os.environ.get("NVENC_SLOT_WAIT", "600"))
     except ValueError:
         max_wait = 600
-    held, waited = None, 0
-    while held is None and waited <= max_wait:
+    held, t0 = None, time.monotonic()
+    while held is None and (time.monotonic() - t0) <= max_wait:
         for i in range(slots):
             try:
                 f = open(os.path.join(lock_dir, f".nvenc-{i}.lock"), "a")
@@ -383,8 +383,8 @@ def nvenc_slot():
             except OSError:
                 f.close()
         if held is None:
-            time.sleep(1)
-            waited += 1
+            time.sleep(0.05)
+    waited = int(time.monotonic() - t0)
     _note_nvenc_wait(waited)
     try:
         yield
@@ -393,22 +393,29 @@ def nvenc_slot():
             held.close()
 
 
+def build_plan_scenes(scenes, src_w, src_h, out_w, out_h, fps):
+    """Translate `scenes` [(ss, dur, graph, boxes)] into osrender JSON scenes.
+    Returns `(plan_scenes, expected_frames)` or raises `Unsupported`."""
+    plan_scenes = []
+    expected = 0
+    for ss, dur, graph, boxes in scenes:
+        if boxes is not None:
+            layers = [track_layer(boxes, src_w, src_h, out_w, out_h, fps)]
+        else:
+            layers = layers_from_graph(graph, src_w, src_h, out_w, out_h)
+        plan_scenes.append({"ss": ss, "dur": dur, "layers": layers})
+        expected += round(dur * fps)
+    return plan_scenes, expected
+
+
 def render(input_video, scenes, src_w, src_h, out_w, out_h, fps, output, overlay=None):
     """Render ``scenes`` of ``input_video`` into ``output`` (video only).
 
     ``scenes``: [(ss, dur, graph, boxes)] — ``boxes`` (per-frame crop boxes)
     for TRACK scenes, else the scene's filtergraph. Returns False, without
     raising, whenever the ffmpeg path should render instead."""
-    plan_scenes = []
-    expected = 0
     try:
-        for ss, dur, graph, boxes in scenes:
-            if boxes is not None:
-                layers = [track_layer(boxes, src_w, src_h, out_w, out_h, fps)]
-            else:
-                layers = layers_from_graph(graph, src_w, src_h, out_w, out_h)
-            plan_scenes.append({"ss": ss, "dur": dur, "layers": layers})
-            expected += round(dur * fps)
+        plan_scenes, expected = build_plan_scenes(scenes, src_w, src_h, out_w, out_h, fps)
     except Unsupported as e:
         print(f"   ↪️ GPU render skipped ({e}); rendering with ffmpeg")
         return False
@@ -439,6 +446,87 @@ def render(input_video, scenes, src_w, src_h, out_w, out_h, fps, output, overlay
         return True
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"   ⚠️ GPU render failed ({e}); rendering with ffmpeg")
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(plan_path)
+
+
+def render_fused(input_video, plan_scenes, out_w, out_h, fps, expected_frames,
+                 ss_clip, to_clip, keep_every=1, audio_input=None, burn=None,
+                 fallback_output=None):
+    """Single-pass direct-seek GPU render + hook/captions/watermark burn + audio mux.
+
+    Decodes `[ss_clip, to_clip]` ONCE from `input_video` on NVDEC, composes each
+    reframed frame on CUDA, applies optional hook + libass + watermark stages in
+    VRAM, muxes `audio_input` with `+faststart`, and encodes every requested
+    output (`clean`, `hook`, `ass`, `mark`) simultaneously on parallel NVENC
+    threads. Returns True iff all outputs succeeded and frame count matches.
+    """
+    from ffmpeg_utils import QUALITY
+    threads = os.environ.get("FFMPEG_THREADS", "2")
+    plan = {
+        "out_w": out_w,
+        "out_h": out_h,
+        "fps": fps,
+        "encoder": encoder_options(QUALITY_FAST),
+        "scenes": plan_scenes,
+        "threads": int(threads) if threads.isdigit() else 2,
+        "ss_clip": float(ss_clip),
+        "to_clip": float(to_clip),
+        "keep_every": int(keep_every) if keep_every else 1,
+    }
+    if audio_input:
+        plan["audio_input"] = audio_input
+    if burn:
+        burn_cfg = dict(burn)
+        burn_cfg.setdefault("encoder", encoder_options(QUALITY))
+        plan["burn"] = burn_cfg
+        out_paths = [o["path"] for o in burn_cfg.get("outputs") or []]
+    else:
+        out_paths = [fallback_output] if fallback_output else []
+    if not out_paths:
+        return False
+
+    fd, plan_path = tempfile.mkstemp(suffix=".json", prefix="osfused_")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(plan, f)
+        dur = max(float(to_clip) - float(ss_clip), 1.0)
+        timeout = max(MIN_TIMEOUT, TIMEOUT_PER_SECOND * dur)
+        with nvenc_slot():
+            started = time.time()
+            result = subprocess.run([BIN, input_video, plan_path, out_paths[0]],
+                                    capture_output=True, text=True, timeout=timeout)
+        m = re.search(r"osrender: (\d+) frames", result.stderr or "")
+        frames = int(m.group(1)) if m else 0
+        tol = max(3, len(plan_scenes) + 1)
+        if result.returncode != 0 or abs(frames - expected_frames) > tol:
+            why = ((result.stderr or "").strip().splitlines()[-1:] or ["no output"])[0][:200]
+            if result.returncode == 0:
+                why = f"{frames} frames, expected {expected_frames}"
+            print(f"   ⚠️ Fused GPU render failed ({why}); falling back")
+            for p in out_paths:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(p):
+                        os.remove(p)
+            return False
+        if not all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in out_paths):
+            print("   ⚠️ Fused GPU render left an output missing; falling back")
+            for p in out_paths:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(p):
+                        os.remove(p)
+            return False
+        elapsed = time.time() - started
+        print(f"   ⚡ Fused GPU render+burn: {frames} frames x {len(out_paths)} in {elapsed:.2f}s ({frames * len(out_paths) / max(elapsed, 1e-3):.0f} out-fps)")
+        return True
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"   ⚠️ Fused GPU render failed ({e}); falling back")
+        for p in out_paths:
+            with contextlib.suppress(OSError):
+                if os.path.exists(p):
+                    os.remove(p)
         return False
     finally:
         with contextlib.suppress(OSError):

@@ -45,7 +45,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from . import analytics, config, database
-from .auth import get_current_user_required, get_session_user_required
+from .auth import get_session_user_required
+from .auth import get_current_user_required  # noqa: F401 - patched here by the billing tests
 from .models import CancellationFeedback, Subscription
 
 router = APIRouter()

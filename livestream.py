@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
+import env_numbers
 import json
 import math
 import os
@@ -15,7 +16,6 @@ from threading import Event, Lock
 import time
 from urllib.parse import urlsplit
 
-import chat_hype
 from download_progress import DownloadProgress, twitch_hls_options
 import highlight_context
 import highlight_signals
@@ -546,20 +546,7 @@ def imported_chat(directory):
                  (file := Path(directory, ".highlight", f"imported-chat.{extension}")).is_file()), None)
 
 
-def _env_seconds(name, default, lo=None, hi=None):
-    """A numeric setting; a typo or an empty value is the default, never a
-    crash after the audio and the transcript are already paid for."""
-    try:
-        value = float(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        value = default
-    if not math.isfinite(value):
-        value = default
-    if lo is not None:
-        value = max(lo, value)
-    if hi is not None:
-        value = min(hi, value)
-    return value
+_env_seconds = env_numbers.number   # one definition for both engines
 
 
 def attach_recorded_chat(info, directory, duration, *, start=0.0):

@@ -6,7 +6,6 @@ Everything here is read lazily from environment variables so that importing the
 """
 import os
 import math
-from functools import lru_cache
 
 
 def _flag(name: str, default: str = "") -> bool:

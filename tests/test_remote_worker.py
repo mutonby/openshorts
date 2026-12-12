@@ -1053,7 +1053,7 @@ json.dump({"shorts": [{"title": "a"}, {"title": "b"}]},
           open(os.path.join(out, "V_metadata.json"), "w"))
 open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
 print("CLIP_READY 0 V_clip_1.mp4", flush=True)
-time.sleep(1)
+time.sleep(0.1)
 open(os.path.join(out, "V_clip_2.mp4"), "wb").write(b"2" * 10)
 open(os.path.join(out, ".marked"), "w").write("1")
 print("CLIP_READY 1 V_clip_2.mp4", flush=True)
@@ -1098,7 +1098,8 @@ def test_end_to_end_with_the_real_worker(api, monkeypatch, tmp_path):
     (host / "main.py").write_text(STUB_MAIN)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
-               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
                GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
     worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
                               cwd=str(host), env=env, stdout=subprocess.PIPE,
@@ -1107,7 +1108,7 @@ def test_end_to_end_with_the_real_worker(api, monkeypatch, tmp_path):
         deadline = time.time() + 40
         job = m.jobs[job_id]
         while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
-            time.sleep(0.2)
+            time.sleep(0.02)
     finally:
         worker.terminate()
         out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
@@ -1524,7 +1525,8 @@ def test_end_to_end_with_a_worker_that_fetches_the_link(api, monkeypatch, tmp_pa
     (host / "main.py").write_text(STUB_MAIN_LINK)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
-               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
                WORKER_SOURCE_ONLY="1", WORKER_DOWNLOADS="1", JOB_NICE="0",
                GEMINI_API_KEY="the-workers-own-key", YOUTUBE_COOKIES="the-operators-own")
     if not fetches:
@@ -1537,7 +1539,7 @@ def test_end_to_end_with_a_worker_that_fetches_the_link(api, monkeypatch, tmp_pa
         job = m.jobs[job_id]
         while time.time() < deadline and (job["status"] not in ("completed", "failed")
                                           or job_id in m._running_jobs):
-            time.sleep(0.2)
+            time.sleep(0.02)
     finally:
         worker.terminate()
         out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
@@ -1761,7 +1763,7 @@ print("LIGHT_WINDOWS_WANTED [[12.0, 38.0]]", flush=True)
 plan = os.path.join(out, ".light.json")
 deadline = time.time() + 20
 while not os.path.exists(plan) and time.time() < deadline:
-    time.sleep(0.1)
+    time.sleep(0.02)
 w = json.load(open(plan))["windows"][0]
 print("WINDOW %s %s %s" % (w["start"], w["end"],
                            open(os.path.join(out, w["file"]), "rb").read().decode()), flush=True)
@@ -1809,7 +1811,8 @@ def test_end_to_end_a_light_job_on_the_real_worker(api, monkeypatch, tmp_path):
     (host / "main.py").write_text(STUB_LIGHT_MAIN)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
-               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
                GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
     worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
                               cwd=str(host), env=env, stdout=subprocess.PIPE,
@@ -1818,7 +1821,7 @@ def test_end_to_end_a_light_job_on_the_real_worker(api, monkeypatch, tmp_path):
         deadline = time.time() + 40
         job = m.jobs[job_id]
         while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
-            time.sleep(0.2)
+            time.sleep(0.02)
     finally:
         worker.terminate()
         out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")

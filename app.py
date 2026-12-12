@@ -1,4 +1,5 @@
 import os
+import logging
 from pathlib import Path
 import llm_backend
 import re
@@ -33,9 +34,8 @@ from typing import Annotated, Any, Dict, Optional, List, Literal
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (HTMLResponse, FileResponse, JSONResponse, StreamingResponse,
-                               RedirectResponse, Response)
+                               RedirectResponse)
 from starlette.background import BackgroundTask
 from pydantic import AwareDatetime, BaseModel, Field, StrictInt, HttpUrl
 from s3_uploader import upload_job_artifacts, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
@@ -2822,6 +2822,9 @@ async def _resume_scan():
             print(f"⚠️ Resume scan failed: {e}")
 
 
+_DRAIN_POLL_SECONDS = 1.0
+
+
 async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
                            hard_exit_after=None):
     """Wait for running jobs (bounded), let the proxy notice we are not ready,
@@ -2833,7 +2836,7 @@ async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
     # A delivery (R2 upload, webhook, emails) runs after its job left the GPU
     # slot: wait for those too, so a deploy cuts none of them.
     while (_running_jobs or _delivering_jobs or _webhook_tasks) and time.time() < deadline:
-        await asyncio.sleep(1)
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, max(0.01, deadline - time.time())))
     if _running_jobs or _delivering_jobs:
         print(f"⏱️ Drain timeout after {timeout}s with {len(_running_jobs)} job(s) still "
               f"running and {len(_delivering_jobs)} delivering — they will resume on "
@@ -4145,16 +4148,20 @@ def _light_partial_ok(partial) -> bool:
 
 
 def _apply_light_source(env, free, partial, url=None):
-    """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
-    too, while the light copy of the whole video is the cheaper fetch
-    (``_light_partial_ok``); and only a YouTube link: an upload
-    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
-    as a remote worker's light job (it would wait for windows nobody sends).
-    A remote worker is sent the light copy only if it asks for windows
-    (``_remote_light_source``)."""
-    if (free and env.get("CLIP_VISUAL_DISCOVERY") != "1" and _light_partial_ok(partial) and _light_source_link(url)
-            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
+    """Download a light copy and fetch only the clips' windows in full quality
+    (light_source.py) for eligible YouTube links: free jobs when
+    ``FREE_LIGHT_SOURCE=1`` and paid jobs when ``PAID_LIGHT_SOURCE=1``.
+    Partial jobs also qualify while the light copy of the whole video is the
+    cheaper fetch (``_light_partial_ok``). Never with on-screen discovery
+    (``CLIP_VISUAL_DISCOVERY``: it watches the whole source). Uploads never run
+    light: an upload has no windows to fetch, and main.py reads
+    ``LIGHT_SOURCE`` with ``-i`` as a remote worker's light job (it would wait
+    for windows nobody sends). A remote worker is sent the light copy only if
+    it asks for windows (``_remote_light_source``)."""
+    want_free = free and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"
+    want_paid = (not free) and os.environ.get("PAID_LIGHT_SOURCE", "").strip() == "1"
+    if ((want_free or want_paid) and env.get("CLIP_VISUAL_DISCOVERY") != "1"
+            and _light_partial_ok(partial) and _light_source_link(url)):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)
@@ -5964,7 +5971,7 @@ app.add_middleware(rate_limit.TrafficPolicy, output_dir=lambda: OUTPUT_DIR)
 import robots_headers
 
 
-class _QuietAccessLog(__import__("logging").Filter):
+class _QuietAccessLog(logging.Filter):
     """Drop the access-log line of a successful status poll, config read or
     remote-worker call: they are most of the traffic, and every line is a
     write on the event loop (and into the log spool). Errors (>= 400) on
@@ -5983,7 +5990,7 @@ class _QuietAccessLog(__import__("logging").Filter):
         return True
 
 
-__import__("logging").getLogger("uvicorn.access").addFilter(_QuietAccessLog())
+logging.getLogger("uvicorn.access").addFilter(_QuietAccessLog())
 
 # Cloud mode: attach middleware + routers at import time (before the app serves).
 if BILLING_ENABLED:
@@ -10516,7 +10523,7 @@ async def restore_project(job_id: str, request: Request):
     from sqlalchemy import select
     from cloud.auth import get_current_user_required
     from cloud.models import Project
-    from cloud import database as cloud_db, storage as cloud_storage
+    from cloud import database as cloud_db
 
     user = await get_current_user_required(request)
     async with cloud_db.session() as s:
