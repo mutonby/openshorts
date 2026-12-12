@@ -22,6 +22,18 @@
        eyeballed): Google truncates past roughly that width, and a truncated
        description is a worse answer than a shorter deliberate one. -->
   <title>OpenShorts: Free AI Clip Maker &amp; Clipping Tool, Open Source</title>
+  <!-- On a self-host install (any host but the upstream domain: localhost, a
+       LAN name or IP, the owner's domain) the app is Klipperz from the first
+       paint; main.jsx does the same once it loads. The hosted site on the
+       upstream domain is unchanged. Same test as lib/brand.js isUpstreamHost. -->
+  <script>
+    if (!/(^|\.)openshorts\.app$/i.test(location.hostname.replace(/\.$/, ''))) {
+      document.title = "Klipperz";
+      var icon = document.querySelector('link[rel="icon"]');
+      icon.type = "image/svg+xml";
+      icon.href = "/logo-klipperz.svg";
+    }
+  </script>
   <meta name="description" content="Paste a YouTube link and get 9:16 clips with captions in minutes. Free plan, paid from $12/mo, or self-host free under MIT. Open source, no lock-in." />
   <meta name="author" content="OpenShorts" />
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />

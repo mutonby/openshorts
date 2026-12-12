@@ -31,6 +31,8 @@ import secrets
 import time
 
 from jsonfile import write_json_atomic
+from framing import FRAMING_METHODS
+from composition import FOCUSES as FRAMING_FOCUSES
 
 CLAIM_FILE = ".remote.json"
 LOG_FILE = ".remote.log"
@@ -64,7 +66,8 @@ _IMAGE_FILE_BYTES = 32 * 1024 * 1024
 # storage secret: this host downloads the source and delivers the result.
 _OPTION_NAMES = frozenset({
     "WATERMARK", "MAX_SOURCE_MINUTES", "SOURCE_CAP_MINUTES", "HOOK_LAZY",
-    "CUT_MAX_FPS",
+    "CUT_MAX_FPS", "FRAMING_METHOD", "FRAMING_FOCUS", "SPLIT_LAYOUT", "SCREENCAST_LAYOUT",
+    "SPEAKER_CUT", "SPEAKER_SIGNAL", "PUNCH_IN",
     # The source sent is a light copy (light_source.py): the worker asks this
     # host for the clips' full-quality windows. Set by app.py per job.
     "LIGHT_SOURCE"})
@@ -84,6 +87,66 @@ def allowed_option(name, value="", link=False):
     ``link``: the worker fetches the source itself (``_LINK_OPTION_NAMES``)."""
     if not isinstance(name, str) or not re.match(r"^[A-Z][A-Z0-9_]{0,63}$", name):
         return False
+    if name == "FRAMING_METHOD":
+        return value in FRAMING_METHODS
+    if name == "FRAMING_FOCUS":
+        return value in FRAMING_FOCUSES
+    if name == "CLIP_COLOR_LOOK":
+        from video_looks import LOOKS
+        return isinstance(value, str) and value in LOOKS
+    if name in ("CLIP_CAPTION_PRESET", "CLIP_CAPTION_ACCENT"):
+        from creation_presets import caption_style
+        if not isinstance(value, str):
+            return False
+        try:
+            if name == "CLIP_CAPTION_PRESET":
+                caption_style(value)
+            else:
+                caption_style("default", value)
+        except ValueError:
+            return False
+        return True
+    if name == "CLIP_CAPTION_VOCABULARY":
+        from caption_vocabulary import parse_option
+        try:
+            parse_option(value)
+        except ValueError:
+            return False
+        return True
+    if name == "CLIP_INTRO_ID":
+        from media_library import ASSETS
+        return isinstance(value, str) and (value == "" or value in ASSETS["intro"])
+    if name == "CLIP_ENDCARD_JSON":
+        from endcard import generation_config, EndCardError
+        try:
+            generation_config(value)
+            return isinstance(value, str)
+        except EndCardError:
+            return False
+    if name == "AUTO_HOOK_DESIGN_JSON":
+        from hook_design import generation_config
+        try:
+            generation_config(value)
+            return isinstance(value, str)
+        except ValueError:
+            return False
+    if name == "CLIP_MOMENT_BRIEF":
+        from moment_search import normalize_query
+        try:
+            return isinstance(value, str) and normalize_query(value) == value
+        except ValueError:
+            return False
+    if name == "CLIP_CONTENT_TYPE":
+        from content_types import normalize as normalize_type
+        try:
+            return isinstance(value, str) and value != "" and normalize_type(value) == value
+        except ValueError:
+            return False
+    if name in ("CLIP_VISUAL_DISCOVERY", "CLIP_EXPORT_DETAIL"):
+        return value in ("0", "1")
+    if name == "CLIP_EXPORT_RESOLUTION":
+        from export_quality import RESOLUTION_PRESETS
+        return value in RESOLUTION_PRESETS
     if (name not in _OPTION_NAMES and not name.startswith(_OPTION_PREFIXES)
             and not (link and name in _LINK_OPTION_NAMES)):
         return False
@@ -97,7 +160,8 @@ def job_options(job_env, base_env, link=False):
     for name, value in (job_env or {}).items():
         if not allowed_option(name, value, link=link):
             continue
-        if (base_env or {}).get(name) == value:
+        # The worker's own default can differ from the server's framing choice.
+        if name != "FRAMING_METHOD" and (base_env or {}).get(name) == value:
             continue
         out[name] = str(value)
     return out
@@ -123,6 +187,11 @@ def worker_args(cmd):
             i += 2
         elif a == "--keep-original":
             i += 1
+        elif a == "--source-audio-language" and i + 1 < len(cmd):
+            from youtube_io import normalize_audio_language
+            if not normalize_audio_language(cmd[i + 1]):
+                return None
+            i += 2  # The server's prepare-only run already selects the track.
         elif a == "--format" and i + 1 < len(cmd) and cmd[i + 1] in _FORMATS:
             rest += [a, cmd[i + 1]]
             i += 2
@@ -393,7 +462,9 @@ def valid(job_dir, claim):
     data = read(job_dir)
     if not data or not isinstance(claim, str) or not claim:
         return None
-    if not hmac.compare_digest(str(data.get("claim") or ""), claim):
+    # Bytes: compare_digest raises TypeError on non-ASCII str (a 500).
+    if not hmac.compare_digest(str(data.get("claim") or "").encode("utf-8", "replace"),
+                               claim.encode("utf-8", "replace")):
         return None
     return data
 

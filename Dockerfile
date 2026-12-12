@@ -85,6 +85,7 @@ WORKDIR /app
 # (issue #89). libass shapes and orders RTL text itself once a font has the glyphs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    espeak-ng \
     curl \
     libgl1 \
     libglib2.0-0 \
@@ -108,15 +109,35 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 COPY --from=denoland/deno:bin@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 /deno /usr/local/bin/deno
 
 # Helper token provider, baked in as a local Node script (no separate service).
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /opt/bgutil-provider \
-    && cd /opt/bgutil-provider/server \
-    && npm install --no-audit --no-fund \
+# Pinned to a commit, installed from its lockfile: it runs on every YouTube
+# download in the container that holds the keys, so a build must not take
+# whatever the default branch holds that day. To update: set the new commit
+# (its server/package.json version must match BGUTIL_VERSION below).
+ARG BGUTIL_COMMIT=26475e9d3665b972c4aeb83b4dbaafcf64b88438
+RUN mkdir -p /opt/bgutil-provider && cd /opt/bgutil-provider \
+    && git init -q \
+    && git remote add origin https://github.com/Brainicism/bgutil-ytdlp-pot-provider \
+    && git fetch -q --depth 1 origin "$BGUTIL_COMMIT" \
+    && git -c advice.detachedHead=false checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "$BGUTIL_COMMIT" \
+    && cd server \
+    && npm ci --no-audit --no-fund \
     && npx tsc \
     && npm cache clean --force
 ENV BGUTIL_SCRIPT_PATH=/opt/bgutil-provider/server/build/generate_once.js
 
 # Copy virtual env from builder
 COPY --from=builder /opt/venv /opt/venv
+COPY requirements-local-voice.txt requirements-cpu.lock /tmp/local-voice/
+ARG LOCAL_VOICE=0
+RUN if [ "$LOCAL_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/local-voice/requirements-local-voice.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
+COPY requirements-obs-voice.txt /tmp/obs-voice/requirements.txt
+ARG OBS_VOICE=0
+RUN if [ "$OBS_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/obs-voice/requirements.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
 # Empty on CPU builds.
 COPY --from=osrender /out/ /usr/local/bin/
 ENV PATH="/opt/venv/bin:$PATH"
@@ -133,13 +154,21 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 # A cached layer keeps the build it was made with, so the floor is raised
 # whenever YouTube ships a player the installed build cannot read (the JS
 # challenges fail and every format goes missing).
-RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" bgutil-ytdlp-pot-provider
+# yt-dlp itself floats on purpose (above); its plugin is pinned to the
+# provider's version, and pip check refuses a build where the upgrade broke a
+# locked package's requirements.
+ARG BGUTIL_VERSION=2.0.2
+RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" \
+        "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}" \
+    && pip check
 
 # Create non-root user before COPY so COPY --chown avoids duplicating the full /app layer.
 RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
 
 # Copy application code directly owned by appuser
 COPY --chown=appuser:appuser . .
+# Patches the installed protobuf (in /opt/venv, not /app): runs as root.
+RUN python scripts/patch_legacy_protobuf.py
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
 # and filter threads (docs/architecture/jobs-and-deploys.md). Uncapped, each

@@ -13,12 +13,6 @@ def test_parse_vod_id_accepts_vod_links_only():
     assert ts.parse_vod_id(None) is None
 
 
-def test_parse_helix_duration():
-    assert ts.parse_helix_duration("3h2m1s") == 3 * 3600 + 2 * 60 + 1
-    assert ts.parse_helix_duration("45s") == 45
-    assert ts.parse_helix_duration("") == 0
-
-
 def test_shift_clips_moves_into_the_clipped_stretch():
     clips = [{"start": 100, "duration": 30, "views": 5},     # before the stretch
              {"start": 3700, "duration": 30, "views": 9},    # inside

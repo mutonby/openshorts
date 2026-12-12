@@ -14,8 +14,18 @@ export default function ProfileMenu({ onUpgrade = null }) {
   useEffect(() => {
     if (!open) return;
     const onClick = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    // Escape closes it and gives focus back to the avatar button.
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      setOpen(false);
+      ref.current?.querySelector('button')?.focus();
+    };
     document.addEventListener('mousedown', onClick);
-    return () => document.removeEventListener('mousedown', onClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onClick);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open]);
 
   if (!user) return null;
@@ -26,6 +36,8 @@ export default function ProfileMenu({ onUpgrade = null }) {
       <button
         onClick={() => setOpen((v) => !v)}
         aria-label="Account menu"
+        aria-haspopup="true"
+        aria-expanded={open}
         className="w-8 h-8 rounded-full bg-paper3 border border-rule hover:border-rule2 text-brass flex items-center justify-center text-sm font-medium transition-colors"
       >
         {initial}

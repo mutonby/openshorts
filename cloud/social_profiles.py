@@ -6,7 +6,7 @@ the user connects their socials on a page that looks like OpenShorts.
 
 Docs: https://docs.upload-post.com/guides/user-profile-integration
 """
-import httpx
+import httpx  # noqa: F401 - tests patch social_profiles.httpx
 import social_platforms
 from fastapi import APIRouter, Request, HTTPException
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -31,8 +31,8 @@ def connect_platforms():
 def connect_description(platforms) -> str:
     """The connect page's subtitle. Twitch is read-only there, so it is named
     as a source to clip from, never as somewhere shorts get posted."""
-    text = ("Link TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky "
-            "to post your shorts directly from OpenShorts.")
+    text = ("Link TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads, Bluesky, "
+            "X and Pinterest to post your shorts directly from OpenShorts.")
     if "twitch" in platforms:
         text += " Link Twitch so Autopilot can clip your past broadcasts (read-only)."
     return text
@@ -168,6 +168,8 @@ def require_paid_plan_to_connect(user) -> None:
     (plan None but entitled: a top-up) count as paid."""
     plan = getattr(user, "plan", None)
     if plan not in (None, "free") or (plan is None and getattr(user, "entitled", False)):
+        return
+    if getattr(user, "has_topup", False):  # a free-eligible account that bought minutes
         return
     raise HTTPException(status_code=402, detail={
         "error": CONNECT_WALL,

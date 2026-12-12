@@ -4,7 +4,7 @@
 // - Exposes the current user, plan and minute balance to the app.
 // When billingEnabled is false the provider is inert and the app behaves as the
 // classic BYOK dashboard.
-import { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { getApiUrl } from '../config';
 import { apiFetch, apiJson, getToken, setToken, clearToken } from '../lib/api';
 import { track, identify, reset as resetAnalytics } from '../lib/analytics';
@@ -31,6 +31,22 @@ const readGoogleLogin = () => {
   return null;
 };
 
+// Only the server saying "this token is not valid" signs the user out. A
+// network error or a 5xx (every push to main redeploys the API) is retried:
+// treating it as a bad token signed users out on every deploy.
+const isAuthRefusal = (error) => error?.status === 401 || error?.status === 403;
+
+async function withRetry(load, tries = 4) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await load();
+    } catch (error) {
+      if (attempt >= tries - 1 || isAuthRefusal(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
+}
+
 const AuthContext = createContext(null);
 // eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => useContext(AuthContext);
@@ -41,24 +57,33 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
 
+  const loadMe = useCallback(async () => {
+    const data = await apiJson('/api/me');
+    // Before the user is set: the first players rendered need the token.
+    await ensureMediaToken(data?.user?.id);
+    setMe(data);
+    // Same profileId (user uuid) the server-side events use.
+    identify(data?.user, { plan: data?.plan || 'free' });
+    return data;
+  }, []);
+
+  const dropSession = useCallback(() => {
+    clearToken();
+    clearMediaToken();
+    setMe(null);
+  }, []);
+
   const refreshMe = useCallback(async () => {
     if (!getToken()) { setMe(null); return null; }
     try {
-      const data = await apiJson('/api/me');
-      // Before the user is set: the first players rendered need the token.
-      await ensureMediaToken(data?.user?.id);
-      setMe(data);
-      // Same profileId (user uuid) the server-side events use.
-      identify(data?.user, { plan: data?.plan || 'free' });
-      return data;
+      return await loadMe();
     } catch (e) {
-      // Stale/invalid token: drop it and fall back to anonymous BYOK.
-      clearToken();
-      clearMediaToken();
-      setMe(null);
+      // Stale/invalid token: drop it and fall back to anonymous BYOK. Any
+      // other failure keeps the session as it is for the next refresh.
+      if (isAuthRefusal(e)) dropSession();
       return null;
     }
-  }, []);
+  }, [loadMe, dropSession]);
 
   // Handle auth redirect hashes: #/auth/verify?ml=... and #/auth/callback?code=...
   // (?token=... from an API older than the code exchange, briefly).
@@ -146,16 +171,30 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     (async () => {
       try {
-        const cfg = await (await fetch(getApiUrl('/api/config'))).json();
+        // Retried: a Cloud user who loaded during a deploy was otherwise left
+        // in the self-host (bring your own key) dashboard for the whole visit.
+        const cfg = await withRetry(async () => {
+          const res = await fetch(getApiUrl('/api/config'));
+          if (!res.ok) throw Object.assign(new Error(`config ${res.status}`), { status: res.status });
+          return res.json();
+        });
         setConfig(cfg);
         if (cfg.billingEnabled) {
           const handled = await handleAuthHash();
-          if (!handled) await refreshMe();
+          if (!handled && getToken()) {
+            try {
+              await withRetry(loadMe);
+            } catch (e) {
+              if (isAuthRefusal(e)) dropSession();
+            }
+          } else if (!handled) {
+            setMe(null);
+          }
         }
-      } catch (_) { /* config fetch failed — stay in BYOK */ }
+      } catch (_) { /* config unreachable after retries — stay in BYOK */ }
       setLoading(false);
     })();
-  }, [handleAuthHash, refreshMe]);
+  }, [handleAuthHash, loadMe, dropSession]);
 
   const requestMagicLink = useCallback(async (email) => {
     const res = await apiFetch('/api/auth/magic-link', {
@@ -221,7 +260,9 @@ export function AuthProvider({ children }) {
     resetAnalytics();
   }, []);
 
-  const value = {
+  // One object while nothing in it changes: a new one on every provider render
+  // re-rendered every useAuth() consumer.
+  const value = useMemo(() => ({
     billingEnabled: config.billingEnabled,
     localLlm: config.localLlm || null,
     googleAuthEnabled: config.googleAuthEnabled,
@@ -242,7 +283,8 @@ export function AuthProvider({ children }) {
     usesPassword,
     loginWithGoogle,
     logout,
-  };
+  }), [config, loading, signingIn, me, refreshMe, requestMagicLink, loginWithPassword,
+    usesPassword, loginWithGoogle, logout]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

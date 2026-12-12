@@ -2,6 +2,7 @@
 surface on the session, a cancel URL back to where the click came from, and
 the promotion-code field for everyone.
 """
+import sys
 import asyncio
 from types import SimpleNamespace
 
@@ -33,7 +34,8 @@ def created(monkeypatch):
         calls.append(kwargs)
         return SimpleNamespace(url="https://checkout.stripe.com/c/x")
 
-    monkeypatch.setattr(billing, "get_current_user_required", _user)
+    monkeypatch.setattr(sys.modules[billing.get_session_user_required.__module__],
+                        "get_current_user_required", _user)  # checkout is session-only
     monkeypatch.setattr(billing, "get_catalog", _catalog)
     monkeypatch.setattr(billing, "_blocking_sub_status", _none)
     monkeypatch.setattr(billing, "ensure_stripe_customer", _customer)
@@ -43,7 +45,7 @@ def created(monkeypatch):
 
 def _checkout(source=""):
     body = billing.CheckoutRequest(price_id="price_s", source=source)
-    return asyncio.run(billing.create_checkout(body, request=None))
+    return asyncio.run(billing.create_checkout(body, request=SimpleNamespace(headers={})))
 
 
 def test_default_expiry(created):

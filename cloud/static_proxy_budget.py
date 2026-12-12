@@ -40,7 +40,7 @@ EARLY_SHARE = 0.8
 _STATE_FILE = ".static-proxy-period.json"
 _CACHE_SECONDS = 600
 
-_cache = {"at": 0.0, "start": None, "bytes": 0}
+_cache = {"at": 0.0, "start": None, "bytes": 0, "until": None}
 
 
 def _state_path():
@@ -109,7 +109,7 @@ def reset(now=None) -> float:
     """A new period starts now (the subscription was just renewed)."""
     now = time.time() if now is None else float(now)
     _write_state({"start": now, "alerted": []})
-    _cache.update(at=0.0, start=None, bytes=0)
+    _cache.update(at=0.0, start=None, bytes=0, until=None)
     return now
 
 
@@ -143,24 +143,34 @@ def static_bytes_of(detail) -> int:
 
 
 async def bytes_this_period(start: float) -> int:
-    """Static bytes recorded since ``start`` (cached a few minutes)."""
+    """Static bytes recorded since ``start`` (cached a few minutes).
+
+    Incremental: after the first read of a period only the rows newer than
+    the last one counted are loaded, so the cost of a tick no longer grows
+    with the whole period's history (E-23)."""
     now = time.time()
-    if _cache["start"] == start and now - _cache["at"] < _CACHE_SECONDS:
+    same_period = _cache["start"] == start
+    if same_period and now - _cache["at"] < _CACHE_SECONDS:
         return _cache["bytes"]
     import datetime as _dt
     from sqlalchemy import select
     from . import database as _db
     from .models import ProxyUsage
     since = _dt.datetime.fromtimestamp(start, _dt.timezone.utc)
-    total = 0
+    after = _cache.get("until") if same_period else None
+    total = _cache["bytes"] if after is not None else 0
+    latest = after
+    q = (select(ProxyUsage.created_at, ProxyUsage.detail)
+         .where(ProxyUsage.source == "download"))
+    q = q.where(ProxyUsage.created_at > after) if after is not None \
+        else q.where(ProxyUsage.created_at >= since)
     async with _db.session() as sess:
-        rows = await sess.execute(
-            select(ProxyUsage.detail)
-            .where(ProxyUsage.created_at >= since)
-            .where(ProxyUsage.source == "download"))
-        for (detail,) in rows:
-            total += static_bytes_of(detail)
-    _cache.update(at=now, start=start, bytes=total)
+        rows = await sess.execute(q)
+        for created_at, detail in rows:
+            total += static_bytes_of(detail if isinstance(detail, dict) else None)
+            if created_at is not None and (latest is None or created_at > latest):
+                latest = created_at
+    _cache.update(at=now, start=start, bytes=total, until=latest)
     return total
 
 

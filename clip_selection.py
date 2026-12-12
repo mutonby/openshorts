@@ -30,11 +30,11 @@ def lookup_model_prices(model_name):
 def clip_count_targets(n_windows):
     """How many clips to ask the detail pass for, given the shortlist size.
 
-    Measured on prod 3-ago-2026: 408 of 429 jobs (95%) delivered 3 clips or
-    fewer, the mode being ONE, while the prompt was free to return one per
-    shortlisted window. Users who received 1-3 clips came back a second day
-    0.4% of the time; those who received 4-9 came back 16.1% — so the clip
-    count, not the clip quality, is what the retention curve hangs on.
+    Nearly every job delivered 3 clips or fewer, most often ONE, while the
+    prompt was free to return one per shortlisted window, and users who
+    received only a few clips came back far less often than those who
+    received more: the clip count, not the clip quality, is what the
+    retention curve hangs on.
 
     The old prompt biased hard the other way ("prefer one great clip per
     candidate window") and handed the model two unbounded licences to drop
@@ -164,6 +164,12 @@ def detail_plan(shortlist):
     bands = [clip_count_targets(len(g)) for g in groups]
     if len(groups) == 1:
         return groups, bands, bands[0][0], bands[0][1]
+    if targets_pinned():
+        # The user's number (or the free plan's cap) is the job's, not each
+        # group's: summing the bands of a shortlist long enough to split
+        # delivered twice the pinned count.
+        low, high = clip_count_targets(len(shortlist))
+        return groups, bands, low, high
     cap = max_clips_per_job()
     low = min(cap, sum(b[0] for b in bands))
     high = max(low, min(cap, sum(b[1] for b in bands)))
@@ -329,29 +335,23 @@ def clip_duration_bounds():
 
     def _read(name, default):
         try:
-            return float(os.environ.get(name, ""))
+            value = float(os.environ.get(name, ""))
         except ValueError:
             return default
+        if not math.isfinite(value):
+            print(f"⚠️ {name}={os.environ.get(name)!r} is not a finite number; using {default}")
+            return default
+        return value
+
+    from recut import MAX_TOTAL_SECONDS
 
     lo = _read("CLIP_MIN_SECONDS", 15.0)
     hi = _read("CLIP_MAX_SECONDS", 60.0)
-    lo = min(max(lo, 5.0), 175.0)
-    hi = min(max(hi, 10.0), 180.0)
+    lo = min(max(lo, 5.0), MAX_TOTAL_SECONDS - 5)
+    hi = min(max(hi, 10.0), MAX_TOTAL_SECONDS)
     if hi < lo + 5.0:  # keep a real band: degenerate ranges starve the model
-        hi = min(180.0, lo + 5.0)
+        hi = lo + 5.0
     return round(lo, 3), round(hi, 3)
-
-
-def compact_words(words, precision=2):
-    """Round word timestamps for prompts — full float precision wastes tokens."""
-    return [
-        {
-            "w": w.get("w", ""),
-            "s": round(float(w.get("s", 0)), precision),
-            "e": round(float(w.get("e", 0)), precision),
-        }
-        for w in words
-    ]
 
 
 def build_transcript_windows(transcript_result, video_duration,

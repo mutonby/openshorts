@@ -1,6 +1,6 @@
 """Sign-up survey: where the user heard of us and what they came to make.
 
-``signup_attribution`` records the referrer, and 94% of it is brand traffic
+``signup_attribution`` records the referrer, and most of it is brand traffic
 from the GitHub repo or a direct visit, which says nothing about *why*: a
 creator who wants clips from a podcast and one who wants AI avatar ads land on
 the same page. Three closed questions asked once, right after sign-up, answer

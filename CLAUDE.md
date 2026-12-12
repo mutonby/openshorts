@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
+**Klipperz** is this fork's name on screen (`dashboard/src/lib/brand.js`, `README.md`). Internal names (containers, storage keys, packages) and everything about the hosted product keep the upstream name, OpenShorts; the attribution in `NOTICE`, `README.md` and the sidebar stays.
+
 OpenShorts is an AI-powered vertical video generator that turns long YouTube videos or local uploads into short 9:16 clips for TikTok, Instagram Reels and YouTube Shorts. Google Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`, overridable with `GEMINI_MODEL`) picks the viral moments and writes the titles. It ships as self-host (BYOK) and as a Cloud edition (`BILLING_ENABLED`, code under `cloud/`).
 
 ## Development Commands
@@ -31,6 +33,10 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - `main.py`: core processing (transcription, scene detection, clip extraction, reframing). Runs as a child process per job.
 - `app.py`: FastAPI server, job queue, REST endpoints, deploy handover/drain.
 - `clip_selection.py`, `layout_picker.py`, `reframe_v2.py`, `split_layout.py`, `screencast_layout.py`, `camera_inset.py`: moment picking and layouts.
+- `composition.py` (facecam size, game crop, caption seam for stream/game clips), `facecam.py` (webcam overlay detection), `composition_check.py` (pre-delivery layout check).
+- `gaming_moments.py`, `moment_bounds.py`, `clip_score.py`: gaming moments by watching the footage, fitted between its cuts, with an explained score. `regenerate.py`: replacing a clip from the moments the job already found.
+- `campaigns.py`, `local_campaigns.py`, `clip_qa.py`: sponsor watermark and ending, and the checks on the finished file (`clip_qa.tiers`: file, one incident, quality, campaign, manual, kept apart).
+- `single_pass.py`: hook, captions and campaign layer in the gameplay edit's own ffmpeg.
 - `editor.py` (Gemini FFmpeg effects), `pro_mode.py` (talking-head re-edit), `hooks.py` (hook overlays), `subtitles.py` (SRT/ASS, burning), `translate.py` (ElevenLabs dubbing), `thumbnail.py`.
 - `mcp_server.py`, `mcp_stdio.py`: MCP over HTTP and stdio.
 - `cloud/`: auth, API keys, metering, billing, lifecycle emails, account erasure, autopilot, proxy ledger, alerts, queue watch.
@@ -41,6 +47,8 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - SEO pages, free tools, attribution → `docs/architecture/seo-and-tools.md`
 - Layout picker, reframing modes, hook grounding → `docs/architecture/layouts-and-reframing.md`
 - Clip count, silent-footage fallback, local LLM, xAI routing with Gemini fallback and its spending guard → `docs/architecture/clip-selection.md`
+- Quick form, gaming picker, campaigns, finished-file checks → `docs/architecture/auto-clips.md`
+- Stream highlights from chat and streamer hype, the clip judge, Twitch ranges → `docs/architecture/hype-engine.md`
 - Thumbnail Studio → `docs/architecture/thumbnails.md`
 - Pro mode (talking-head re-edit, per-clip switch) → `docs/architecture/pro-mode.md`
 - API endpoints, API keys, MCP, OAuth, webhooks → `docs/architecture/agent-access.md`
@@ -70,7 +78,9 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - SPLIT captions need ASS with `{\an5}` per word event on the seam; SRT cannot do per-stretch alignment. Preserve `layout_ranges` through recut (`layout_ranges.remap`).
 - Mouth activity is normalised per speaker before comparing (`normalise_activity`).
 - The reframe render runs in one GPU pass (`gpu_render` + `osrender/`) built from the scenes' own filtergraphs: a layout graph that `gpu_render.layers_from_graph` cannot read silently renders through ffmpeg, so keep new layouts to crop/scale/gblur/overlay/vstack/pad and run `tests/test_gpu_render_equivalence.py` on a GPU. After editing `osrender/src/kernels.cu`, regenerate `kernels.ptx` (see `osrender/README.md`).
+- The streamer appears once: a stack needs a confident overlay (`facecam.detect`), the game crop never overlaps the webcam's `avoid` region, and legacy presenter layouts on a stream go through `reframe_v2.stream_scenes`. Facecam size comes from `composition.py`'s profiles (face share bounds, `FACECAM_MAX_UPSCALE`), never a fixed band; no layout enlarges a webcam past the cap to fill the width, except the one step `composition.cam_band` allows (up to x1.12 of the cap, when that exactly fills it).
 - The hook + captions (+ `wm_`) burn runs on the card (`gpu_burn` + `osrender burn`) and its pictures must stay byte-identical to the ffmpeg graph it replaces: a change to the hook overlay, the `ass` caption filter, `main.watermark_filter` or the burn kernels runs `tests/test_gpu_burn_equivalence.py` on a GPU. A filter `gpu_burn` cannot read burns with ffmpeg.
+- A gameplay clip's hook, captions and campaign layer ride its edit render (`single_pass.py`, `viral_edit.render(layers=)`) and must draw what the pass-by-pass chain draws, under the chain's file names: a change to the hook overlay, the caption plan, `campaigns.compose` or the edit's output runs `tests/test_single_pass.py`. Anything it cannot do (look, intro, free mark, `gpu_burn`, a hook to ground, too little memory) goes through the chain, and a failed pass renders again without it.
 - Pro mode (`pro_mode.py`) renders frame by frame on the CPU: always through `pro_mode.run` (own process, host slot), never inside the API or a job thread, and `PRO_MODE=auto` stays opt-in. The pro file is a `recut_` with its `recipe`; never a new filename prefix.
 - Canonical files are always clean; the free-plan mark exists only on the served `wm_` copy (`main.mark_delivery` / `app._deliver`). While a job has `.marked`, `/videos` refuses its clean deliverables. On this host's free jobs the clean captioned twin may be only a recipe (`clean_twin.py`): code that opens a free clip's clean twin calls `clean_twin.materialize` first.
 
@@ -78,6 +88,14 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - The scoring pass ranks every window (global top N), never "choose up to K per batch". The `min_clips` floor is enforced in code.
 - `get_visual_clips` is the only stage that sends Gemini the video; past `VISION_SEGMENT_SECONDS` it watches near-equal stretches (`vision_segments`), never one upload of the whole source.
 - A text call routed to xAI (`llm_route`) always has its Gemini call as the fallback in the same call, with the same prompt and schema; nothing with frames, images, video or search grounding is routed. `LLM_ROUTE_*` default to `gemini`.
+
+- A gaming type (`content_types.GAMING`) is watched through `get_visual_clips`, proposes more moments than asked, and `candidate_review.assess(limit=)` stops when enough hold up. The number is never filled with weaker clips: `selection` in the metadata says why there are fewer. A watched moment is one incident: the check sees a still of every part between its cuts and fades, a clip that joins two incidents is cut to the one with the event or dropped (`candidate_review.continuity`), and colour difference alone never decides it.
+- A clip is replaced only from its job's `reserve` (`regenerate.py`), each candidate checked like any other, never with filler. A replacement run (`--replace-clip`) moves the old clip's files to `.replaced/` instead of deleting them, never fails the finished job, never auto-retries and never reaches the remote worker.
+
+**Campaigns**
+- The sponsor's files are uploaded, never drawn, bundled or downloaded by the app. The ending is never trimmed or re-timed. A campaign export is an `endcard_` derivative with `clip["endcard"]["campaign"]`; an edit cannot drop it.
+- A test file (uploaded as one, named like one, or a known sample: `campaigns.is_test_asset`) never reaches a real export: `snapshot` refuses it unless the campaign is a `test_run`, whose exports fail the `test_assets` row.
+- `clip_qa` / `campaigns.verify` read the rendered file, never the plan. What software cannot prove (origin of the footage, bio link, audience) is a `manual` row, never `pass`. Campaigns are self-host only and never reach the remote worker. A campaign clip is posted only through `campaigns.for_posting`: never a test run or test file, only to its `platforms`, with its required caption.
 
 **Jobs, GPU, deploys**
 - Call `transcribe_backends.release_models()` after any ASR (job processes and in-API transcriptions alike). Size `MAX_CONCURRENT_JOBS` by free VRAM first.

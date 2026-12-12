@@ -28,11 +28,11 @@ TRANSCRIPT = {
 }
 
 
-def _request(method, path, json_body=None):
+def _request(method, path, json_body=None, *, base_url="http://testserver"):
     async def _do():
         transport = httpx.ASGITransport(app=app_module.app)
         async with httpx.AsyncClient(transport=transport,
-                                     base_url="http://testserver") as client:
+                                     base_url=base_url) as client:
             return await client.request(method, path, json=json_body)
     return asyncio.run(_do())
 
@@ -46,6 +46,7 @@ def job(tmp_path, monkeypatch):
     up_root.mkdir()
     monkeypatch.setattr(app_module, "OUTPUT_DIR", str(out_root))
     monkeypatch.setattr(app_module, "UPLOAD_DIR", str(up_root))
+    monkeypatch.delenv("HIGHLIGHT_VALIDATE_EXPORTS", raising=False)
 
     clip = {
         "start": 10.0, "end": 40.0,
@@ -85,6 +86,48 @@ def fake_recut(monkeypatch):
     return calls
 
 
+def test_apply_trim_and_remove_panel_layout(job, fake_recut, monkeypatch):
+    from portable_layout import BUILT_INS
+
+    async def check_export(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(app_module, "_check_edited_export", check_export)
+    layout = BUILT_INS[0]["layout"]
+    phase = {"job_id": JOB_ID, "clip_index": 0}
+    result = _request("POST", "/api/clip/reframe", {**phase, "panel_layout": layout}, base_url="http://localhost")
+    assert result.status_code == 200, result.text
+    assert fake_recut[-1]["panel_layout"].model_dump() == layout
+    assert json.loads(job["meta_path"].read_text())["shorts"][0]["panel_layout"] == layout
+
+    result = _request("POST", "/api/clip/rerender", {
+        **phase, "segments": [{"start": 11, "end": 34}],
+    })
+    assert result.status_code == 200, result.text
+    assert result.json()["render_path"] == "source"
+    assert fake_recut[-1]["panel_layout"].model_dump() == layout
+
+    result = _request("POST", "/api/clip/reframe", {**phase, "panel_layout": None}, base_url="http://localhost")
+    assert result.status_code == 200, result.text
+    assert fake_recut[-1]["panel_layout"] is None
+    assert json.loads(job["meta_path"].read_text())["shorts"][0]["panel_layout"] is None
+
+
+def test_named_panel_layout_persists_in_the_local_library(job):
+    library = "/api/local/layout-presets"
+    assert _request("GET", library).status_code == 403
+    setup = _request("GET", library, base_url="http://localhost").json()
+    assert [item["id"] for item in setup["built_in"]] == ["game", "podcast"]
+    body = {"name": "My two hosts", "layout": setup["built_in"][1]["layout"]}
+    saved = _request("POST", library, body, base_url="http://localhost")
+    assert saved.status_code == 201, saved.text
+    assert _request("POST", library, {**body, "name": " my TWO hosts "}, base_url="http://localhost").status_code == 409
+    assert _request("GET", library, base_url="http://localhost").json()["saved"] == [saved.json()]
+    removed = _request("DELETE", f"{library}/{saved.json()['id']}", base_url="http://localhost")
+    assert removed.status_code == 204
+    assert _request("GET", library, base_url="http://localhost").json()["saved"] == []
+
+
 class TestReframeValidation:
     def test_no_usable_overrides_400(self, job, fake_recut):
         for overrides in ({}, {"notanumber": "x"}, {"0": "garbage"}):
@@ -113,6 +156,9 @@ class TestReframeValidation:
 
 class TestReframeRender:
     def test_renders_from_source_with_overrides_and_captions(self, job, fake_recut):
+        meta = json.loads(job["meta_path"].read_text())
+        meta["framing_method"] = "motion"
+        job["meta_path"].write_text(json.dumps(meta))
         resp = _request("POST", "/api/clip/reframe", {
             "job_id": JOB_ID, "clip_index": 0,
             "crop_overrides": {"0": 0.2, "1": {"top": 0.6, "bottom": {"x": 0.3, "y": 0.4}}}})
@@ -123,6 +169,7 @@ class TestReframeRender:
         call = fake_recut[0]
         assert call["input_path"].endswith("src.mp4")
         assert call["reframe"] is True
+        assert call["framing_method"] == "motion"
         assert call["crop_overrides"][0] == 0.2
         assert call["crop_overrides"][1]["top"] == {"x": 0.6, "y": 0.5}
         assert call["crop_overrides"][1]["bottom"] == {"x": 0.3, "y": 0.4}

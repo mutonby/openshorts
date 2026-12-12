@@ -292,30 +292,40 @@ def extract_face_frames(video_path, session_id, n=5, samples=40):
             x, y, w, h = max(faces, key=lambda f: f["score"])["box"]
             fh, fw = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            scored.append(rank_frame(idx, idx / fps, frame, [x, y, w, h], (fw, fh),
-                                     cv2.Laplacian(gray, cv2.CV_64F).var()))
+            candidate = rank_frame(idx, idx / fps, frame, [x, y, w, h], (fw, fh),
+                                   cv2.Laplacian(gray, cv2.CV_64F).var())
+            # Only the score is kept while scanning: 40 full-resolution frames
+            # held at once were ~1 GB per request on a 4K source, inside the
+            # API process. The few picked are read again below.
+            if candidate is not None:
+                candidate["frame"] = None
+            scored.append(candidate)
+
+        picked = pick_spread(scored, n, total)
+
+        results = []
+        for cand in picked:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, cand["idx"])
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            k = len(results)
+            fh, fw = frame.shape[:2]
+            # Keep native resolution up to 1920 wide: the face crop sent as the
+            # person reference comes from this file, and a 500px face gives the
+            # image model too little to keep the likeness.
+            scale = min(1.0, 1920 / float(fw))
+            resized = cv2.resize(frame, (int(fw * scale), max(2, int(fh * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else frame
+            path = os.path.join(out_dir, f"frame_{k + 1}.jpg")
+            cv2.imwrite(path, resized, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            results.append({
+                "url": f"/thumbnails/{session_id}/frames/frame_{k + 1}.jpg",
+                "path": path,
+                "time": round(cand["time"], 1),
+                "face": [int(v * scale) for v in cand["face"]],
+            })
     finally:
         cap.release()
-
-    picked = pick_spread(scored, n, total)
-
-    results = []
-    for k, cand in enumerate(picked):
-        frame = cand["frame"]
-        fh, fw = frame.shape[:2]
-        # Keep native resolution up to 1920 wide: the face crop sent as the
-        # person reference comes from this file, and a 500px face gives the
-        # image model too little to keep the likeness.
-        scale = min(1.0, 1920 / float(fw))
-        resized = cv2.resize(frame, (int(fw * scale), max(2, int(fh * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else frame
-        path = os.path.join(out_dir, f"frame_{k + 1}.jpg")
-        cv2.imwrite(path, resized, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        results.append({
-            "url": f"/thumbnails/{session_id}/frames/frame_{k + 1}.jpg",
-            "path": path,
-            "time": round(cand["time"], 1),
-            "face": [int(v * scale) for v in cand["face"]],
-        })
     print(f"🖼️ [Thumbnail] {len(results)} face frames picked from {len(scored)} candidates")
     return results
 
@@ -566,8 +576,8 @@ def _ai_save_kwargs(img):
         exif[0x0131] = AI_SOFTWARE_TAG                    # Software
         exif[0x010E] = AI_SOFTWARE_TAG                    # ImageDescription
         kwargs["exif"] = exif.tobytes()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ Thumbnail: could not write the AI EXIF tags, keeping the XMP one: {type(e).__name__}: {e}")
     kwargs["xmp"] = AI_XMP_PACKET
     return kwargs
 

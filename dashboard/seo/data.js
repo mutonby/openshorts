@@ -952,20 +952,6 @@ export const ALT_PICKS = [
   ['2short', '2short.ai', 'cheapest YouTube-only plan: from $9.90/month, 30 free minutes a month'],
 ]
 
-/* Third-party figures used across the pages. Every one is attributed inline,
- * because sourced statistics are among the few things that reliably survive
- * into a generated answer. */
-export const CITED_STATS = [
-  {
-    claim: 'Short-form video delivers the highest ROI of any content format.',
-    source: 'HubSpot, State of Marketing 2025',
-  },
-  {
-    claim: '91% of businesses use video as a marketing tool.',
-    source: 'Wyzowl, Video Marketing Statistics 2025',
-  },
-]
-
 /* Plans as the cost calculator needs them: minutes of source video covered per
  * month and the monthly price, on monthly and on yearly billing. Only tools
  * that bill by source minutes are here; Klap (per clip), Submagic (per video)

@@ -84,7 +84,7 @@ def _fake_reserve(paid_allowed):
     return _reserve
 
 
-async def _no_gate(url, force_low):
+async def _no_gate(url, force_low, probe=None):
     return None
 
 
@@ -365,6 +365,9 @@ def test_free_user_at_zero_minutes_needs_a_paid_session(titles, cloud_user, monk
         async def get_balance(uid):
             return {"remaining": 0, "plan": "free"}
     monkeypatch.setattr(app_module, "_metering", _M)
+    # On Cloud a session belongs to the user who opened it (an ownerless one
+    # is refused outright: test_ownerless_cloud_session_is_refused).
+    app_module.thumbnail_sessions["s1"]["user_id"] = cloud_user.id
     # A manual-title session never paid for anything.
     assert _titles({"session_id": "s1", "message": "more"}).status_code == 402
     # One that went through a metered analysis keeps working.
@@ -373,10 +376,18 @@ def test_free_user_at_zero_minutes_needs_a_paid_session(titles, cloud_user, monk
 
 
 def test_text_calls_are_capped_per_hour(titles, cloud_user, monkeypatch):
+    app_module.thumbnail_sessions["s1"]["user_id"] = cloud_user.id
     app_module.thumbnail_sessions["s1"]["metered"] = True
     monkeypatch.setattr(config, "THUMBNAIL_TEXT_CALLS_PER_HOUR", 3)
     codes = [_titles({"session_id": "s1", "message": "m"}).status_code for _ in range(4)]
     assert codes == [200, 200, 200, 429]
+
+
+def test_ownerless_cloud_session_is_refused(titles, cloud_user):
+    """B-07: on Cloud a session with no owner is nobody's, not everybody's."""
+    app_module.thumbnail_sessions["s1"]["metered"] = True
+    assert _titles({"session_id": "s1", "message": "m"}).status_code == 404
+    assert titles == []
 
 
 def test_describe_title_is_capped(monkeypatch):

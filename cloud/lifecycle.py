@@ -1,10 +1,9 @@
 """Lifecycle emails: the follow-ups a free sign-up gets on the way to a plan.
 
-Measured on the 30 days to 27-sep-2026: 8.5k sign-ups, ~4.3k with clips, ~400
-checkouts started, ~90 paid, and until now not one email in between: no
-welcome, no nudge for the half that never clipped anything, nothing after an
-abandoned Stripe Checkout (1,011 expired sessions since launch). Four emails,
-each at most once per account:
+Most sign-ups never reach a plan, and without these there was not one email
+in between: no welcome, no nudge for those who never clipped anything,
+nothing after an abandoned Stripe Checkout. Four emails, each at most once
+per account:
 
 * ``welcome``           — minutes after sign-up.
 * ``first_clip``        — 24-72 h after sign-up, nothing processed yet.

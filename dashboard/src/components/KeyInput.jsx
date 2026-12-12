@@ -1,19 +1,30 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId } from 'react';
 import { Key, Eye, EyeOff, Check } from 'lucide-react';
+import { keyInputAction } from '../lib/keyInput';
 
 export default function KeyInput({ onKeySet, savedKey }) {
     const [key, setKey] = useState(savedKey || '');
     const [isVisible, setIsVisible] = useState(false);
-    const [isSaved, setIsSaved] = useState(!!savedKey);
+    const [notice, setNotice] = useState('');
+    const inputId = useId();
+    const hintId = useId();
 
+    // The saved key changed elsewhere (or was removed): show that one.
     useEffect(() => {
-        if (savedKey) setKey(savedKey);
+        setKey(savedKey || '');
     }, [savedKey]);
 
+    const action = keyInputAction(key, savedKey);
+
     const handleSave = () => {
-        if (key.trim().length > 0) {
-            onKeySet(key);
-            setIsSaved(true);
+        if (action === 'set') {
+            onKeySet(key.trim());
+            setNotice('');
+        } else if (action === 'remove') {
+            // An empty field saved means "forget the key": App removes it
+            // from this browser's storage, so it is no longer sent.
+            onKeySet('');
+            setNotice('Key removed from this browser.');
         }
     };
 
@@ -23,38 +34,47 @@ export default function KeyInput({ onKeySet, savedKey }) {
                 <div className="p-2 bg-paper3 rounded-input text-brass">
                     <Key size={18} />
                 </div>
-                <h2 className="font-display lowercase text-lg text-ink">Gemini API Key</h2>
+                <h2 className="font-display lowercase text-lg text-ink">
+                    <label htmlFor={inputId}>Gemini API Key</label>
+                </h2>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-3">
+            <form className="flex flex-col sm:flex-row gap-3" onSubmit={(e) => { e.preventDefault(); handleSave(); }}>
                 <div className="relative sm:flex-1">
                     <input
+                        id={inputId}
                         type={isVisible ? "text" : "password"}
                         value={key}
                         onChange={(e) => {
                             setKey(e.target.value);
-                            setIsSaved(false);
+                            setNotice('');
                         }}
                         placeholder="AIzaSy..."
+                        autoComplete="off"
+                        aria-describedby={hintId}
                         className="input-field pr-12 font-mono"
                     />
                     <button
+                        type="button"
                         onClick={() => setIsVisible(!isVisible)}
+                        aria-label={isVisible ? 'Hide the key' : 'Show the key'}
+                        aria-pressed={isVisible}
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-muted hover:text-ink transition-colors"
                     >
-                        {isVisible ? <EyeOff size={18} /> : <Eye size={18} />}
+                        {isVisible ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
                     </button>
                 </div>
                 <button
-                    onClick={handleSave}
-                    disabled={!key || isSaved}
-                    className={isSaved ? 'badge-ok px-4 cursor-default' : 'btn-primary'}
+                    type="submit"
+                    disabled={action === 'ready' || action === 'none'}
+                    className={action === 'ready' ? 'badge-ok px-4 cursor-default' : action === 'remove' ? 'btn-ghost' : 'btn-primary'}
                 >
-                    {isSaved ? <><Check size={14} /> Ready</> : 'Set Key'}
+                    {action === 'ready' ? <><Check size={14} /> Ready</> : action === 'remove' ? 'Remove key' : 'Set Key'}
                 </button>
-            </div>
-            <p className="mt-3 text-xs text-muted">
-                Your key is stored locally in your browser for convenience.
+            </form>
+            {notice && <p className="mt-2 text-xs text-ok" role="status">{notice}</p>}
+            <p id={hintId} className="mt-3 text-xs text-muted">
+                Your key is stored locally in your browser for convenience. Empty the field and press Remove key to forget it.
                 <br />
                 <a
                     href="https://aistudio.google.com/app/apikey"

@@ -6,7 +6,6 @@ Everything here is read lazily from environment variables so that importing the
 """
 import os
 import math
-from functools import lru_cache
 
 
 def _flag(name: str, default: str = "") -> bool:
@@ -35,7 +34,7 @@ PLAN_MINUTES = {
 FREE_PLAN_MINUTES = 20
 # An address erased (DELETE /api/account) within this many days gets no free
 # minutes when it signs up again: deleting and re-registering was a way to
-# reset the monthly allowance (15 re-registrations by 6 accounts, sep-2026).
+# reset the monthly allowance.
 FREE_REDO_BLOCK_DAYS = 90
 # Free is open to Google accounts AND permanent email accounts; disposable /
 # temp-mail domains are blocked at sign-up (cloud/email_policy) and aliases are
@@ -113,9 +112,8 @@ def new_subscriber_label(status: str):
 # Smallest slice of a long video worth offering instead of the quota wall.
 # A user whose remaining minutes cannot cover the whole source is offered its
 # first N minutes (N = what they have left) so they see clips before paying:
-# 93 of the 99 walls sampled to 16-sep-2026 were shown to accounts with their
-# 20 free minutes untouched, pasting a 21-90 min video, and most left Stripe
-# without paying. Below this many minutes the slice cannot hold a few 15-60 s
+# most walls were shown to accounts with their free minutes untouched,
+# pasting a video longer than the allowance. Below this many minutes the slice cannot hold a few 15-60 s
 # clips, so the wall stays as it was.
 PARTIAL_MIN_MINUTES = 5
 
@@ -164,7 +162,7 @@ def subtitle_minutes_for(filename: str) -> int:
     in metadata.json and the burn is one short FFmpeg pass, so there is nothing
     to recover. Captions are also table stakes for short-form — charging 2 min
     (10% of the free monthly quota) per clip priced them out of the product and
-    only 9% of delivered clips ever had them (prod audit, 25-jul-2026).
+    few delivered clips ever had them.
 
     Dubbed clips are the exception: subtitling them re-runs Whisper over the
     translated audio, which is real compute, so they keep the charge.
@@ -173,18 +171,17 @@ def subtitle_minutes_for(filename: str) -> int:
 RENDER_MINUTES = 3
 
 # Editing a clip that already exists is free: AI edit and effects, the hook
-# overlay, recut/rerender and reframe. Metering them cost ~1% of all minutes
-# (prod, 24-sep to 24-oct-2026) and made the editor feel like a meter running,
-# when the minutes a user buys are meant to pay for the video they import.
-# What bounds the compute instead is EDITOR_ACTIONS_PER_HOUR per user (p99 of
-# the same month: 12 such actions in an hour, the busiest user 46).
+# overlay, recut/rerender and reframe. Metering them was a tiny share of all
+# minutes and made the editor feel like a meter running, when the minutes a
+# user buys are meant to pay for the video they import. What bounds the
+# compute instead is EDITOR_ACTIONS_PER_HOUR per user, well above real use.
 EDITOR_ACTION_MINUTES = 0
 EDITOR_ACTIONS_PER_HOUR = 60
 # Except the two that call Gemini with the clip (AI edit, AI effects): those
 # spend the managed Google key, so only this many a day per user are free and
-# each one after costs MANAGED_ANALYSIS_MINUTES again. Real use since 1-aug-2026:
-# p99 is 4 a day, the busiest user-day 8, so 5 covers 99.4% of user-days, while
-# the hourly cap alone would let one account run ~1,400 Gemini calls a day.
+# each one after costs MANAGED_ANALYSIS_MINUTES again. 5 covers nearly every
+# real user-day, while the hourly cap alone would let one account run over a
+# thousand Gemini calls a day.
 AI_EDITS_FREE_PER_DAY = 5
 
 
@@ -440,20 +437,17 @@ class Settings:
     @property
     def r2_public_base(self) -> str:
         """Base URL of a custom domain bound to the R2 bucket, e.g.
-        https://cdn.openshorts.app — unset means keep signing S3 URLs.
+        https://cdn.example.com — unset means keep signing S3 URLs.
 
-        The S3 endpoint (*.r2.cloudflarestorage.com) is not a browser-facing
-        endpoint: measured 22-ago-2026, a presigned GET from Chrome on a Spanish
-        residential line returns 503 on every attempt while the same URL with the
-        same headers returns 206 at 11 MB/s from a datacenter. A custom domain
-        serves the same objects through the normal Cloudflare edge, which both
-        fixes that and puts the bytes on Cloudflare's network instead of a single
-        long path out of Hetzner (measured to the same client: 90 KB/s).
+        The S3 endpoint (*.r2.cloudflarestorage.com) is not reliably reachable
+        from every browser; a custom domain serves the same objects through
+        the normal Cloudflare edge, which is also faster for far-away clients.
 
         Objects under it are public: an unguessable key is the capability.
-        /videos/{job_id}/... no longer works that way (signed links or the
-        owner, app._authorize_media); doing the same here needs a Worker
-        checking a signed token.
+        Only deliverables the dashboard may hand out anyway go through it
+        (``storage.presigned_get``'s ``use_public_base``): a free job's clean
+        twin, a paid source and anything else the owner check guards are
+        always signed, expiring S3 links (``storage.PRIVATE_NAMES``).
         """
         return os.environ.get("R2_PUBLIC_BASE", "").strip().rstrip("/")
 

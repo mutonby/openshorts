@@ -10,6 +10,7 @@ RUN apt-get update && \
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV REMOTION_BUNDLE_PATH=/app/remotion
 ENV OUTPUT_DIR=/output
+ENV HOST=0.0.0.0
 
 WORKDIR /app
 
@@ -24,7 +25,8 @@ COPY render-service/src/ ./src/
 COPY remotion/package.json remotion/package-lock.json /app/remotion/
 COPY remotion/tsconfig.json /app/remotion/tsconfig.json
 COPY remotion/src/ /app/remotion/src/
-COPY remotion/public/ /app/remotion/public/
+COPY dashboard/src/remotion/ /app/dashboard/src/remotion/
+COPY dashboard/public/fonts/ /app/dashboard/public/fonts/
 
 # Install remotion deps
 RUN cd /app/remotion && npm ci --no-audit --no-fund
@@ -32,5 +34,15 @@ RUN cd /app/remotion && npm ci --no-audit --no-fund
 # Build TypeScript
 RUN npm run build
 
+# Not root: Chromium and ffmpeg render user-supplied content here, and the
+# container mounts the output directory read-write. The image's own `node`
+# user (uid 1000, the usual owner of a self-host's output/) runs it; only
+# webpack's bundle cache needs to be writable inside /app.
+RUN mkdir -p /app/remotion/node_modules/.cache \
+    && chown -R node:node /app/remotion/node_modules/.cache
+USER node
+
 EXPOSE 3100
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3100)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "dist/server.js"]

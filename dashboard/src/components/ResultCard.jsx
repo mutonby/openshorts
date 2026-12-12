@@ -1,10 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles } from 'lucide-react';
-import { getApiUrl } from '../config';
-import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, RefreshCw } from 'lucide-react';
+import { getApiUrl, withParam } from '../config';
+import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
+import { plainError, responseError } from '../lib/errors';
 import { platformOptions as buildPlatformOptions, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
 import { track } from '../lib/analytics';
 import SubtitleModal from './SubtitleModal';
+import CampaignChecklist from './CampaignChecklist';
+import ClipReport from './ClipReport';
 import HookModal from './HookModal';
 import TranslateModal from './TranslateModal';
 import Modal from './ui/Modal';
@@ -12,7 +15,14 @@ import SegmentedControl from './ui/SegmentedControl';
 import WatermarkModal, { watermarkNoticeDismissed } from './WatermarkModal';
 import TikTokDraftNotice from './TikTokDraftNotice';
 import { useAuth } from '../contexts/AuthContext';
-import { renderInBrowser } from '../lib/renderInBrowser';
+// The in-browser renderer (Remotion's WebCodecs pipeline and the composition)
+// is loaded on the first render, not with every dashboard visit.
+const loadRenderer = () => import('../lib/renderInBrowser');
+import { isHighResolution } from '../lib/exportResolution';
+import { captionStylePayload } from '../lib/captionStyle';
+import SourceCredit from './SourceCredit';
+import PinterestBoardSelect from './PinterestBoardSelect';
+import PostizChannels from './PostizChannels';
 
 const QUIET_BTN = 'group flex flex-col items-center justify-center gap-1 py-2.5 sm:py-2 px-1 rounded-input border border-rule hover:bg-paper3 text-[11px] lowercase text-ink2 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed';
 
@@ -20,18 +30,20 @@ const QUIET_BTN = 'group flex flex-col items-center justify-center gap-1 py-2.5 
 // Returns {done, failed}: done once every platform finished, failed lists
 // "platform: reason" for the ones that did not. Unknown or slow = neither.
 const POST_TERMINAL = new Set(['completed', 'failed', 'not_found']);
-async function followPost(requestId, tries = 12, everyMs = 5000) {
+async function followPost(requestId, byokKey, tries = 12, everyMs = 5000) {
     for (let i = 0; i < tries; i++) {
         await new Promise((r) => setTimeout(r, everyMs));
         let d;
         try {
-            const r = await apiFetch(`/api/social/post-status/${encodeURIComponent(requestId)}`);
+            const headers = byokKey ? { 'X-Upload-Post-Key': byokKey } : {};
+            const r = await apiFetch(`/api/social/post-status/${encodeURIComponent(requestId)}`, { headers });
             if (!r.ok) continue;
             d = await r.json();
-        } catch {
+        } catch (error) {
+            // Retried on the next round; a post that never settles says so.
+            console.error('Post status check failed', error);
             continue;
         }
-        if (d.status === 'unknown') return { done: false, failed: [] };
         if (!POST_TERMINAL.has(d.status)) continue;
         const failed = (d.results || [])
             .filter((x) => x.success === false)
@@ -44,24 +56,50 @@ async function followPost(requestId, tries = 12, everyMs = 5000) {
 
 const PLATFORM_OPTIONS = buildPlatformOptions({ lower: true });
 
-function clipDurationSeconds(clip) {
+const EMPTY_LAYERS = { subtitles: null, hook: null, effects: null };
+const hasLayers = (layers) => Boolean(layers?.subtitles || layers?.hook || layers?.effects);
+const previewFilename = (url) => decodeURIComponent(new URL(url, window.location.origin).pathname.split('/').pop() || '');
+const BUMPER_PREFIX = /^(?:intro|endcard)_[a-f0-9]{8}_/;
+
+function hasBumperFile(filename) {
+    return BUMPER_PREFIX.test((filename || '').replace(/^wm_/, ''));
+}
+
+function clipBodyDurationSeconds(clip) {
     // A recut clip's start/end are the covering source range (segments may be
     // non-contiguous or reordered); its real duration is the segment sum.
     const segments = clip.recipe?.segments;
     if (segments?.length) {
         return segments.reduce((acc, s) => acc + (s.end - s.start), 0);
     }
-    return clip.end && clip.start ? clip.end - clip.start : NaN;
+    return Number.isFinite(clip.end) && Number.isFinite(clip.start) ? clip.end - clip.start : NaN;
 }
 
-function formatDuration(clip) {
-    const secs = Math.floor(clipDurationSeconds(clip));
+function formatDuration(duration) {
+    const secs = Math.floor(duration);
     if (!Number.isFinite(secs) || secs < 0) return null;
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 }
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
+// composition_check.py's review reasons, in words.
+const REVIEW_REASONS = {
+    duplicate_face: 'The same face may appear twice.',
+    facecam_too_small: 'The streamer is small.',
+    facecam_too_large: 'The streamer covers a lot of the frame.',
+    facecam_upscaled: 'The webcam is enlarged past its resolution and may look soft.',
+    distorted: 'The picture may be stretched.',
+    wrong_size: 'The video size is not 9:16.',
+    non_square_pixels: 'The video has non-square pixels.',
+    av_desync: 'Audio and video may be out of sync.',
+    blank: 'Parts of the clip look blank.',
+    game_too_small: 'The game is small in the frame.',
+};
+const reviewReasons = (reasons) => (reasons || []).map((r) => REVIEW_REASONS[r] || r).join(' ');
+
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, elevenLabsServerKey = false, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onReplaceClip = null, onModeChanged = null, onUpgrade = null, postizConfigured = false, registerBulkCaption = null }) {
     const [showModal, setShowModal] = useState(false);
+    const [sourceCredit, setSourceCredit] = useState(undefined);
+    const [pinterestBoardId, setPinterestBoardId] = useState('');
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
     // sentence in a popover that floats over the card instead of growing it.
@@ -78,20 +116,35 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     }, [clip.why]);
     const [showDescModal, setShowDescModal] = useState(false);
     const [showSubtitleModal, setShowSubtitleModal] = useState(false);
+    const [captionStyle, setCaptionStyle] = useState(clip.caption_style);
     const [showWatermarkModal, setShowWatermarkModal] = useState(false);
     const { plan } = useAuth();
     const videoRef = React.useRef(null);
-    // Pristine base clip (no burned subtitles/hook), stable regardless of how
+    const syncAfterIntro = React.useRef(false);
+    // Pristine clip body, stable regardless of how
     // clip.video_url mutates after server edits. Used as the compositing base
     // for the Remotion preview so it never stacks subtitles over an already-
     // subtitled file (double-subtitle bug).
     const stripBurns = (filename) => {
         let f = filename || '', prev;
-        do { prev = f; f = f.replace(/^subtitled_\d+_/, '').replace(/^hooked_\d+_/, '').replace(/^hook_/, ''); } while (f !== prev);
+        do {
+            prev = f;
+            f = f.replace(BUMPER_PREFIX, '').replace(/^subtitled_\d+_/, '')
+                .replace(/^hooked_\d+_/, '').replace(/^hook_/, '');
+        } while (f !== prev);
         return f;
     };
     const originalVideoUrl = getApiUrl((clip.video_url || '').replace(/[^/]+$/, stripBurns((clip.video_url || '').split('/').pop())));
     const [currentVideoUrl, setCurrentVideoUrl] = useState(getApiUrl(clip.video_url));
+    const [preview, setPreview] = useState(null);
+    const [previewRestoring, setPreviewRestoring] = useState(false);
+    const [fullResolutionProgress, setFullResolutionProgress] = useState(null);
+    const previewRequest = useRef(null);
+    useEffect(() => () => previewRequest.current?.abort(), []);
+    useEffect(() => {
+        const url = preview?.url;
+        return url?.startsWith('blob:') ? () => URL.revokeObjectURL(url) : undefined;
+    }, [preview?.url]);
     // Where the <video> element pulls its bytes from. The clips are archived to
     // R2 anyway, and R2 egress is free and edge-served, while /videos is served
     // by the same single-worker API process that is running the renders. So play
@@ -104,9 +157,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     // copy is the PRE-edit clip. Preferring it blindly would silently show the
     // clip without the subtitles/hook the user just burned.
     //
-    // This is display-only: currentVideoUrl remains the source of truth for the
-    // download button and for every server operation, so no edit can be routed
-    // to the wrong file by this.
+    // The player and download can use this copy once it matches the current
+    // edit. Server-side edits still use serverVideoFile to identify their input.
     const [durableSrc, setDurableSrc] = useState(null);
     const [durableFailed, setDurableFailed] = useState(false);
     // Switching src reloads the element and restarts playback, so the durable copy
@@ -115,81 +167,56 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     // their position to save a few seconds of buffering is a bad trade.
     const [hasPlayed, setHasPlayed] = useState(false);
 
-    // A delivered clip is tens of MB, and on a slow link the old silent
-    // fetch-then-save took minutes with nothing on screen, which reads as a dead
-    // button. Stream it instead and report progress.
-    const [downloadPct, setDownloadPct] = useState(null);
-
-    // Where a download pulls its bytes from: the archived copy when storage
-    // holds exactly this file (the API is one busy process, and a clip through
-    // it was slow), else the API as before. A preview rendered in this tab
-    // (blob:) and anything the server does not vouch for stay as they were.
-    const downloadSource = async () => {
-        const local = String(currentVideoUrl || '');
-        const match = /\/videos\/[^/]+\/([^/?#]+)/.exec(local);
-        if (!isManaged || !jobId || local.startsWith('blob:') || !match) return null;
-        try {
-            const res = await apiFetch(
-                `/api/media-url?job_id=${encodeURIComponent(jobId)}&filename=${encodeURIComponent(decodeURIComponent(match[1]))}`);
-            if (!res.ok) return null;
-            return (await res.json()).url || null;
-        } catch {
-            return null;
-        }
-    };
-
+    const [downloading, setDownloading] = useState(false);
     const downloadClip = async () => {
+        if (hasLayers(activeLayers) && !preview) {
+            setEditError('Wait for the edited preview before downloading.');
+            return;
+        }
+        setDownloading(true);
         try {
-            setDownloadPct(0);
-            let response = null;
-            const archived = await downloadSource();
-            if (archived) {
-                try {
-                    response = await fetch(archived);
-                    if (!response.ok) response = null;
-                } catch {
-                    response = null;
+            let url = preview?.url;
+            let requestAttachment = Boolean(preview?.renderId);
+            if (!url) {
+                const src = getApiUrl(`/videos/${jobId}/${encodeURIComponent(serverVideoFile)}`);
+                url = src;
+                requestAttachment = true;
+                if (isManaged) {
+                    try {
+                        const query = new URLSearchParams({ job_id: jobId, filename: serverVideoFile, download: '1' });
+                        const archived = await apiJson(`/api/media-url?${query}`);
+                        if (archived.url) {
+                            url = archived.url;
+                            requestAttachment = false;
+                        }
+                    } catch {
+                        // The authorized file route also serves the working copy.
+                    }
                 }
             }
-            if (!response) response = await fetch(currentVideoUrl);
-            if (!response.ok) throw new Error('Download failed');
-            const total = Number(response.headers.get('content-length')) || 0;
-            let blob;
-            // No body reader (old browser) or no length to measure against: fall
-            // back to the plain path rather than lose the download.
-            if (!response.body || !total) {
-                blob = await response.blob();
-            } else {
-                const reader = response.body.getReader();
-                const chunks = [];
-                let received = 0;
-                for (;;) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    chunks.push(value);
-                    received += value.length;
-                    setDownloadPct(Math.min(99, Math.round((received / total) * 100)));
-                }
-                blob = new Blob(chunks, { type: 'video/mp4' });
-            }
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.style.display = 'none';
-            a.href = url;
-            a.download = `clip-${index + 1}.mp4`;
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(url);
-            document.body.removeChild(a);
+            const link = document.createElement('a');
+            link.href = requestAttachment ? withParam(url, 'download', '1') : url;
+            link.download = `clip-${index + 1}.mp4`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
             track('ClipDownloaded', { props: {
                 surface: 'results', clip_index: index, clips: clipCount,
                 score: Number.isFinite(clip.predicted_score) ? clip.predicted_score : undefined } });
-        } catch (err) {
-            console.error('Download error:', err);
-            window.open(currentVideoUrl, '_blank');
+        } catch (error) {
+            console.error(`Clip ${index + 1}: download failed`, error);
+            setEditError(plainError(error, 'Could not start the clip download.'));
         } finally {
-            setDownloadPct(null);
+            setDownloading(false);
         }
+    };
+
+    const startDownload = () => {
+        if (plan === 'free' && !watermarkNoticeDismissed(jobId)) {
+            setShowWatermarkModal(true);
+            return;
+        }
+        downloadClip();
     };
     // Latest file that exists ON THE SERVER (blob: previews don't count).
     // All server-side operations must chain from this, so burned-in edits
@@ -197,14 +224,22 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     // A reopened project seeds it from the persisted project state.
     const [serverVideoFile, setServerVideoFile] = useState(initialState?.server_file || (clip.video_url || '').split('/').pop());
     const [videoErrored, setVideoErrored] = useState(false);
-    const [resolution, setResolution] = useState(null);
+    const [mediaInfo, setMediaInfo] = useState(null);
+    const verifiedVideo = clip.quality?.video;
+    const exportResolution = clip.export_resolution;
+    const preserveCanvas = isHighResolution(exportResolution?.preset);
+    const renderMedia = verifiedVideo || (preserveCanvas ? exportResolution : null);
+    const dimensions = mediaInfo || verifiedVideo;
+    const resolution = dimensions?.width ? `${dimensions.width}×${dimensions.height}` : null;
 
     // Adopt the durable copy only while it matches the current server file, and
     // pin the first signed URL seen for that file: /api/history mints a fresh
     // signature on every call, and swapping src mid-playback restarts the video.
     useEffect(() => {
         if (durable?.url && durable.filename && durable.filename === serverVideoFile && !hasPlayed) {
-            setDurableSrc((prev) => prev || durable.url);
+            setDurableSrc((prev) => prev?.file === serverVideoFile ? prev : {
+                file: serverVideoFile, url: durable.url,
+            });
         } else {
             setDurableSrc(null);
         }
@@ -212,15 +247,14 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
 
     // If the local video failed and a durable R2 URL is (now) available, use it.
     // Handles the race where the video errors before the durable URL has loaded.
-    // Deliberately NOT version-gated: reaching here means the local file is gone
-    // (retention sweep after a reload), so an older durable copy still beats a
-    // broken player.
+    // A saved file must match the current edit for preview and export.
     useEffect(() => {
-        if (videoErrored && durable?.url && currentVideoUrl !== durable.url) {
+        if (videoErrored && durable?.url && durable.filename === serverVideoFile
+                && currentVideoUrl !== durable.url) {
             setCurrentVideoUrl(durable.url);
             setVideoErrored(false);
         }
-    }, [videoErrored, durable, currentVideoUrl]);
+    }, [videoErrored, durable, currentVideoUrl, serverVideoFile]);
 
     // When an external refresh changes this clip's server file (e.g. bulk
     // subtitles applied from another card), adopt it so the card shows the
@@ -229,6 +263,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         const serverUrl = getApiUrl(clip.video_url);
         const serverName = (clip.video_url || '').split('/').pop();
         if (serverName && serverName !== serverVideoFile) {
+            previewRequest.current?.abort();
+            setPreview(null);
+            setActiveLayers(EMPTY_LAYERS);
             setServerVideoFile(serverName);
             setCurrentVideoUrl(serverUrl);
             setDurableFailed(false);
@@ -243,6 +280,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [postDescription, setPostDescription] = useState("");
     const [isScheduling, setIsScheduling] = useState(false);
     const [scheduleDate, setScheduleDate] = useState("");
+    // Self-hosted: post through the server's own Postiz instead of Upload-Post.
+    const [sendVia, setSendVia] = useState('upload_post');
+    const [postizSelected, setPostizSelected] = useState([]);
+    const [postizDraft, setPostizDraft] = useState(false);
+    const [postizPrivate, setPostizPrivate] = useState(false);
+    const viaPostiz = postizConfigured && sendVia === 'postiz';
 
     const [posting, setPosting] = useState(false);
     const [postResult, setPostResult] = useState(null);
@@ -253,8 +296,11 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             await navigator.clipboard.writeText(text || '');
             setCopied(field);
             setTimeout(() => setCopied(null), 2000);
-        } catch {
-            // clipboard unavailable — silent
+        } catch (error) {
+            // The clipboard is blocked (plain-HTTP LAN page, permissions).
+            console.error('Copy to clipboard failed', error);
+            setEditError('Could not copy: this browser blocked the clipboard. Select the text and copy it instead.');
+            setTimeout(() => setEditError(null), 5000);
         }
     };
 
@@ -265,6 +311,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [showHookModal, setShowHookModal] = useState(false);
     const [showTranslateModal, setShowTranslateModal] = useState(false);
     const [editError, setEditError] = useState(null);
+    // A failed edit, in plain words (lib/errors). An out-of-minutes answer
+    // opens the quota wall where there is one (Cloud), never "quota_exceeded".
+    const showEditFailure = (e, source, fallback, clearAfterMs = 5000) => {
+        if (e instanceof QuotaError) {
+            openQuotaWall(e, source);
+            if (isManaged) return;
+        }
+        console.error(`Clip ${index + 1}: ${source} failed`, e);
+        setEditError(plainError(e, fallback));
+        if (clearAfterMs) setTimeout(() => setEditError(null), clearAfterMs);
+    };
 
     // Pro mode: the talking-head re-edit (tighter frame on the face, dead air
     // cut, graded picture). The server renders a new file both ways, so the
@@ -275,7 +332,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     // one the server refuses, so the switch is not offered there. Unknown
     // until the video's metadata loads, and offered meanwhile.
     const [isUpright, setIsUpright] = useState(true);
-    const canSwitchMode = Boolean(onModeChanged) && (isUpright || isPro);
+    const canSwitchMode = Boolean(onModeChanged)
+        && (isPro || (isUpright && (!clip.framing_method || clip.framing_method === 'legacy')
+            && !['gameplay', 'sports'].includes(clip.recipe?.framing)
+            && !clip.layout_ranges?.some((range) => range.layout === 'gameplay')));
     const handleMode = async () => {
         setIsSwitchingMode(true);
         setEditError(null);
@@ -290,31 +350,28 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     input_filename: serverVideoFile,
                 }),
             });
-            if (!res.ok) {
-                let detail = '';
-                try { detail = (await res.json()).detail; } catch { /* not JSON */ }
-                throw new Error(typeof detail === 'string' && detail ? detail : 'Could not switch the clip mode.');
-            }
+            if (!res.ok) throw await responseError(res, 'Could not switch the clip mode.');
             const data = await res.json();
             track('ClipModeSwitched', { props: { mode: data.mode } });
             if (onModeChanged && data.new_video_url) onModeChanged(index, data);
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 6000);
+            showEditFailure(e, 'clip_mode', 'Could not switch the clip mode.', 6000);
         } finally {
             setIsSwitchingMode(false);
         }
     };
 
-    const [clipDuration, setClipDuration] = useState(() => {
-        const secs = clipDurationSeconds(clip);
-        return Number.isFinite(secs) ? secs : 30;
-    });
+    const [transcriptDuration, setTranscriptDuration] = useState(null);
+    const bodyDuration = transcriptDuration ?? clipBodyDurationSeconds(clip);
+    const editDuration = Number.isFinite(bodyDuration) && bodyDuration > 0 ? bodyDuration : 30;
+    const hasBumper = hasBumperFile(serverVideoFile);
+    const introOffset = hasBumper ? (clip.intro_duration || 0) : 0;
 
     // Accumulate Remotion layers across operations. A reopened project restores
     // the layers persisted in its project state, so the next edit composes over
     // them instead of silently dropping previous browser-side work.
-    const [activeLayers, setActiveLayers] = useState(initialState?.active_layers || { subtitles: null, hook: null, effects: null });
+    const [activeLayers, setActiveLayers] = useState(() =>
+        hasBumper ? EMPTY_LAYERS : (initialState?.active_layers || EMPTY_LAYERS));
 
     // Report edit state upward (debounced sync to the project record). Skip the
     // mount run: only user-driven changes are worth persisting.
@@ -325,26 +382,108 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [activeLayers, serverVideoFile]);
 
-    // True when the current server file already carries burned-in content.
-    // Browser (Remotion) renders compose over the ORIGINAL clip, so using them
-    // here would silently drop those burns — chain via server FFmpeg instead.
-    const hasServerBurns = /(^|_)(subtitled|hook|hooked)_/.test(serverVideoFile || '');
+    // Chain text and effects edits via FFmpeg to preserve the committed layers
+    // and rebuild any opening or closing card around the edited body.
+    const hasServerLayers = hasBumper || /(^|_)(subtitled|hook|hooked)_/.test(serverVideoFile || '');
 
     // The hook currently burned into the server file (auto-hook or a manual
     // one). /api/hook REPLACES it; tracked locally so the modal stays honest
     // after edits without refetching the job.
-    const [burnedHook, setBurnedHook] = useState(clip.auto_hook?.text || null);
+    const [burnedHook, setBurnedHook] = useState(clip.auto_hook || null);
+    const serverTextRender = preserveCanvas || hasServerLayers || Boolean(dimensions && dimensions.width * 16 !== dimensions.height * 9);
+    const savedHook = activeLayers.hook || (burnedHook && {
+        ...burnedHook,
+        displayDurationSec: burnedHook.duration_seconds ?? null,
+        cta: burnedHook.cta && {
+            ...burnedHook.cta, displayDurationSec: burnedHook.cta.duration_seconds,
+        },
+    });
 
-    // Fetch clip duration from transcript endpoint
+    // The transcript timeline covers the editable body, including recut segments.
+    // Fetched only when an exact length is needed (a layered preview or an open
+    // editor): every card asked on mount, a burst of full-transcript requests on
+    // each results page, and the local segment sum is the same for most clips.
+    const needsExactDuration = hasLayers(activeLayers) || showHookModal || showSubtitleModal;
     useEffect(() => {
-        if (!jobId || index === undefined) return;
-        apiFetch(`/api/clip/${jobId}/${index}/transcript`)
+        if (!jobId || index === undefined || !needsExactDuration || transcriptDuration !== null) return;
+        const controller = new AbortController();
+        apiFetch(`/api/clip/${jobId}/${index}/transcript`, { signal: controller.signal })
             .then(res => res.ok ? res.json() : null)
             .then(data => {
-                if (data && data.durationSec) setClipDuration(data.durationSec);
+                if (!controller.signal.aborted && Number.isFinite(data?.durationSec) && data.durationSec > 0) {
+                    setTranscriptDuration(data.durationSec);
+                }
             })
-            .catch(() => {});
-    }, [jobId, index]);
+            .catch((error) => {
+                // Background read: the local segment sum stands in for it.
+                if (!controller.signal.aborted) console.error(`Clip ${index + 1}: transcript length read failed`, error);
+            });
+        return () => controller.abort();
+    }, [jobId, index, needsExactDuration, transcriptDuration]);
+
+    const renderComposition = useCallback(async (videoUrl, duration, layers, signal) => {
+        if (preserveCanvas) setFullResolutionProgress(0);
+        try {
+            const { renderPreview } = await loadRenderer();
+            const result = await renderPreview({ jobId, clipIndex: index, videoUrl, durationInSeconds: duration,
+                media: renderMedia, preserveCanvas, layers, signal,
+                onProgress: preserveCanvas ? setFullResolutionProgress : undefined });
+            if (signal.aborted) {
+                if (result.url.startsWith('blob:')) URL.revokeObjectURL(result.url);
+                signal.throwIfAborted();
+            }
+            return result;
+        } finally {
+            if (preserveCanvas && !signal.aborted) setFullResolutionProgress(null);
+        }
+    }, [jobId, index, renderMedia, preserveCanvas]);
+
+    const initialPreview = useRef(hasLayers(activeLayers) ? {
+        layers: activeLayers,
+        source: getApiUrl(`/videos/${jobId}/${encodeURIComponent(activeLayers.sourceFile || serverVideoFile)}`),
+        duration: editDuration,
+    } : null);
+    useEffect(() => {
+        const restored = initialPreview.current;
+        if (!restored) return undefined;
+        const controller = new AbortController();
+        previewRequest.current = controller;
+        setPreviewRestoring(true);
+        renderComposition(restored.source, restored.duration, restored.layers, controller.signal)
+            .then((result) => {
+                if (!controller.signal.aborted) setPreview(result);
+                else if (result.url.startsWith('blob:')) URL.revokeObjectURL(result.url);
+            })
+            .catch((error) => {
+                if (!controller.signal.aborted) {
+                    console.error('Restoring the edited clip preview failed', error);
+                    setEditError(plainError(error, 'Could not restore the edited preview. The saved layers are still available.'));
+                }
+            })
+            .finally(() => {
+                if (!controller.signal.aborted) setPreviewRestoring(false);
+            });
+        return () => controller.abort();
+    }, [renderComposition]);
+
+    const updatePreview = async (videoUrl, layers, filename = serverVideoFile) => {
+        previewRequest.current?.abort();
+        const controller = new AbortController();
+        previewRequest.current = controller;
+        setPreviewRestoring(false);
+        setFullResolutionProgress(null);
+        const previewLayers = !hasBumperFile(filename) && hasLayers(layers)
+            ? { ...layers, sourceFile: previewFilename(videoUrl) } : EMPTY_LAYERS;
+        const result = hasLayers(previewLayers)
+            ? await renderComposition(videoUrl, editDuration, previewLayers, controller.signal) : null;
+        if (controller.signal.aborted) {
+            if (result?.url.startsWith('blob:')) URL.revokeObjectURL(result.url);
+            return;
+        }
+        setActiveLayers(previewLayers);
+        setPreview(result);
+        setCurrentVideoUrl(videoUrl);
+    };
 
     // Which platforms the selected profile actually has linked. `null` means
     // unknown (profile list not loaded) — in that case nothing is gated.
@@ -367,16 +506,19 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             setPostDescription(clip.video_description_for_instagram || clip.video_description_for_tiktok || "");
             setIsScheduling(false);
             setScheduleDate("");
+            setPostizDraft(false);
             setPostResult(null);
-            // Only preselect platforms the profile can actually publish to.
             if (knownConnections) {
-                setPlatforms(flagsFromList(connectedPlatforms));
+                setPlatforms(flagsFromList(connectedPlatforms.filter((platform) => !['x', 'pinterest'].includes(platform))));
             }
         }
         // Reset only when the modal opens for a clip; connection changes while
-        // it is open must not wipe the user's selection.
+        // it is open must not wipe the user's selection. Keyed on the clip's
+        // file, not the object: while a job is still processing the status
+        // poll hands in a fresh clip object every 2 s, which reset the form as
+        // the user typed.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [showModal, clip]);
+    }, [showModal, clip.video_url]);
 
     const handleAutoEdit = async () => {
         setIsEditing(true);
@@ -392,7 +534,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             const geminiHeaders = apiKey ? { 'X-Gemini-Key': apiKey } : {};
 
             // Try Remotion effects endpoint first
-            const effectsRes = hasServerBurns ? null : await apiFetch('/api/effects/generate', {
+            const effectsRes = hasServerLayers ? null : await apiFetch('/api/effects/generate', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -408,23 +550,13 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (effectsRes && effectsRes.ok) {
                 const data = await effectsRes.json();
                 if (data.effects && data.effects.segments) {
-                    const newLayers = { ...activeLayers, effects: data.effects };
-                    setActiveLayers(newLayers);
-                    const blobUrl = await renderInBrowser({
-                        videoUrl: originalVideoUrl,
-                        durationInSeconds: clipDuration,
-                        subtitles: newLayers.subtitles,
-                        hook: newLayers.hook,
-                        effects: newLayers.effects,
-                    });
-                    setCurrentVideoUrl(blobUrl);
-                    if (videoRef.current) videoRef.current.load();
+                    await updatePreview(originalVideoUrl, { ...activeLayers, effects: data.effects });
                     return;
                 }
             }
 
             // Fallback: legacy FFmpeg edit endpoint
-            const res = await apiFetch('/api/edit', {
+            const data = await apiJson('/api/edit', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -437,28 +569,14 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 })
             });
 
-            if (!res.ok) {
-                const errText = await res.text();
-                try {
-                    const jsonErr = JSON.parse(errText);
-                    throw new Error(jsonErr.detail || errText);
-                } catch (e) {
-                    throw new Error(errText);
-                }
-            }
-
-            const data = await res.json();
             if (data.new_video_url) {
-                setCurrentVideoUrl(getApiUrl(data.new_video_url));
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                if (videoRef.current) {
-                    videoRef.current.load();
-                }
+                const responseFile = data.new_video_url.split('/').pop();
+                setServerVideoFile(responseFile);
+                await updatePreview(getApiUrl(data.new_video_url), activeLayers, responseFile);
             }
 
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'auto_edit', 'Could not auto-edit this clip.');
         } finally {
             setIsEditing(false);
         }
@@ -478,34 +596,66 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     job_id: jobId, clip_index: index, input_filename: serverVideoFile,
                 }),
             });
-            if (!res.ok) throw new Error(await res.text());
+            if (!res.ok) throw await responseError(res, 'Could not remove the captions.');
             const data = await res.json();
             if (data.new_video_url) {
                 const serverUrl = getApiUrl(data.new_video_url);
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                const remaining = { ...activeLayers, subtitles: null };
-                setActiveLayers(remaining);
-                if (remaining.hook || remaining.effects) {
-                    setCurrentVideoUrl(await renderInBrowser({
-                        videoUrl: serverUrl,
-                        durationInSeconds: clipDuration,
-                        subtitles: null,
-                        hook: remaining.hook,
-                        effects: remaining.effects,
-                    }));
-                } else {
-                    setCurrentVideoUrl(serverUrl);
-                }
-                if (videoRef.current) videoRef.current.load();
+                const filename = data.new_video_url.split('/').pop();
+                setServerVideoFile(filename);
+                await updatePreview(serverUrl, { ...activeLayers, subtitles: null }, filename);
                 setShowSubtitleModal(false);
             }
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'remove_captions', 'Could not remove the captions.');
         } finally {
             setIsSubtitling(false);
         }
     };
+
+    // Burns captions on the server from this card's current file, so a hook,
+    // dub or auto-edit already in it stays, and keeps the browser layers on
+    // top, exactly like the per-card action. styleOnly: the "apply to all"
+    // run, which sends one style and never this clip's edited words to others.
+    const captionOnServer = async (options, { styleOnly = false } = {}) => {
+        const res = await apiFetch('/api/subtitle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                job_id: jobId,
+                clip_index: index,
+                ...captionStylePayload(options),
+                input_filename: serverVideoFile,
+                ...(styleOnly ? {} : {
+                    // Edited caption text (clip-relative ms); null = server
+                    // regenerates from the transcript as before.
+                    words: options.captions || null,
+                    caption_overrides: options.captionOverrides,
+                    caption_speakers: options.captionSpeakers,
+                    caption_language: options.captionLanguage,
+                }),
+            })
+        });
+        if (!res.ok) throw await responseError(res, 'Could not add the captions.');
+        const data = await res.json();
+        if (data.new_video_url) {
+            const serverUrl = getApiUrl(data.new_video_url);
+            const filename = data.new_video_url.split('/').pop();
+            setServerVideoFile(filename);
+            setCaptionStyle(data.caption_style || captionStylePayload(options));
+            await updatePreview(serverUrl, { ...activeLayers, subtitles: null }, filename);
+        }
+        return data;
+    };
+    // "Apply to all" (App.handleBulkSubtitles) captions through each mounted
+    // card, so every clip chains from its own latest file and layers.
+    const bulkCaptionRef = useRef(null);
+    bulkCaptionRef.current = (options) => captionOnServer(options, { styleOnly: true });
+    useEffect(() => {
+        if (!registerBulkCaption) return undefined;
+        const caption = (options) => bulkCaptionRef.current(options);
+        registerBulkCaption(index, caption);
+        return () => registerBulkCaption(index, null, caption);
+    }, [registerBulkCaption, index]);
 
     const handleSubtitle = async (options) => {
         setIsSubtitling(true);
@@ -514,244 +664,185 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             // Karaoke styles are burned server-side (ASS word-highlight render);
             // the in-browser Remotion path only handles classic styles, and only
             // when the server file has no burned-in content to preserve.
-            if (options.remotion && options.style !== 'karaoke' && !hasServerBurns) {
-                // Accumulate layer and render all layers together
-                const newLayers = { ...activeLayers, subtitles: options.remotion };
-                setActiveLayers(newLayers);
-                const blobUrl = await renderInBrowser({
-                    videoUrl: originalVideoUrl,
-                    durationInSeconds: clipDuration,
-                    subtitles: newLayers.subtitles,
-                    hook: newLayers.hook,
-                    effects: newLayers.effects,
-                });
-                setCurrentVideoUrl(blobUrl);
-                if (videoRef.current) videoRef.current.load();
+            if (options.remotion && options.style !== 'karaoke' && !serverTextRender && !options.forceServer) {
+                await updatePreview(originalVideoUrl, { ...activeLayers, subtitles: options.remotion });
                 setShowSubtitleModal(false);
                 return;
             }
 
             // Fallback: legacy FFmpeg
-            const res = await apiFetch('/api/subtitle', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    job_id: jobId,
-                    clip_index: index,
-                    position: options.position,
-                    font_size: options.fontSize,
-                    font_name: options.fontName,
-                    font_color: options.fontColor,
-                    border_color: options.borderColor,
-                    border_width: options.borderWidth,
-                    bg_color: options.bgColor,
-                    bg_opacity: options.bgOpacity,
-                    style: options.style || 'classic',
-                    highlight_color: options.highlightColor || '#FFD700',
-                    effect: options.effect || 'none',
-                    base_opacity: options.baseOpacity ?? 1.0,
-                    uppercase: options.uppercase || false,
-                    reveal: options.reveal || false,
-                    shadow: options.shadow || 0,
-                    max_chars: options.maxChars ?? null,
-                    max_duration: options.maxDuration ?? null,
-                    input_filename: serverVideoFile,
-                    // Edited caption text (clip-relative ms); null = server
-                    // regenerates from the transcript as before.
-                    words: options.captions || null
-                })
-            });
-
-            if (!res.ok) throw new Error(await res.text());
-            const data = await res.json();
-            if (data.new_video_url) {
-                const serverUrl = getApiUrl(data.new_video_url);
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                // Subtitles are burned into the server file now — drop the
-                // browser subtitle layer and re-compose any remaining browser
-                // layers (hook/effects) over the new file so they aren't lost.
-                const remaining = { ...activeLayers, subtitles: null };
-                setActiveLayers(remaining);
-                if (remaining.hook || remaining.effects) {
-                    const blobUrl = await renderInBrowser({
-                        videoUrl: serverUrl,
-                        durationInSeconds: clipDuration,
-                        subtitles: null,
-                        hook: remaining.hook,
-                        effects: remaining.effects,
-                    });
-                    setCurrentVideoUrl(blobUrl);
-                } else {
-                    setCurrentVideoUrl(serverUrl);
-                }
-                if (videoRef.current) videoRef.current.load();
-                setShowSubtitleModal(false);
-            }
+            const data = await captionOnServer(options);
+            if (data.new_video_url) setShowSubtitleModal(false);
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'captions', 'Could not add the captions.');
         } finally {
             setIsSubtitling(false);
         }
     };
 
-    const handleHook = async (hookData) => {
+    const handleHook = async (hook) => {
         setIsHooking(true);
         setEditError(null);
         try {
-            if (hookData.remotion && !hasServerBurns) {
-                // Accumulate layer and render all layers together
-                const newLayers = { ...activeLayers, hook: hookData.remotion };
-                setActiveLayers(newLayers);
-                const blobUrl = await renderInBrowser({
-                    videoUrl: originalVideoUrl,
-                    durationInSeconds: clipDuration,
-                    subtitles: newLayers.subtitles,
-                    hook: newLayers.hook,
-                    effects: newLayers.effects,
-                });
-                setCurrentVideoUrl(blobUrl);
-                if (videoRef.current) videoRef.current.load();
+            if (hook ? !hook.cta && !hook.design && !serverTextRender : !burnedHook) {
+                await updatePreview(
+                    getApiUrl(`/videos/${jobId}/${serverVideoFile}`), { ...activeLayers, hook });
                 setShowHookModal(false);
                 return;
             }
 
-            // Fallback: legacy FFmpeg
-            const payload = typeof hookData === 'string'
-                ? { text: hookData, position: 'top', size: 'M' }
-                : hookData;
-
-            const res = await apiFetch('/api/hook', {
+            const data = await apiJson('/api/hook', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     job_id: jobId,
                     clip_index: index,
-                    text: payload.text,
-                    position: payload.position,
-                    size: payload.size,
-                    style: payload.style || 'pill',
-                    font: payload.font || null,
-                    duration_seconds: payload.remotion?.displayDurationSec ?? null,
-                    input_filename: serverVideoFile
-                })
-            });
-
-            if (!res.ok) throw new Error(await res.text());
-            const data = await res.json();
-            if (data.new_video_url) {
-                setCurrentVideoUrl(getApiUrl(data.new_video_url));
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                setBurnedHook(data.burned_hook?.text ?? payload.text ?? null);
-                if (videoRef.current) videoRef.current.load();
-                setShowHookModal(false);
-            }
-        } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
-        } finally {
-            setIsHooking(false);
-        }
-    };
-
-    // Strip the burned hook (auto-hook or manual) off the server file.
-    const handleRemoveHook = async () => {
-        setIsHooking(true);
-        setEditError(null);
-        try {
-            const res = await apiFetch('/api/hook', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    job_id: jobId,
-                    clip_index: index,
-                    remove: true,
                     input_filename: serverVideoFile,
+                    ...(hook ? {
+                        text: hook.text,
+                        position: hook.position,
+                        size: hook.size,
+                        style: hook.style,
+                        font: hook.font,
+                        duration_seconds: hook.displayDurationSec,
+                        design: hook.design,
+                        cta: hook.cta ? {
+                            text: hook.cta.text, position: hook.cta.position, size: hook.cta.size,
+                            duration_seconds: hook.cta.displayDurationSec,
+                        } : null,
+                    } : { remove: true }),
                 }),
             });
-            if (!res.ok) throw new Error(await res.text());
-            const data = await res.json();
-            if (data.new_video_url) {
-                setCurrentVideoUrl(getApiUrl(data.new_video_url));
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                setBurnedHook(null);
-                if (videoRef.current) videoRef.current.load();
-                setShowHookModal(false);
-            }
+            const serverUrl = getApiUrl(data.new_video_url);
+            const filename = data.new_video_url.split('/').pop();
+            setServerVideoFile(filename);
+            setBurnedHook(data.burned_hook);
+            setCurrentVideoUrl(serverUrl);
+            await updatePreview(serverUrl, { ...activeLayers, hook: null }, filename);
+            setShowHookModal(false);
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            if (e instanceof QuotaError) openQuotaWall(e, 'clip_text');
+            if (!(e instanceof QuotaError) || !isManaged) {
+                console.error(`Clip ${index + 1}: clip text failed`, e);
+                setEditError(plainError(e, 'Could not save the clip text.'));
+            }
         } finally {
             setIsHooking(false);
         }
     };
 
     const handleTranslate = async (options) => {
-        console.log('[Translate] Starting translation with options:', options);
         setIsTranslating(true);
         setEditError(null);
         try {
+            // The browser's own key, else the one saved under Settings →
+            // Server providers (self-host): the server uses it when no header
+            // comes with the request.
             const apiKey = elevenLabsKey;
-            console.log('[Translate] API Key available:', !!apiKey);
-
-            if (!apiKey) {
+            if (!apiKey && !elevenLabsServerKey) {
                 throw new Error("ElevenLabs API Key is missing. Please set it in Settings.");
             }
-
-            const requestBody = {
-                job_id: jobId,
-                clip_index: index,
-                target_language: options.targetLanguage,
-                input_filename: serverVideoFile
-            };
-            console.log('[Translate] Request body:', requestBody);
-            console.log('[Translate] Sending request to /api/translate');
 
             const res = await apiFetch('/api/translate', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-ElevenLabs-Key': apiKey
+                    ...(apiKey ? { 'X-ElevenLabs-Key': apiKey } : {}),
                 },
-                body: JSON.stringify(requestBody)
+                body: JSON.stringify({
+                    job_id: jobId,
+                    clip_index: index,
+                    target_language: options.targetLanguage,
+                    input_filename: serverVideoFile
+                })
             });
-
-            console.log('[Translate] Response status:', res.status);
-
-            if (!res.ok) {
-                const errText = await res.text();
-                console.error('[Translate] Error response:', errText);
-                try {
-                    const jsonErr = JSON.parse(errText);
-                    throw new Error(jsonErr.detail || errText);
-                } catch (e) {
-                    if (e.message !== errText) throw e;
-                    throw new Error(errText);
-                }
-            }
+            if (!res.ok) throw await responseError(res, 'Could not dub this clip.');
 
             const data = await res.json();
-            console.log('[Translate] Success response:', data);
             if (data.new_video_url) {
-                setCurrentVideoUrl(getApiUrl(data.new_video_url));
-                setServerVideoFile(data.new_video_url.split('/').pop());
-                if (videoRef.current) {
-                    videoRef.current.load();
-                }
+                const responseFile = data.new_video_url.split('/').pop();
+                setServerVideoFile(responseFile);
+                await updatePreview(getApiUrl(data.new_video_url), activeLayers, responseFile);
                 setShowTranslateModal(false);
             }
 
         } catch (e) {
-            console.error('[Translate] Exception:', e);
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'dub', 'Could not dub this clip.');
         } finally {
             setIsTranslating(false);
         }
     };
 
     // Managed (cloud plan/trial) users post with the server-side key — no BYOK needed
-    const canPost = isManaged || (uploadPostKey && uploadUserId);
+    const canPost = isManaged || ((uploadPostKey || providerConfigured) && uploadUserId);
+
+    // The edited clip as posted: its finished render (made now if needed), or
+    // null when the clip has no edit layers and the file itself is posted.
+    const finishedRenderId = async () => {
+        if (!hasLayers(activeLayers)) return null;
+        setPostResult({ success: true, msg: 'Rendering edited clip…' });
+        let renderId = preview?.renderId;
+        if (renderId) {
+            try {
+                const previous = await apiJson(`/api/render/${encodeURIComponent(renderId)}`);
+                if (previous.status !== 'done') renderId = null;
+            } catch (error) {
+                if (error.status !== 404) throw error;
+                renderId = null;
+            }
+        }
+        if (!renderId) {
+            const filename = activeLayers.sourceFile || serverVideoFile;
+            const { renderOnServer } = await loadRenderer();
+            const rendered = await renderOnServer({ jobId, clipIndex: index,
+                videoUrl: getApiUrl(`/videos/${jobId}/${encodeURIComponent(filename)}`),
+                durationInSeconds: editDuration, media: renderMedia, preserveCanvas, layers: activeLayers,
+                onProgress: preserveCanvas ? (progress) => setPostResult({
+                    success: true, msg: `Rendering edited clip · ${progress}%`,
+                }) : undefined,
+            });
+            renderId = rendered.renderId;
+        }
+        return renderId;
+    };
+
+    const handlePostiz = async () => {
+        if (postizSelected.length === 0) {
+            setPostResult({ success: false, msg: 'Choose at least one Postiz channel.' });
+            return;
+        }
+        if (isScheduling && !scheduleDate) {
+            setPostResult({ success: false, msg: 'Please select a date and time.' });
+            return;
+        }
+        const mode = postizDraft ? 'draft' : isScheduling ? 'schedule' : 'now';
+        setPosting(true);
+        setPostResult(null);
+        try {
+            const payload = {
+                job_id: jobId, clip_index: index, channel_ids: postizSelected,
+                title: postTitle, text: postDescription, mode, private: postizPrivate,
+            };
+            if (isScheduling && scheduleDate) payload.scheduled_date = new Date(scheduleDate).toISOString();
+            const renderId = await finishedRenderId();
+            if (renderId) payload.render_id = renderId;
+            setPostResult({ success: true, msg: 'Uploading to Postiz…' });
+            const sent = await apiJson('/api/postiz/post', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const where = (sent.channels || []).join(', ');
+            setPostResult({ success: true, msg: mode === 'draft' ? `Saved as a draft in Postiz (${where}).`
+                : mode === 'schedule' ? `Scheduled in Postiz on ${where}.` : `Sent to Postiz for ${where}.` });
+            setTimeout(() => { setShowModal(false); setPostResult(null); }, 3000);
+        } catch (e) {
+            console.error(`Clip ${index + 1}: Postiz post failed`, e);
+            setPostResult({ success: false, msg: `Failed: ${plainError(e, 'Postiz did not take the post.')}` });
+        } finally {
+            setPosting(false);
+        }
+    };
 
     const handlePost = async () => {
         if (!canPost) {
@@ -767,6 +858,11 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         const selectedPlatforms = Object.keys(platforms).filter(k => platforms[k]);
         if (selectedPlatforms.length === 0) {
             setPostResult({ success: false, msg: "Select at least one platform." });
+            return;
+        }
+
+        if (platforms.pinterest && !pinterestBoardId) {
+            setPostResult({ success: false, msg: "Choose a Pinterest board." });
             return;
         }
 
@@ -788,6 +884,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 title: postTitle,
                 description: postDescription
             };
+            if (sourceCredit !== undefined) payload.source_credit_url = sourceCredit.trim() || null;
+            if (platforms.pinterest) payload.pinterest_board_id = pinterestBoardId;
 
             if (isScheduling && scheduleDate) {
                 // Convert to ISO-8601
@@ -796,18 +894,16 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 payload.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
             }
 
+            const renderId = await finishedRenderId();
+            if (renderId) payload.render_id = renderId;
+
             const res = await apiFetch('/api/social/post', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
 
-            if (!res.ok) {
-                const errText = await res.text();
-                let detail = errText;
-                try { detail = JSON.parse(errText).detail || errText; } catch { /* not JSON */ }
-                throw new Error(detail);
-            }
+            if (!res.ok) throw await responseError(res, 'The post was not accepted.');
 
             const sent = await res.json().catch(() => ({}));
             // Free plan: posting is a paid feature it can try a few times.
@@ -825,7 +921,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             // A 200 only means Upload-Post took the file: follow the post to
             // its real end, so a platform that fails says so here.
             setPostResult({ success: true, msg: "Publishing…" });
-            const outcome = await followPost(sent.request_id);
+            const outcome = sent.status_tracking === false ? { done: false, failed: [] }
+                : await followPost(sent.request_id, isManaged ? undefined : uploadPostKey);
             if (outcome.failed.length) {
                 setPostResult({ success: false, msg: `Failed on ${outcome.failed.join('; ')}` });
                 track('SocialPostFailed', { props: { platforms: selectedPlatforms.join(',') } });
@@ -843,19 +940,20 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 openQuotaWall(e, 'social_post');
                 return;
             }
-            setPostResult({ success: false, msg: `Failed: ${e.message}` });
+            console.error(`Clip ${index + 1}: social post failed`, e);
+            setPostResult({ success: false, msg: `Failed: ${plainError(e, 'The post was not accepted.')}` });
         } finally {
             setPosting(false);
         }
     };
 
-    // Browser-rendered previews (Remotion) live in a blob: URL that exists only
-    // in this tab, so they always win over the durable copy.
-    const playbackUrl = (durableSrc && !durableFailed && !String(currentVideoUrl || '').startsWith('blob:'))
-        ? durableSrc
-        : currentVideoUrl;
+    const durablePreview = durableSrc?.file === serverVideoFile && !durableFailed ? durableSrc.url : null;
+    const playbackUrl = preview?.url || (!hasLayers(activeLayers) ? durablePreview || currentVideoUrl : undefined);
+    const exportMedia = mediaInfo?.url === playbackUrl ? mediaInfo : null;
 
-    const durationReadout = formatDuration(clip);
+    const estimatedDeliveryDuration = bodyDuration + (hasBumper ? introOffset + (clip.endcard?.duration || 0) : 0);
+    const deliveryDuration = Number.isFinite(exportMedia?.duration) ? exportMedia.duration : estimatedDeliveryDuration;
+    const durationReadout = formatDuration(deliveryDuration);
 
     return (
         <div className="card overflow-hidden flex flex-col md:flex-row group hover:border-rule2 transition-colors animate-fade md:min-h-[420px]" style={{ animationDelay: `${index * 0.1}s` }}>
@@ -865,15 +963,22 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 Capping the height and centring keeps the whole card scannable
                 without letterboxing the clip. */}
             <div className="w-full max-w-[calc(64vh*0.5625)] md:max-w-none mx-auto md:mx-0 md:w-[236px] bg-black relative shrink-0 aspect-[9/16] md:aspect-auto group/video">
+                {(previewRestoring || fullResolutionProgress !== null) && (
+                    <p className="absolute z-10 top-3 left-3 rounded-input bg-paper p-2 text-xs text-muted" role="status">
+                        {fullResolutionProgress !== null ? `Rendering full-resolution edit · ${fullResolutionProgress}%` : 'restoring edited preview…'}
+                    </p>
+                )}
                 <video
                     ref={videoRef}
                     src={playbackUrl}
+                    aria-label="Final rendered clip"
                     controls
                     className="w-full h-full object-contain"
                     playsInline
                     onLoadedMetadata={(e) => {
                         if (e.target.videoWidth) {
-                            setResolution(`${e.target.videoWidth}×${e.target.videoHeight}`);
+                            setMediaInfo({ url: playbackUrl, width: e.target.videoWidth,
+                                height: e.target.videoHeight, duration: e.target.duration });
                             setIsUpright(e.target.videoHeight > e.target.videoWidth);
                         }
                     }}
@@ -881,23 +986,30 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         // The durable copy is unreachable (signature expired after an
                         // hour on an idle tab, object purged) → serve from the API for
                         // the rest of this card's life.
-                        if (playbackUrl === durableSrc) {
+                        if (playbackUrl === durablePreview) {
                             setDurableFailed(true);
                             return;
                         }
                         // Local /videos/ file gone (e.g. cleaned up after a reload) →
                         // fall back to the durable R2 copy for managed users. If the
                         // durable URL hasn't loaded yet, the effect above retries.
-                        if (durable?.url && currentVideoUrl !== durable.url) setCurrentVideoUrl(durable.url);
+                        if (durable?.url && durable.filename === serverVideoFile
+                                && currentVideoUrl !== durable.url) setCurrentVideoUrl(durable.url);
                         else setVideoErrored(true);
                     }}
                     onPlay={() => {
                         if (!hasPlayed) track('ClipPlayed', { props: { clip_index: index, clips: clipCount } });
                         setHasPlayed(true);
                         const currentTime = videoRef.current ? videoRef.current.currentTime : 0;
-                        onPlay && onPlay(clip.start + currentTime);
+                        syncAfterIntro.current = currentTime < introOffset;
+                        if (!syncAfterIntro.current) onPlay?.(clip.start + Math.min(editDuration, currentTime - introOffset));
                     }}
-                    onPause={() => onPause && onPause()}
+                    onTimeUpdate={(event) => {
+                        if (!syncAfterIntro.current || event.currentTarget.currentTime < introOffset) return;
+                        syncAfterIntro.current = false;
+                        onPlay?.(clip.start + event.currentTarget.currentTime - introOffset);
+                    }}
+                    onPause={() => { syncAfterIntro.current = false; onPause?.(); }}
                     onEnded={() => {
                         if (videoRef.current) {
                             videoRef.current.currentTime = 0;
@@ -915,13 +1027,13 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     {/* A bare number on a thumbnail reads as a duration, a
                         position, anything — it has to name itself and carry
                         its scale, or it is decoration. */}
-                    {Number.isFinite(clip.predicted_score) && (
+                    {(!clip.assessment || clip.score_parts) && Number.isFinite(clip.predicted_score) && (
                         <span
                             className="bg-black/70 font-mono text-micro uppercase px-2 py-1 rounded-full flex items-center gap-1"
-                            title="openshorts' prediction of how well this clip will perform, from 0 to 100"
+                            title="AI ranking within the source based on hook, clarity, and payoff"
                         >
                             <TrendingUp size={11} className="shrink-0 text-muted" />
-                            <span className="text-muted">viral</span>
+                            <span className="text-muted">AI rank</span>
                             <b className={
                                 clip.predicted_score >= 80 ? 'text-ok'
                                     : clip.predicted_score >= 65 ? 'text-brass'
@@ -962,7 +1074,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                                 ref={whyRef}
                                 className={`text-xs text-muted leading-snug line-clamp-2 break-words ${whyClamped ? 'cursor-pointer' : ''}`}
                                 onClick={() => whyClamped && setWhyOpen(v => !v)}
-                                aria-label="why openshorts picked this moment"
+                                aria-label="why this moment was picked"
                             >
                                 {clip.why}
                             </p>
@@ -979,11 +1091,24 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     <div className="flex flex-wrap gap-1.5">
                         {durationReadout && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">{durationReadout}</span>}
                         {resolution && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">{resolution}</span>}
+                        {verifiedVideo?.fps > 0 && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">
+                            {Number(verifiedVideo.fps.toFixed(2))} fps
+                        </span>}
                         {isPro && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0 text-brass">pro mode</span>}
                         {!isPro && clip.pro_suggested && <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0 text-brass">pro recommended</span>}
-                        <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">#shorts</span>
-                        <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0">#viral</span>
+                        {clip.needs_review && (
+                            <span className="readout bg-paper3 px-2 py-0.5 rounded-full shrink-0 text-brass"
+                                title={reviewReasons(clip.composition?.review_reasons)}>check before posting</span>
+                        )}
                     </div>
+                    {exportResolution?.upscaled && (
+                        <p className="mt-2 text-xs text-muted">Source footage is {exportResolution.source_width}×{exportResolution.source_height}. Enlarging it can soften fine detail.</p>
+                    )}
+                    {clip.needs_review && (
+                        <p className="text-xs text-muted mt-2 leading-snug">
+                            {reviewReasons(clip.composition?.review_reasons)}
+                        </p>
+                    )}
                 </div>
 
                 {/* Descriptions (compact) — full text lives in the modal */}
@@ -1023,6 +1148,15 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         <FileText size={14} /> view descriptions
                     </button>
                 </div>
+
+                <ClipReport key={`report-${playbackUrl}`} clip={clip} jobId={jobId} clipIndex={index} />
+                {!clip.campaign && <CampaignChecklist
+                    key={playbackUrl}
+                    description={clip.video_description_for_tiktok || clip.video_description_for_instagram}
+                    media={exportMedia}
+                    downloading={downloading}
+                    onDownload={startDownload}
+                />}
 
                 {/* Error Message */}
                 {editError && (
@@ -1081,6 +1215,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         </button>
                     )}
 
+                    {onReplaceClip && (
+                        <button
+                            onClick={() => onReplaceClip(clip.clip_index ?? index)}
+                            title="Swap this clip for the next moment this video already gave. Only this clip is made again, and nothing weaker is used."
+                            className={QUIET_BTN}
+                        >
+                            <RefreshCw size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
+                            another moment
+                        </button>
+                    )}
+
                     {canSwitchMode && (
                         <button
                             onClick={handleMode}
@@ -1116,12 +1261,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </button>
 
                     <button
-                        onClick={() => setShowHookModal(true)}
+                        onClick={() => { setEditError(null); setShowHookModal(true); }}
                         disabled={isHooking}
                         className={QUIET_BTN}
                     >
                         {isHooking ? <Loader2 size={16} className="animate-spin text-brass shrink-0" /> : <Wand2 size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />}
-                        {isHooking ? 'saving…' : 'edit hook'}
+                        {isHooking ? 'saving…' : 'edit hook & CTA'}
                     </button>
 
                     <button
@@ -1134,26 +1279,22 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </button>
 
                     <button
-                        onClick={() => setShowModal(true)}
+                        onClick={() => {
+                            setSourceCredit(undefined);
+                            setPinterestBoardId('');
+                            setShowModal(true);
+                        }}
                         className="btn-primary flex-col gap-1 py-2.5 sm:py-2 px-1 text-[11px] leading-none rounded-input whitespace-nowrap"
                     >
                         <Share2 size={16} className="shrink-0" /> post
                     </button>
                     <button
-                        onClick={(e) => {
-                            e.preventDefault();
-                            // Free clips are watermarked — surface the upsell once
-                            // before the first download, then get out of the way.
-                            if (plan === 'free' && !watermarkNoticeDismissed(jobId)) {
-                                setShowWatermarkModal(true);
-                                return;
-                            }
-                            downloadClip();
-                        }}
+                        type="button"
+                        onClick={startDownload}
                         className={`${QUIET_BTN}${onEditClip ? ' col-span-2' : ''}`}
                     >
                         <Download size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
-                        {downloadPct === null ? 'download' : `downloading ${downloadPct}%`}
+                        {downloading ? 'starting download…' : 'download'}
                     </button>
                 </div>
             </div>
@@ -1209,14 +1350,19 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 title="post clip"
                 size="md"
                 footer={
-                    noAccountsConnected ? (
+                    viaPostiz ? (
+                        <button onClick={handlePostiz} disabled={posting || postizSelected.length === 0} className="btn-primary w-full">
+                            {posting ? <><Loader2 size={16} className="animate-spin" /> sending…</>
+                                : <><Share2 size={16} /> {postizDraft ? 'save draft in postiz' : isScheduling ? 'schedule in postiz' : 'publish via postiz'}</>}
+                        </button>
+                    ) : noAccountsConnected ? (
                         <button onClick={handleConnectAccounts} className="btn-primary w-full">
                             <Link2 size={16} /> connect accounts
                         </button>
                     ) : (
                         <button
                             onClick={handlePost}
-                            disabled={posting || !canPost}
+                            disabled={posting || !canPost || (platforms.pinterest && !pinterestBoardId)}
                             className="btn-primary w-full"
                         >
                             {posting ? <><Loader2 size={16} className="animate-spin" /> {isScheduling ? 'scheduling…' : 'publishing…'}</> : <><Share2 size={16} /> {isScheduling ? 'schedule post' : 'publish now'}</>}
@@ -1224,14 +1370,22 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     )
                 }
             >
-                {!canPost && (
+                {postizConfigured && (
+                    <div className="mb-4">
+                        <label className="eyebrow block mb-2">SEND VIA</label>
+                        <SegmentedControl columns={2} value={sendVia} onChange={setSendVia}
+                            options={[{ value: 'upload_post', label: 'Upload-Post' }, { value: 'postiz', label: 'Postiz' }]} />
+                    </div>
+                )}
+
+                {!viaPostiz && !canPost && (
                     <div className="mb-4 px-3 py-2 rounded-input text-xs text-warn bg-[color-mix(in_oklab,var(--color-warn)_10%,transparent)] flex items-start gap-2">
                         <AlertCircle size={14} className="mt-0.5 shrink-0" />
                         <div className="lowercase">configure api key in settings first.</div>
                     </div>
                 )}
 
-                {noAccountsConnected && (
+                {!viaPostiz && noAccountsConnected && (
                     <div className="mb-4 px-3 py-2 rounded-input text-xs text-warn bg-[color-mix(in_oklab,var(--color-warn)_10%,transparent)] flex items-start gap-2">
                         <AlertCircle size={14} className="mt-0.5 shrink-0" />
                         <div className="lowercase">no social accounts connected yet — link tiktok, instagram, youtube, facebook, linkedin, threads or bluesky to publish this clip.</div>
@@ -1241,7 +1395,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 {/* Both the title/description fields below and the schedule
                     button are downstream of this: on a tiktok draft neither
                     travels. See TikTokDraftNotice. */}
-                {platforms.tiktok && <TikTokDraftNotice />}
+                {!viaPostiz && platforms.tiktok && <TikTokDraftNotice />}
 
                 <div className="space-y-4">
                     {/* Title & Description */}
@@ -1294,8 +1448,28 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         )}
                     </div>
 
+                    {viaPostiz && (
+                        <div className="p-3 bg-paper rounded-input border border-rule space-y-2">
+                            <label className="flex items-center justify-between cursor-pointer text-sm text-ink2 lowercase">
+                                save as a draft in postiz (finish it there)
+                                <input type="checkbox" checked={postizDraft} onChange={(e) => setPostizDraft(e.target.checked)}
+                                    className="w-4 h-4 accent-brass cursor-pointer" />
+                            </label>
+                            <label className="flex items-center justify-between cursor-pointer text-sm text-ink2 lowercase">
+                                private on youtube and tiktok
+                                <input type="checkbox" checked={postizPrivate} onChange={(e) => setPostizPrivate(e.target.checked)}
+                                    className="w-4 h-4 accent-brass cursor-pointer" />
+                            </label>
+                        </div>
+                    )}
+
+                    {viaPostiz && <PostizChannels selected={postizSelected} onChange={setPostizSelected}
+                        draft={postizDraft} disabled={posting} />}
+
+                    {!viaPostiz && <SourceCredit jobId={jobId} value={sourceCredit} onChange={setSourceCredit} includesX={platforms.x} />}
+
                     {/* Platforms */}
-                    <div>
+                    {!viaPostiz && <div>
                         <label className="eyebrow block mb-2">PLATFORMS</label>
                         <SegmentedControl
                             multi
@@ -1304,7 +1478,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                             value={Object.keys(platforms).filter(k => platforms[k])}
                             onChange={(arr) => setPlatforms(flagsFromList(arr))}
                         />
-                    </div>
+                    </div>}
+                    {!viaPostiz && platforms.pinterest && (
+                        <PinterestBoardSelect value={pinterestBoardId} onChange={setPinterestBoardId}
+                            isManaged={isManaged} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId}
+                            providerConfigured={providerConfigured} disabled={posting} />
+                    )}
 
                     {postResult && (
                         <div className={postResult.success ? 'badge-ok' : 'badge-danger'}>
@@ -1315,8 +1494,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 </div>
             </Modal>
 
-            <SubtitleModal
-                isOpen={showSubtitleModal}
+            {showSubtitleModal && <SubtitleModal
+                isOpen
                 onClose={() => setShowSubtitleModal(false)}
                 onGenerate={handleSubtitle}
                 onApplyAll={onBulkSubtitle ? async (options) => {
@@ -1330,31 +1509,35 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 videoUrl={originalVideoUrl}
                 jobId={jobId}
                 clipIndex={index}
+                mediaInfo={mediaInfo}
                 existingHook={activeLayers.hook}
-            />
+                existingStyle={captionStyle}
+            />}
 
-            <HookModal
-                isOpen={showHookModal}
+            {showHookModal && <HookModal
+                isOpen
                 onClose={() => setShowHookModal(false)}
                 onGenerate={handleHook}
+                error={editError}
                 isProcessing={isHooking}
                 videoUrl={originalVideoUrl}
                 initialText={clip.viral_hook_text}
-                durationInSeconds={clip.end && clip.start ? clip.end - clip.start : 30}
+                initialHook={savedHook}
+                durationInSeconds={editDuration}
+                mediaInfo={mediaInfo}
                 existingSubtitles={activeLayers.subtitles}
                 hasCaptions={!!activeLayers.subtitles || /(^|_)subtitled_/.test(serverVideoFile || '')}
-                serverRender={hasServerBurns}
-                burnedHook={burnedHook}
-                onRemove={burnedHook ? handleRemoveHook : null}
-            />
+                serverRender={serverTextRender}
+                onRemove={savedHook ? () => handleHook(null) : null}
+            />}
 
             <TranslateModal
                 isOpen={showTranslateModal}
                 onClose={() => setShowTranslateModal(false)}
                 onTranslate={handleTranslate}
                 isProcessing={isTranslating}
-                videoUrl={currentVideoUrl}
-                hasApiKey={!!elevenLabsKey}
+                videoUrl={playbackUrl}
+                hasApiKey={!!elevenLabsKey || elevenLabsServerKey}
             />
 
             {showWatermarkModal && (

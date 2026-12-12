@@ -366,7 +366,12 @@ def mux_window(video_part, light_copy, seg_start, seg_end, out_path):
            "-map", "0:v:0", "-map", "1:a:0?", *audio,
            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
            "-movflags", "+faststart", out_path]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        # Video is copied, only the window's audio is encoded: minutes at most.
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600 + 2 * dur)
+    except subprocess.TimeoutExpired:
+        # The usual fallback (the whole download) takes it from here.
+        raise WindowFetchError("mux timed out")
     if res.returncode != 0 or not os.path.exists(out_path):
         raise WindowFetchError(f"mux failed: {(res.stderr or '').strip()[:200]}")
     return out_path

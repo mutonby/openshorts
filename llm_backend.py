@@ -23,7 +23,6 @@ so ``main.py`` sees one shape regardless of provider.
 """
 from __future__ import annotations
 
-import json
 import os
 from typing import Optional, Tuple, Type
 
@@ -80,7 +79,24 @@ def _headers() -> dict:
 
 def _client(**kwargs) -> httpx.Client:
     """Factory so tests can swap in ``httpx.MockTransport``."""
-    return httpx.Client(timeout=_timeout(), **kwargs)
+    kwargs.setdefault("timeout", _timeout())
+    return httpx.Client(**kwargs)
+
+
+def embedding_model():
+    return os.environ.get("LLM_EMBEDDING_MODEL", "").strip() if active() else ""
+
+
+def embed_texts(texts, model):
+    """Request ordered vectors from the operator's configured embedding model."""
+    with _client(timeout=60.0) as client:
+        response = client.post(f"{base_url()}/embeddings", headers=_headers(),
+                               json={"model": model, "input": texts})
+        response.raise_for_status()
+        rows = sorted(response.json()["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            raise ValueError("Embedding response did not match the requested text.")
+        return [row["embedding"] for row in rows]
 
 
 def _response_formats(schema: Type[BaseModel]):
@@ -100,6 +116,7 @@ def _is_format_rejection(resp: httpx.Response) -> bool:
 
 
 def generate_json(prompt: str, schema: Type[BaseModel], model: Optional[str] = None,
+                  *, endpoint: Optional[str] = None, api_key: Optional[str] = None,
                   ) -> Tuple[dict, Optional[dict]]:
     """One chat completion that must come back as JSON matching ``schema``.
 
@@ -110,7 +127,7 @@ def generate_json(prompt: str, schema: Type[BaseModel], model: Optional[str] = N
     """
     import gemini_worker  # local import: keeps this module free of the google SDK
 
-    url = f"{base_url()}/chat/completions"
+    url = f"{(endpoint if endpoint is not None else base_url()).rstrip('/')}/chat/completions"
     model = model or model_name()
     messages = [
         {"role": "system", "content": "You answer with a single JSON object and nothing else."},
@@ -122,7 +139,8 @@ def generate_json(prompt: str, schema: Type[BaseModel], model: Optional[str] = N
             body = {"model": model, "messages": messages, "temperature": 0.2, "stream": False}
             if fmt is not None:
                 body["response_format"] = fmt
-            resp = client.post(url, json=body, headers=_headers())
+            headers = _headers() if api_key is None else {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            resp = client.post(url, json=body, headers=headers)
             if fmt is not None and _is_format_rejection(resp):
                 # The server does not know this response_format flavour; the
                 # next loop iteration asks for a looser one.

@@ -3,15 +3,21 @@ purge after the subscription grace period.
 """
 import asyncio
 import glob
+import io
+import json
+import mimetypes
 import os
 import re
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import select, delete
+from fastapi import APIRouter, HTTPException, Query, Request
+from sqlalchemy import and_, or_, select, delete
+from sqlalchemy.exc import IntegrityError
 
 from .config import settings, VIDEO_RETENTION_GRACE_DAYS, FREE_CLIP_RETENTION_DAYS
-from . import database, storage, metering, media_redirect
+from . import database, storage, metering, media_redirect, source_archive
 from .models import UserVideo, Subscription, Project, User, ClipExpiryWarning
 from .auth import get_current_user_required
 
@@ -25,7 +31,7 @@ def _clip_title(clip) -> str:
     return clip.get("title") or clip.get("video_title_for_youtube_short") or "Short"
 
 
-_HOOK_CHAIN_RE = re.compile(r'^subtitled_\d+_((?:hooked_\d+_|hook_).+)$')
+_LAYER_PREFIX = re.compile(r'^(?:(?:intro|endcard)_[a-f0-9]{8}_|subtitled_\d+_|hooked_\d+_|hook_)(.+)$')
 
 
 def _canonical_name(base_name, clip_index):
@@ -34,6 +40,9 @@ def _canonical_name(base_name, clip_index):
 
 def _twins_to_archive(served, base_name, clip_index):
     """The files that must ride to R2 next to a served clip file, in order.
+
+    For a ``wm_`` copy these are clean pictures the owner is not served yet:
+    ``_snapshot_dependencies`` sends them to the job's private directory.
 
     * its clean twin when it is a free-plan ``wm_`` copy (an upgrade re-points
       at it: ``unmark_user_library``), unless that twin is the canonical,
@@ -47,39 +56,12 @@ def _twins_to_archive(served, base_name, clip_index):
     canonical = _canonical_name(base_name, clip_index)
     if clean != served and clean != canonical:
         out.append(clean)
-    m = _HOOK_CHAIN_RE.match(clean)
-    if m and m.group(1) != canonical:
-        out.append(m.group(1))
-    return out
-
-
-def _archived_twins(output_dir, served, base_name, clip_index):
-    """The files of ``_twins_to_archive`` that are on disk, and for a clean
-    twin kept as a recipe (clean_twin.py) the recipe's files instead: a
-    restored project, or an upgrade after the working files are gone, can
-    still encode it."""
-    out = []
-    for name in _twins_to_archive(served, base_name, clip_index):
-        if os.path.exists(os.path.join(output_dir, name)):
-            out.append(name)
-        else:
-            out += [n for n in clean_twin.archive_names(output_dir, name) if n not in out]
-    return out
-
-
-def _superseded_names(prev, original_file, new_filename, base_name, clip_index):
-    """R2 objects an edit leaves behind: the previous served file and, when
-    that was a ``wm_`` copy, its clean twin. Never the pristine original (or
-    its twin), never the canonical, never the file just written."""
-    if not prev:
-        return []
-    keep = {new_filename, watermarked.clean_name(new_filename),
-            original_file or "", watermarked.clean_name(original_file or ""),
-            _canonical_name(base_name, clip_index) or ""}
-    out = []
-    for name in (prev, watermarked.clean_name(prev)):
-        if name and name not in keep and name not in out:
-            out.append(name)
+    match = _LAYER_PREFIX.match(clean)
+    while match:
+        clean = match.group(1)
+        if clean != canonical and clean not in out:
+            out.append(clean)
+        match = _LAYER_PREFIX.match(clean)
     return out
 
 
@@ -99,6 +81,9 @@ def unmarked_clip_state(state):
         original = c.get("original_file") or ""
         if watermarked.is_marked(original):
             c["original_file"] = watermarked.clean_name(original)
+        layers = c.get("active_layers")
+        if isinstance(layers, dict) and isinstance(layers.get("sourceFile"), str) and watermarked.is_marked(layers["sourceFile"]):
+            c["active_layers"] = {**layers, "sourceFile": watermarked.clean_name(layers["sourceFile"])}
         clips.append(c)
     new_state["clips"] = clips
     return new_state, changes
@@ -126,32 +111,60 @@ def register_clean_render(fn):
     _clean_render = fn
 
 
-async def _clean_size(user_id, proj, clean):
-    """Size of ``clean`` in R2, encoding it from its recipe first if it is
-    not there (a free clip from CLEAN_LAZY); None when it cannot be had."""
-    clean_key = storage.job_key(user_id, proj.job_id, clean)
+def _clean_candidates(user_id, job_id, clean):
+    """Where a clean twin may sit in R2: the job's private directory (archives
+    since E-02), then the flat key (older archives, and a twin encoded after
+    the upgrade, when the owner is entitled to it anyway)."""
+    keys = []
     try:
-        size = await asyncio.to_thread(storage.object_size, clean_key)
+        keys.append(storage.private_job_key(user_id, job_id, clean))
     except Exception as e:
-        print(f"⚠️  R2 head failed for {clean_key}: {e}")
+        print(f"⚠️  Private R2 key for {job_id} unavailable: {type(e).__name__}: {e}")
+    keys.append(storage.job_key(user_id, job_id, clean))
+    return keys
+
+
+async def find_archived(user_id, job_id, name):
+    """``(key, size)`` of a job file archived under either layout, or None.
+    Raises when storage cannot be asked (the caller decides what that means)."""
+    for key in _clean_candidates(user_id, job_id, name):
+        size = await asyncio.to_thread(storage.object_size, key)
+        if size is not None:
+            return key, size
+    return None
+
+
+async def _clean_located(user_id, proj, clean):
+    """``(key, size)`` of ``clean`` in R2, encoding it from its recipe first
+    if it is not there (a free clip from CLEAN_LAZY); None when it cannot be
+    had."""
+    try:
+        hit = await find_archived(user_id, proj.job_id, clean)
+    except Exception as e:
+        print(f"⚠️  R2 head failed for {clean} of {proj.job_id}: {type(e).__name__}: {e}")
         return None
-    if size is None and _clean_render is not None and await _clean_render(user_id, proj, clean):
+    if hit is None and _clean_render is not None and await _clean_render(user_id, proj, clean):
         try:
-            size = await asyncio.to_thread(storage.object_size, clean_key)
+            hit = await find_archived(user_id, proj.job_id, clean)
         except Exception as e:
-            print(f"⚠️  R2 head failed for {clean_key}: {e}")
+            print(f"⚠️  R2 head failed for {clean} of {proj.job_id}: {type(e).__name__}: {e}")
             return None
-    return size
+    return hit
+
+
+async def _clean_size(user_id, proj, clean):
+    """Size of ``clean`` in R2 (see ``_clean_located``); None when it cannot be had."""
+    hit = await _clean_located(user_id, proj, clean)
+    return hit[1] if hit else None
 
 
 async def unmark_user_library(user_id, job_id=None) -> int:
     """After an upgrade: serve every clip this user has through its clean twin.
 
     The free plan burns the mark into a ``wm_`` copy and archives the clean
-    final next to it (``_twins_to_archive``), or since 25-nov-2026 a recipe
-    for it that is encoded here (``_clean_size``), so losing the mark is a
-    re-pointing: the history row and the project state move to
-    the twin, the marked object is deleted, and app.py is told so a dashboard
+    final next to it, or a recipe for it that can be encoded on demand.
+    Losing the mark re-points history and project state to the clean twin,
+    and app.py is told so a dashboard
     that is open on the job follows. A clip whose twin is not in R2 keeps its
     marked file: a dead link would be worse than the mark. Returns the number
     of clips re-pointed. ``job_id`` limits it to that job (a free job that
@@ -169,16 +182,15 @@ async def unmark_user_library(user_id, job_id=None) -> int:
         projects = list((await s.execute(q)).scalars())
     done = 0
     for proj in projects:
-        new_state, changes = unmarked_clip_state(proj.state)
+        _, changes = unmarked_clip_state(proj.state)
         if not changes:
             continue
         applied = []
         for index, wm_name, clean in changes:
-            size = await _clean_size(user_id, proj, clean)
-            if size is None:
+            hit = await _clean_located(user_id, proj, clean)
+            if hit is None:
                 continue
-            applied.append((index, wm_name, clean,
-                            storage.job_key(user_id, proj.job_id, clean), size))
+            applied.append((index, wm_name, clean, hit[0], hit[1]))
         if not applied:
             continue
         # The pristine original of an edited clip is a free clip's served file
@@ -189,19 +201,25 @@ async def unmark_user_library(user_id, job_id=None) -> int:
             if (watermarked.is_marked(original)
                     and watermarked.clean_name(original) not in served):
                 await _clean_size(user_id, proj, watermarked.clean_name(original))
-        applied_idx = {a[0] for a in applied}
-        # Clips whose twin is missing keep their marked entry.
-        prior = {c.get("index"): c for c in (proj.state or {}).get("clips", [])}
-        new_state["clips"] = [
-            c if c.get("index") in applied_idx else dict(prior.get(c.get("index"), c))
-            for c in new_state["clips"]]
         async with database.session() as s:
             async with s.begin():
                 row = (await s.execute(
-                    select(Project).where(Project.id == proj.id)
+                    select(Project).where(Project.id == proj.id).with_for_update()
                 )).scalar_one_or_none()
-                if row is not None:
-                    row.state = new_state
+                if row is None:
+                    continue
+                prior = {c.get("index"): c for c in (row.state or {}).get("clips", [])}
+                # The project may have changed while storage was checked.
+                applied = [a for a in applied if (prior.get(a[0]) or {}).get("server_file") == a[1]]
+                if not applied:
+                    continue
+                applied_idx = {a[0] for a in applied}
+                new_state, _ = unmarked_clip_state(row.state)
+                new_state["clips"] = [
+                    c if c.get("index") in applied_idx else dict(prior.get(c.get("index"), c))
+                    for c in new_state["clips"]]
+                row.state = new_state
+                retain_snapshot = _archive_revision(new_state) > 0
                 for index, _wm, _clean, clean_key, size in applied:
                     vid = (await s.execute(
                         select(UserVideo).where(UserVideo.user_id == user_id,
@@ -211,11 +229,12 @@ async def unmark_user_library(user_id, job_id=None) -> int:
                     if vid is not None:
                         vid.r2_key, vid.size_bytes = clean_key, size
         for index, wm_name, clean, _key, _size in applied:
-            try:
-                await asyncio.to_thread(
-                    storage.delete_key, storage.job_key(user_id, proj.job_id, wm_name))
-            except Exception as e:
-                print(f"⚠️  Could not delete marked R2 object {wm_name}: {e}")
+            if not retain_snapshot:
+                try:
+                    await asyncio.to_thread(
+                        storage.delete_key, storage.job_key(user_id, proj.job_id, wm_name))
+                except Exception as e:
+                    print(f"⚠️  Could not delete marked R2 object {wm_name}: {e}")
             if _local_unmark is not None:
                 try:
                     _local_unmark(proj.job_id, index, clean)
@@ -228,232 +247,322 @@ async def unmark_user_library(user_id, job_id=None) -> int:
     return done
 
 
-async def archive_job(user_id, job_id, clips, output_dir, attestation=None):
-    """Upload a completed managed job's clips + metadata JSON to R2 and record
-    them for history. The metadata (transcript included) plus the Project row
-    make the whole job re-openable and editable later, not just viewable.
+def _archive_filename(name, suffixes):
+    if (not isinstance(name, str) or name.startswith(".")
+            or re.search(r"[/\\\x00-\x1f]", name)
+            or not name.endswith(suffixes)):
+        raise ValueError("The project snapshot contains an invalid filename.")
+    return name
 
-    ``attestation`` is the "I hold the rights to this video" declaration the
-    submitter ticked (truncated IP, user agent, timestamp, which input path).
-    The privacy policy promises to keep it; the Project row is where it lives,
-    so it is deleted with the account like everything else that names a user.
-    """
-    if not settings.r2_configured or not clips:
-        return
-    metadata_r2_key = None
-    meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    if meta_files:
-        key = storage.job_key(user_id, job_id, os.path.basename(meta_files[0]))
+
+def _clip_filename(job_id, url):
+    prefix, _, name = urlsplit(url).path.rpartition("/")
+    if prefix not in ("", f"/videos/{job_id}"):
+        raise ValueError("The project snapshot contains a clip URL outside its job.")
+    return _archive_filename(name, (".mp4",))
+
+
+def _snapshot_dependencies(job_id, metadata_name, snapshot):
+    base_name = _archive_filename(metadata_name, ("_metadata.json",)).removesuffix("_metadata.json")
+    rows, dependency_names, served_names = [], {}, set()
+    suffixes = (".mp4", ".png", ".m4a", ".json")
+    for index, clip in enumerate(snapshot["shorts"]):
+        if not clip.get("video_url") or (clip.get("quality") or {}).get("valid") is False:
+            continue
+        filename = _clip_filename(job_id, clip["video_url"])
+        rows.append((index, filename, _clip_title(clip)))
+        served_names.add(filename)
+        before = clip.get("pro_before") or {}
+        prior_refs = [r for r in (before.get("base"), before.get("served")) if r]
+        # A free clip's clean pictures (canonical, twin, chain) are not the
+        # owner's to fetch yet: they go to the private directory (E-02). A
+        # marked copy is public like any served file.
+        hidden = PRIVATE if any(watermarked.is_marked(n) for n in (filename, *prior_refs)
+                                    if isinstance(n, str)) else None
+
+        def add(name):
+            _add_dependency(dependency_names, name,
+                            None if watermarked.is_marked(name) else hidden)
+
+        dependency_names.setdefault(filename, None)
+        canonical = _canonical_name(base_name, index)
+        if canonical:
+            add(_archive_filename(canonical, suffixes))
+        for twin in _twins_to_archive(filename, base_name, index):
+            add(_archive_filename(twin, suffixes))
+        for reference in prior_refs:
+            prior = _archive_filename(reference, (".mp4",))
+            add(prior)
+            for twin in _twins_to_archive(prior, base_name, index):
+                add(_archive_filename(twin, suffixes))
+
+        # Editor assets can outlive the local output directory. A saved cut
+        # still needs its original videos, music and card image after restore.
+        broll_ids = [placement.get("asset_id") for placement in (clip.get("broll") or [])]
+        if clip.get("bottom_video_asset_id"):
+            broll_ids.append(clip["bottom_video_asset_id"])
+        references = [("broll", ident, "mp4") for ident in broll_ids]
+        for kind, extension in (("music", "m4a"), ("endcard", "png")):
+            ident = (clip.get(kind) or {}).get("asset_id")
+            if ident is not None:
+                references.append((kind, ident, extension))
+        references.extend(("music", cue.get("asset_id"), "m4a")
+                          for cue in clip.get("cue_effects") or [] if cue.get("kind") == "custom_sound")
+        for kind, ident, extension in references:
+            if not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+                raise ValueError("The project snapshot contains an invalid editor asset ID.")
+            dependency_names.setdefault(f"{kind}_asset_{ident}.{extension}", None)
+            dependency_names.setdefault(f"{kind}_asset_{ident}.json", None)
+    # A file some clip serves is the owner's anyway, and its UserVideo row
+    # needs the flat key (media_redirect).
+    for name in served_names:
+        dependency_names[name] = None
+    return rows, dependency_names
+
+
+# Value of a ``_snapshot_dependencies`` entry archived in the private directory.
+PRIVATE = "private"
+
+
+def _add_dependency(names, name, visibility):
+    """Record ``name``; private wins when two clips disagree."""
+    if names.get(name) != PRIVATE:
+        names[name] = visibility
+
+
+def _dependency_key(user_id, job_id, name, visibility):
+    if visibility == PRIVATE:
+        return storage.private_job_key(user_id, job_id, name)
+    return storage.job_key(user_id, job_id, name)
+
+
+def _ensure_archive_object(directory, name, key):
+    """Reuse an immutable media object or upload from one stable local inode."""
+    path = os.path.join(directory, name)
+    if os.path.islink(path):
+        raise ValueError(f"Cannot archive a symbolic link: {name}")
+    remote_size = storage.object_size(key)
+    if remote_size is not None:
+        if remote_size <= 0 or (os.path.isfile(path) and os.path.getsize(path) != remote_size):
+            raise ValueError(f"Archived file does not match the snapshot: {name}")
+        return remote_size
+    if not os.path.isfile(path) and clean_twin.available(directory, name):
+        # A free clip may retain its clean picture as a recipe. Keep that
+        # recipe and all its inputs durable without eagerly encoding it.
+        names = clean_twin.archive_names(directory, name)
+        if not names or any(not os.path.isfile(part) for part in clean_twin.recipe_paths(directory, name)):
+            raise FileNotFoundError(f"The clean clip recipe is missing: {name}")
+        prefix = key.rsplit("/", 1)[0]
+        for asset in names:
+            _ensure_archive_object(directory, asset, f"{prefix}/{asset}")
+        return 0
+    if not os.path.isfile(path) and name.startswith(("hooked_", "hook_")):
+        from hooks import has_recipe, materialize
+
+        if has_recipe(directory, name):
+            materialize(directory, name)
+    content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    with open(path, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if size <= 0:
+            raise ValueError(f"Cannot archive an empty file: {name}")
+        storage.upload_fileobj(handle, key, content_type)
+    return size
+
+
+def _archive_revision(state):
+    try:
+        return int((state or {}).get("archive_revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _publish_archive_revision(user_id, job_id, metadata_key, revision, uploaded, attestation):
+    """Move history and project pointers together, conditional on the revision."""
+    for attempt in range(2):
+        creating = False
         try:
-            await asyncio.to_thread(storage.upload_file, meta_files[0], key, "application/json")
-            metadata_r2_key = key
-        except Exception as e:
-            print(f"⚠️  R2 upload failed for {key}: {e}")
+            async with database.session() as session:
+                async with session.begin():
+                    project = (await session.execute(
+                        select(Project).where(Project.job_id == job_id).with_for_update()
+                    )).scalar_one_or_none()
+                    if project is not None and str(project.user_id) != str(user_id):
+                        raise ValueError("The project snapshot does not belong to this owner.")
+                    state = dict(project.state or {}) if project is not None else {}
+                    if attestation and "rights_attestation" not in state:
+                        state["rights_attestation"] = {
+                            "acknowledged": bool(attestation.get("acknowledged")),
+                            "ip_network": attestation.get("ip"),
+                            "user_agent": (attestation.get("user_agent") or "")[:300],
+                            "timestamp": attestation.get("timestamp"),
+                            "source": attestation.get("source"),
+                        }
+                    if project is not None and revision <= _archive_revision(state):
+                        if state != project.state:
+                            project.state = state
+                        return False
 
-    base_name = (os.path.basename(meta_files[0]).replace("_metadata.json", "")
-                 if meta_files else None)
-    uploaded = []  # (clip_index, filename, key, title, size_bytes)
-    for i, clip in enumerate(clips):
-        video_url = clip.get("video_url") or ""
-        filename = video_url.split("/")[-1]
-        if not filename:
-            continue
-        local_path = os.path.join(output_dir, filename)
-        if not os.path.exists(local_path):
-            continue
-        key = storage.job_key(user_id, job_id, filename)
-        try:
-            await asyncio.to_thread(storage.upload_file, local_path, key)
-        except Exception as e:
-            print(f"⚠️  R2 upload failed for {key}: {e}")
-            continue
-        uploaded.append((i, filename, key, _clip_title(clip), os.path.getsize(local_path)))
+                    clips = {clip["index"]: dict(clip) for clip in state.get("clips", [])}
+                    for index, filename, _key, _title, _size in uploaded:
+                        clip = clips.setdefault(index, {"index": index, "active_layers": None})
+                        clip["original_file"] = clip.get("original_file") or filename
+                        clip["server_file"] = filename
+                    state.update(v=state.get("v", 1), clips=list(clips.values()),
+                                 archive_revision=str(revision))
+                    total = sum(size for _index, _filename, _key, _title, size in uploaded)
+                    if project is None:
+                        creating = True
+                        project = Project(user_id=user_id, job_id=job_id, title=uploaded[0][3],
+                                          metadata_r2_key=metadata_key)
+                        session.add(project)
+                        # Establish the unique job row before creating history
+                        # rows. A concurrent creator retries under the row lock.
+                        await session.flush()
+                    project.metadata_r2_key = metadata_key
+                    project.state = state
+                    project.size_bytes = total
 
-        # Also archive the clean canonical when the served file is a derived
-        # one (captioned/recut): it is the editable master — the clip editor's
-        # fast path and /api/subtitle re-styles cut from it, so a project
-        # restored after a redeploy is only editable if it comes back too.
-        # Restore downloads every key under the job prefix (except the
-        # archived source, cloud/source_archive.py), so no change is needed on
-        # that side; the free-retention purge deletes by prefix.
-        if base_name:
-            clean = f"{base_name}_clip_{i + 1}.mp4"
-            clean_path = os.path.join(output_dir, clean)
-            if clean != filename and os.path.exists(clean_path):
-                clean_key = storage.job_key(user_id, job_id, clean)
-                try:
-                    await asyncio.to_thread(storage.upload_file, clean_path, clean_key)
-                except Exception as e:
-                    print(f"⚠️  R2 upload failed for {clean_key}: {e}")
-
-        # Free plan: the served file is the wm_ copy of the final one, and the
-        # clean final rides along so an upgrade can re-point at it without a
-        # render (unmark_user_library). The canonical is handled just above.
-        for twin_name in _archived_twins(output_dir, filename, base_name, i):
-            twin_key = storage.job_key(user_id, job_id, twin_name)
-            try:
-                await asyncio.to_thread(storage.upload_file,
-                                        os.path.join(output_dir, twin_name), twin_key)
-            except Exception as e:
-                print(f"⚠️  R2 upload failed for {twin_key}: {e}")
-
-    if not uploaded:
-        return
-    async with database.session() as s:
-        async with s.begin():
-            # Upsert per-clip history rows: re-archiving a job must repoint the
-            # existing rows, never duplicate them.
-            existing = {
-                v.clip_index: v for v in (await s.execute(
-                    select(UserVideo).where(UserVideo.user_id == user_id,
-                                            UserVideo.job_id == job_id)
-                )).scalars()
-            }
-            for i, _filename, key, title, size in uploaded:
-                row = existing.get(i)
-                if row is not None:
-                    row.r2_key, row.title, row.size_bytes = key, title, size
-                else:
-                    s.add(UserVideo(user_id=user_id, job_id=job_id, clip_index=i,
-                                    r2_key=key, title=title, size_bytes=size))
-            # Upsert the Project row (only re-openable with the metadata in R2).
-            if metadata_r2_key:
-                proj = (await s.execute(
-                    select(Project).where(Project.job_id == job_id)
-                )).scalar_one_or_none()
-                state = {"v": 1, "clips": [
-                    {"index": i, "original_file": filename, "server_file": filename,
-                     "active_layers": None}
-                    for i, filename, _key, _title, _size in uploaded
-                ]}
-                if attestation:
-                    state["rights_attestation"] = {
-                        "acknowledged": bool(attestation.get("acknowledged")),
-                        # Already truncated to a /24 (or /48) by app.py.
-                        "ip_network": attestation.get("ip"),
-                        "user_agent": (attestation.get("user_agent") or "")[:300],
-                        "timestamp": attestation.get("timestamp"),
-                        "source": attestation.get("source"),
+                    existing = {
+                        video.clip_index: video for video in (await session.execute(
+                            select(UserVideo).where(UserVideo.user_id == user_id, UserVideo.job_id == job_id)
+                        )).scalars()
                     }
-                elif proj is not None and isinstance(proj.state, dict):
-                    # Re-archiving must not erase the original declaration.
-                    prior = proj.state.get("rights_attestation")
-                    if prior:
-                        state["rights_attestation"] = prior
-                total = sum(u[4] for u in uploaded)
-                if proj is None:
-                    s.add(Project(user_id=user_id, job_id=job_id, title=uploaded[0][3],
-                                  metadata_r2_key=metadata_r2_key, state=state,
-                                  size_bytes=total))
-                else:
-                    proj.metadata_r2_key = metadata_r2_key
-                    proj.state = state
-                    proj.size_bytes = total
-    media_redirect.forget(job_id)
-    print(f"☁️  Archived {len(uploaded)} clip(s) to R2 for user {user_id}.")
+                    for index, _filename, key, title, size in uploaded:
+                        video = existing.get(index)
+                        if video is None:
+                            session.add(UserVideo(user_id=user_id, job_id=job_id, clip_index=index,
+                                                  r2_key=key, title=title, size_bytes=size))
+                        else:
+                            video.r2_key, video.title, video.size_bytes = key, title, size
+            return True
+        except IntegrityError:
+            if not creating or attempt:
+                raise
 
 
-async def archive_clip_edit(user_id, job_id, clip_index, output_dir, new_filename):
-    """Re-archive one clip after a server-side edit (subtitles/hook/effects/dub).
+async def _archive_snapshot(user_id, job_id, output_dir, metadata_name, metadata_snapshot,
+                            revision, rows, dependencies, attestation=None):
+    if not rows:
+        return
+    uploaded_sizes = {}
+    for name, visibility in dependencies.items():
+        key = _dependency_key(user_id, job_id, name, visibility)
+        uploaded_sizes[name] = await asyncio.to_thread(
+            _ensure_archive_object, output_dir, name, key)
+    metadata_key = storage.job_key(
+        user_id, job_id, f"metadata/{revision}-{uuid.uuid4().hex}/{metadata_name}")
+    with io.BytesIO(metadata_snapshot) as metadata_file:
+        await asyncio.to_thread(storage.upload_fileobj, metadata_file, metadata_key, "application/json")
+    uploaded = [(index, name, storage.job_key(user_id, job_id, name), title, uploaded_sizes[name])
+                for index, name, title in rows]
+    try:
+        committed = await _publish_archive_revision(
+            user_id, job_id, metadata_key, revision, uploaded, attestation)
+    except IntegrityError:
+        # The account was erased while these uploads ran: its purge has
+        # already listed the bucket, and no row will ever point at what was
+        # just written. Delete this job's objects now (as archive_source
+        # does), or the user's clips would outlive their erasure.
+        if not await source_archive._user_exists(user_id):
+            prefix = storage.job_key(user_id, job_id, "")
+            await asyncio.to_thread(storage.delete_prefix, prefix)
+            print(f"🗑️  Archive of {job_id} dropped: its account was deleted meanwhile.")
+            return
+        raise
+    if committed:
+        media_redirect.forget(job_id)
+        print(f"☁️  Archived {len(uploaded)} clip(s) to R2 for user {user_id}.")
 
-    Uploads the new current file plus the refreshed metadata JSON, repoints the
-    history row and the project state, and deletes the superseded R2 object —
-    per clip only the pristine original and the current version are kept.
-    """
+
+async def archive_job(user_id, job_id, clips, output_dir, attestation=None):
+    """Archive the completed job as an immutable metadata and media snapshot."""
+    if not settings.r2_configured or not user_id or not clips:
+        return
+    metadata_path = next(iter(glob.glob(os.path.join(output_dir, "*_metadata.json"))), None)
+    if metadata_path is None or os.path.islink(metadata_path):
+        raise FileNotFoundError("The project metadata could not be archived.")
+    with open(metadata_path, "rb") as handle:
+        metadata_snapshot = handle.read()
+        revision = os.fstat(handle.fileno()).st_mtime_ns
+    metadata_name = os.path.basename(metadata_path)
+    snapshot = json.loads(metadata_snapshot)
+    for position, clip in enumerate(clips):
+        index = clip.get("clip_index", position)
+        if type(index) is not int or not 0 <= index < len(snapshot["shorts"]):
+            raise ValueError("The completed clip does not match the project snapshot.")
+        # Initial pipeline metadata predates serving URLs. Preserve URLs
+        # already recorded by an editor that saved before this task ran.
+        if clip.get("video_url") and not snapshot["shorts"][index].get("video_url"):
+            snapshot["shorts"][index]["video_url"] = clip["video_url"]
+    rows, dependencies = _snapshot_dependencies(job_id, metadata_name, snapshot)
+    await _archive_snapshot(user_id, job_id, output_dir, metadata_name,
+                            json.dumps(snapshot, ensure_ascii=False).encode(), revision,
+                            rows, dependencies, attestation)
+
+
+async def archive_clip_edit(user_id, job_id, clip_index, output_dir, new_filename, *,
+                            metadata_name, metadata_snapshot, revision):
+    """Archive a captured edit only after every referenced file is durable."""
     if not settings.r2_configured or not user_id:
         return
-    local_path = os.path.join(output_dir, new_filename)
-    if not os.path.exists(local_path):
-        return
-    new_key = storage.job_key(user_id, job_id, new_filename)
-    await asyncio.to_thread(storage.upload_file, local_path, new_key)
+    snapshot = json.loads(metadata_snapshot)
+    rows, dependencies = _snapshot_dependencies(job_id, metadata_name, snapshot)
+    if not any(index == clip_index and name == new_filename for index, name, _title in rows):
+        raise ValueError("The edited clip does not match the project snapshot.")
+    await _archive_snapshot(user_id, job_id, output_dir, metadata_name, metadata_snapshot,
+                            revision, rows, dependencies)
 
-    metadata_r2_key = None
-    meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    base_name = (os.path.basename(meta_files[0]).replace("_metadata.json", "")
-                 if meta_files else None)
-
-    # Same chain rule as archive_job: a captioned hook needs its hooked_
-    # intermediate archived too, or the restored project cannot re-style; and
-    # a wm_ copy needs its clean twin, or an upgrade cannot drop the mark.
-    for twin_name in _archived_twins(output_dir, new_filename, base_name, clip_index):
+def _library_page(statement, model, cursor, limit):
+    if cursor:
         try:
-            await asyncio.to_thread(
-                storage.upload_file, os.path.join(output_dir, twin_name),
-                storage.job_key(user_id, job_id, twin_name))
-        except Exception as e:
-            print(f"⚠️  R2 upload failed for {twin_name} of {job_id}: {e}")
-    if meta_files:
-        metadata_r2_key = storage.job_key(user_id, job_id, os.path.basename(meta_files[0]))
-        try:
-            await asyncio.to_thread(storage.upload_file, meta_files[0], metadata_r2_key,
-                                    "application/json")
-        except Exception as e:
-            print(f"⚠️  R2 metadata refresh failed for {job_id}: {e}")
-            metadata_r2_key = None
-
-    size = os.path.getsize(local_path)
-    superseded = []
-    async with database.session() as s:
-        async with s.begin():
-            proj = (await s.execute(
-                select(Project).where(Project.job_id == job_id)
-            )).scalar_one_or_none()
-            if proj is not None:
-                state = dict(proj.state or {"v": 1, "clips": []})
-                clips_state = [dict(c) for c in state.get("clips", [])]
-                entry = next((c for c in clips_state if c.get("index") == clip_index), None)
-                if entry is None:
-                    entry = {"index": clip_index, "original_file": new_filename,
-                             "active_layers": None}
-                    clips_state.append(entry)
-                prev = entry.get("server_file")
-                superseded = [
-                    storage.job_key(user_id, job_id, name) for name in
-                    _superseded_names(prev, entry.get("original_file"), new_filename,
-                                      base_name, clip_index)]
-                entry["server_file"] = new_filename
-                state["clips"] = clips_state
-                proj.state = state
-                if metadata_r2_key:
-                    proj.metadata_r2_key = metadata_r2_key
-            vid = (await s.execute(
-                select(UserVideo).where(UserVideo.user_id == user_id,
-                                        UserVideo.job_id == job_id,
-                                        UserVideo.clip_index == clip_index)
-            )).scalars().first()
-            if vid is not None:
-                vid.r2_key, vid.size_bytes = new_key, size
-            else:
-                s.add(UserVideo(user_id=user_id, job_id=job_id, clip_index=clip_index,
-                                r2_key=new_key, size_bytes=size))
-    media_redirect.forget(job_id)
-    for superseded_key in superseded:
-        if superseded_key == new_key:
-            continue
-        try:
-            await asyncio.to_thread(storage.delete_key, superseded_key)
-        except Exception as e:
-            print(f"⚠️  Could not delete superseded R2 object {superseded_key}: {e}")
+            stamp, ident = cursor.split("|", 1)
+            ident = uuid.UUID(ident)
+            created = datetime.fromisoformat(stamp) if stamp else None
+            if created is not None and created.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid library cursor") from None
+        if created is None:
+            statement = statement.where(model.created_at.is_(None), model.id < ident)
+        else:
+            statement = statement.where(or_(
+                model.created_at < created,
+                and_(model.created_at == created, model.id < ident),
+                model.created_at.is_(None),
+            ))
+    return statement.order_by(model.created_at.desc().nulls_last(), model.id.desc()).limit(limit + 1)
 
 
-@router.get("/api/projects")
-async def list_projects(request: Request):
-    """List the signed-in user's re-openable projects."""
-    user = await get_current_user_required(request)
-    async with database.session() as s:
-        projs = list((await s.execute(
-            select(Project).where(Project.user_id == user.id)
-            .order_by(Project.created_at.desc()).limit(200)
-        )).scalars())
-    return {"projects": [{
+def _next_library_cursor(rows, limit):
+    if len(rows) <= limit:
+        return None
+    row = rows[limit - 1]
+    stamp = row.created_at.isoformat() if row.created_at else ""
+    return f"{stamp}|{row.id}"
+
+
+def _project_summary(p):
+    return {
         "job_id": p.job_id,
         "title": p.title,
         "clip_count": len((p.state or {}).get("clips", [])),
         "size_bytes": p.size_bytes,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
-    } for p in projs]}
+    }
+
+
+@router.get("/api/projects")
+async def list_projects(request: Request, limit: int = Query(200, ge=1, le=200),
+                        cursor: str | None = Query(None, max_length=128)):
+    """List the signed-in user's re-openable projects."""
+    user = await get_current_user_required(request)
+    query = _library_page(select(Project).where(Project.user_id == user.id), Project, cursor, limit)
+    async with database.session() as s:
+        projs = list((await s.execute(query)).scalars())
+    return {"projects": [_project_summary(p) for p in projs[:limit]],
+            "next_cursor": _next_library_cursor(projs, limit)}
 
 
 @router.put("/api/projects/{job_id}/state")
@@ -464,23 +573,32 @@ async def save_project_state(job_id: str, request: Request):
     layers exist nowhere but the browser, so the frontend syncs them here
     (debounced) to survive reload / reopen."""
     user = await get_current_user_required(request)
-    if int(request.headers.get("content-length") or 0) > 262144:
+    from security_utils import BodyTooLarge, read_body_capped
+    try:
+        # Counted as it arrives: a chunked body carries no Content-Length.
+        body = json.loads(await read_body_capped(request, 262144) or b"{}")
+    except BodyTooLarge:
         raise HTTPException(status_code=413, detail="State too large")
-    body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
     clips_in = body.get("clips") or []
+    if not isinstance(clips_in, list) or not all(isinstance(c, dict) for c in clips_in):
+        raise HTTPException(status_code=400, detail="clips must be a list of objects")
     async with database.session() as s:
         async with s.begin():
             proj = (await s.execute(
-                select(Project).where(Project.job_id == job_id)
+                select(Project).where(Project.job_id == job_id).with_for_update()
             )).scalar_one_or_none()
             if proj is None or str(proj.user_id) != str(user.id):
                 raise HTTPException(status_code=404, detail="Project not found")
             state = dict(proj.state or {"v": 1, "clips": []})
-            clips_state = [dict(c) for c in state.get("clips", [])]
+            clips_state = [dict(c) for c in state.get("clips", []) if isinstance(c, dict)]
             by_index = {c.get("index"): c for c in clips_state}
             for c in clips_in:
                 idx = c.get("index")
-                if not isinstance(idx, int):
+                if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < 10000:
                     continue
                 entry = by_index.get(idx)
                 if entry is None:
@@ -489,7 +607,10 @@ async def save_project_state(job_id: str, request: Request):
                     clips_state.append(entry)
                     by_index[idx] = entry
                 entry["active_layers"] = c.get("active_layers")
-                if c.get("server_file"):
+                # Versioned metadata and its server filenames are advanced
+                # together by the archive transaction, even when a browser
+                # saves its local layers from an older tab.
+                if c.get("server_file") and not _archive_revision(state):
                     entry["server_file"] = os.path.basename(str(c["server_file"]))
             state["clips"] = clips_state
             proj.state = state
@@ -497,16 +618,21 @@ async def save_project_state(job_id: str, request: Request):
 
 
 @router.get("/api/history")
-async def history(request: Request):
+async def history(request: Request, limit: int = Query(500, ge=1, le=500),
+                  cursor: str | None = Query(None, max_length=128),
+                  job_id: str | None = Query(None, max_length=64)):
     """List the signed-in user's saved videos with private, time-limited links."""
     user = await get_current_user_required(request)
+    query = select(UserVideo).where(UserVideo.user_id == user.id)
+    if job_id is not None:
+        query = query.where(UserVideo.job_id == job_id)
     async with database.session() as s:
-        vids = list((await s.execute(
-            select(UserVideo).where(UserVideo.user_id == user.id)
-            .order_by(UserVideo.created_at.desc()).limit(500)
-        )).scalars())
+        vids = list((await s.execute(_library_page(query, UserVideo, cursor, limit))).scalars())
+        ids = {row.job_id for row in vids[:limit]}
+        projects = list((await s.execute(select(Project).where(
+            Project.user_id == user.id, Project.job_id.in_(ids)))).scalars()) if ids else []
     items = []
-    for v in vids:
+    for v in vids[:limit]:
         safe_name = (v.title or "short").strip().replace("/", "-")[:60] + ".mp4"
         items.append({
             "id": str(v.id),
@@ -524,7 +650,8 @@ async def history(request: Request):
             "view_url": storage.presigned_get(v.r2_key, expires=3600),
             "download_url": storage.presigned_get(v.r2_key, expires=3600, download_name=safe_name),
         })
-    return {"videos": items}
+    return {"videos": items, "projects": [_project_summary(p) for p in projects],
+            "next_cursor": _next_library_cursor(vids, limit)}
 
 
 async def purge_expired():
@@ -684,7 +811,7 @@ async def warn_free_expiring():
             print(f"⚠️  Could not record expiry warning for {user_id}: {e}")
             continue
         try:
-            await send_clips_expiring_email(user.email, len(vids))
+            await send_clips_expiring_email(user.email, len(vids), user_id=user_id)
             print(f"⏳ Expiry warning sent: {len(vids)} clip(s), user {user_id}")
         except Exception as e:
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")

@@ -30,6 +30,7 @@ clip editor treat it as they treat a manual trim.
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -804,42 +805,44 @@ def render(clip_path, out_path, words=(), ranges=(), titles=(), hook_seconds=0.0
     # ffmpeg filter string, where a clip title's apostrophe would end the quote.
     work = os.path.join(os.path.dirname(out_path) or ".",
                         f"temp_pro_{os.getpid()}_{int(time.time() * 1000)}")
-    work_audio = None
-    if len(audio):
-        work_audio = work + ".wav"
-        _write_wav(work_audio, cut_audio(audio, frames, fps))
-    del audio
-    placed = place_titles(titles, frames, shots, fps, total / fps,
-                          not_before=float(hook_seconds or 0) + 0.3 if hook_seconds else 0.0)
-    finish, work_titles = _FINISH, None
-    if placed:
-        work_titles = work + ".ass"
-        write_titles(work_titles, placed, total / fps, width, height)
-        fonts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-        finish += (f",ass=filename='{escape_filter_value(work_titles)}'"
-                   f":fontsdir='{escape_filter_value(fonts)}'")
-
-    size = width * height * 3
-    decoder = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-threads", "2", "-i", clip_path, "-an",
-         "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-        bufsize=size)
-    command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-               "-s", f"{width}x{height}", "-r", rate, "-i", "-"]
-    if work_audio:
-        command += ["-i", work_audio]
-    command += ["-vf", finish, "-map", "0:v"]
-    if work_audio:
-        command += ["-map", "1:a", "-c:a", "aac"]
-    command += [*video_encode_args(QUALITY_FAST), "-colorspace", "bt709",
-                "-color_primaries", "bt709", "-color_trc", "bt709",
-                *METADATA_SCRUB, "-movflags", "+faststart", out_path]
-    encoder = subprocess.Popen(command, stdin=subprocess.PIPE,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    look = Look(width, height)
+    work_audio = work_titles = decoder = encoder = look = None
     written = 0
     try:
+        if len(audio):
+            work_audio = work + ".wav"
+            _write_wav(work_audio, cut_audio(audio, frames, fps))
+        del audio
+        placed = place_titles(titles, frames, shots, fps, total / fps,
+                              not_before=float(hook_seconds or 0) + 0.3 if hook_seconds else 0.0)
+        finish = _FINISH
+        if placed:
+            work_titles = work + ".ass"
+            write_titles(work_titles, placed, total / fps, width, height)
+            fonts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+            finish += (f",ass=filename='{escape_filter_value(work_titles)}'"
+                       f":fontsdir='{escape_filter_value(fonts)}'")
+
+        size = width * height * 3
+        decoder = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-threads", "2", "-i", clip_path, "-an",
+             "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            bufsize=size)
+        command = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                   "-s", f"{width}x{height}", "-r", rate, "-i", "-"]
+        if work_audio:
+            command += ["-i", work_audio]
+        command += ["-vf", finish, "-map", "0:v"]
+        if work_audio:
+            command += ["-map", "1:a", "-c:a", "aac"]
+        command += [*video_encode_args(QUALITY_FAST), "-colorspace", "bt709",
+                    "-color_primaries", "bt709", "-color_trc", "bt709",
+                    *METADATA_SCRUB, "-movflags", "+faststart", out_path]
+        encoder = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # Inside the try: a Look that fails (no segmenter) must not leave the
+        # encoder running, its partial output or the temp WAV behind.
+        look = Look(width, height)
         pending = iter(frames)
         current = next(pending, None)
         src_f = shot_i = 0
@@ -874,18 +877,25 @@ def render(clip_path, out_path, words=(), ranges=(), titles=(), hook_seconds=0.0
             tail = (err or b"").decode("utf-8", "replace")[-300:]
             raise RuntimeError(f"pro render failed after {written} frames: {tail}")
     except BaseException:
-        encoder.kill()
+        if encoder is not None:
+            encoder.kill()
+            encoder.wait()
         if os.path.exists(out_path):
             os.remove(out_path)
         raise
     finally:
-        decoder.kill()
-        decoder.stdout.close()
-        decoder.wait()
-        look.close()
+        if decoder is not None:
+            decoder.kill()
+            decoder.stdout.close()
+            decoder.wait()
+        if look is not None:
+            look.close()
         for temp in (work_audio, work_titles):
             if temp and os.path.exists(temp):
-                os.remove(temp)
+                try:
+                    os.remove(temp)
+                except OSError as e:
+                    print(f"⚠️ pro render: could not remove temp file {temp}: {e}", file=sys.stderr)
 
     # A short last read can leave the picture a few frames under the plan:
     # report what was really written.
@@ -947,8 +957,9 @@ class slot:
             try:
                 import fcntl
                 fcntl.flock(self._fh, fcntl.LOCK_UN)
-            except Exception:
-                pass
+            except Exception as e:
+                # Closing the file below releases the lock anyway.
+                print(f"⚠️ pro render: could not unlock the slot file: {type(e).__name__}: {e}")
             self._fh.close()
             self._fh = None
         return False
@@ -965,21 +976,65 @@ def words_for(transcript, segments):
     return words
 
 
+def _stop_group(child):
+    """Kill a render child and every process of its session (its ffmpegs)."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass                      # already gone, with its group
+    except OSError as e:
+        print(f"⚠️ pro render: could not stop process group {child.pid}: {e}; killing the child only")
+        child.kill()
+    try:
+        child.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        print(f"⚠️ pro render: child {child.pid} did not exit 30s after SIGKILL")
+
+
+def _remove_leftovers(out_path, pid):
+    """Remove a dead render's partial output and its temp files (named by its
+    pid, ``temp_pro_<pid>_*``) next to ``out_path``."""
+    folder = os.path.dirname(out_path) or "."
+    leftovers = [out_path]
+    try:
+        leftovers += [os.path.join(folder, name) for name in os.listdir(folder)
+                      if name.startswith(f"temp_pro_{pid}_")]
+    except OSError as e:
+        print(f"⚠️ pro render: could not list {folder} for temp files: {e}")
+    for path in leftovers:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError as e:
+            print(f"⚠️ pro render: could not remove {path}: {e}")
+
+
 def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seconds=0.0):
     """Render in a process of its own, under a host slot. Returns render()'s
     dict. Raises Busy, NotApplicable or RuntimeError."""
     with slot(wait):
+        # A session of its own: on a timeout the whole process group (the
+        # child and its decoder/encoder ffmpegs) is stopped, not only the
+        # child, whose own cleanup never runs once it is killed.
+        child = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), clip_path, out_path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        payload_in = json.dumps({"words": list(words), "ranges": list(ranges or []),
+                                 "titles": list(titles or []),
+                                 "hook_seconds": float(hook_seconds or 0)}).encode()
         try:
-            result = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), clip_path, out_path],
-                input=json.dumps({"words": list(words), "ranges": list(ranges or []),
-                                  "titles": list(titles or []),
-                                  "hook_seconds": float(hook_seconds or 0)}).encode(),
-                capture_output=True, timeout=RENDER_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            if os.path.exists(out_path):
-                os.remove(out_path)
-            raise RuntimeError(f"pro render timed out after {RENDER_TIMEOUT_SECONDS}s")
+            stdout, stderr = child.communicate(payload_in, timeout=RENDER_TIMEOUT_SECONDS)
+        except BaseException as e:
+            _stop_group(child)
+            _remove_leftovers(out_path, child.pid)
+            if isinstance(e, subprocess.TimeoutExpired):
+                raise RuntimeError(f"pro render timed out after {RENDER_TIMEOUT_SECONDS}s") from None
+            raise
+        result = subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
+        if result.returncode != 0:
+            # Killed or crashed before its own cleanup: nothing of it stays.
+            _remove_leftovers(out_path, child.pid)
     for line in reversed(result.stdout.decode("utf-8", "replace").splitlines()):
         if line.startswith("PRO_RESULT "):
             payload = json.loads(line[len("PRO_RESULT "):])
@@ -993,7 +1048,8 @@ def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seco
 
 # What a conversion replaces on the clip, kept under ``pro_before`` so going
 # back to normal is putting these back.
-_REPLACED = ("start", "end", "recipe", "layout_ranges", "crop_overrides", "caption_words")
+_REPLACED = ("start", "end", "recipe", "layout_ranges", "crop_overrides", "caption_words",
+             "caption_overrides", "caption_language", "graphics")
 
 
 def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
@@ -1012,6 +1068,7 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
     import uuid
 
     import layout_ranges
+    from caption_controls import recut_caption_state
     recipe = clip.get("recipe") or {}
     whole = {"start": float(clip.get("start", 0) or 0), "end": float(clip.get("end", 0) or 0)}
     segments = recipe.get("segments") or [dict(whole)]
@@ -1026,7 +1083,7 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
     kept = [{"start": a, "end": b} for a, b in result["keep"]]
     new_segments = source_segments(result["keep"], segments)
     new_ranges = layout_ranges.write(out_path, [
-        (r["start"], r["end"], r["layout"], r.get("content"))
+        (r["start"], r["end"], r["layout"], r.get("content"), r)
         for r in layout_ranges.remap(ranges, kept)])
     new_recipe = {"v": 1, "segments": new_segments,
                   "canonical_range": recipe.get("canonical_range") or dict(whole)}
@@ -1034,15 +1091,20 @@ def convert(base_path, clean_name, clip, transcript, wait=0.0, api_key=None,
         new_recipe["framing"] = recipe["framing"]
     before = {key: clip.get(key) for key in _REPLACED}
     before["base"] = os.path.basename(base_path)
+    caption_words, caption_overrides = recut_caption_state(clip.get("caption_words"), clip.get("caption_overrides"), kept)
     updates = {
         "mode": "pro", "pro_before": before, "recipe": new_recipe,
         "pro_titles": result.get("titles") or [],
         "start": min(s["start"] for s in new_segments),
         "end": max(s["end"] for s in new_segments),
         "layout_ranges": new_ranges,
-        # Both are keyed to the cut they were made on (same as a rerender).
-        "crop_overrides": None, "caption_words": None,
+        "crop_overrides": None, "caption_words": caption_words or None,
+        "caption_overrides": caption_overrides or None,
+        "caption_language": clip.get("caption_language") if caption_words else None,
     }
+    if clip.get('graphics'):
+        from contextual_graphics import retime
+        updates['graphics'] = retime(clip['graphics'], kept)
     if caption_style and not clip.get("caption_style"):
         updates["caption_style"] = dict(caption_style)
         before["caption_style_set"] = dict(caption_style)
@@ -1064,6 +1126,8 @@ def restore(clip):
 
 
 def _main(argv):
+    import ai_usage
+    ai_usage.install()
     # No renice: the render keeps its caller's priority. From the API that is
     # a person waiting on a spinner (ahead of the jobs, which run niced, and
     # held to one render by the host slot); inside a job it is the job's own.

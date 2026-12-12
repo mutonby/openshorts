@@ -145,7 +145,9 @@ Speed at equal quality:
   same hq tune and AQs. p3 against p4 on real clips: ~25% less engine time,
   files ~13% larger, SSIM to the source within 0.001; p2 bought little more
   speed for ~21% larger files and p1 is no faster than p2.
-- **`CLIP_WORKERS=6`** by default.
+- **`CLIP_WORKERS=6`** by default with NVENC; without it `cpus // 3` (1 to 6,
+  `main.default_clip_workers`): each libx264 encode already uses several
+  cores, and six on an eight-core host were no faster than three.
 - **Decode on the card, keep the CPU's pixels** (`gpu_decode`): the scene
   pass, the sampled frames of the classifiers (`frame_sampler.read_at_path`),
   the trajectory, every reframe segment and the hook/caption/watermark burns
@@ -232,6 +234,27 @@ Ukrainian/Russian ("Тудей Марк із гана такі сторі") whil
 `en` and the whisper fallback never fires. Segments whose script cannot belong to the file's language are
 re-transcribed with whisper forced to that language; any failure keeps the
 parakeet text.
+
+## Cancelling, timeouts and resumes
+
+- `POST /api/jobs/{job_id}/cancel` (owner only): a queued job is marked
+  cancelled and delivered (reservation released) without running; a running
+  local job is killed by the run loop and ends `cancelled`. A remote worker's
+  job answers 409. A cancelled or timed-out job is never auto-retried, and a
+  job whose process exited with a real code, timed out or was cancelled is a
+  failure, never taken for a shutdown.
+- A resume manifest's command is resumed only if it is one this server writes
+  (`_resumable_command`: this interpreter or a bare `python`, `main.py`, known
+  options, inputs inside the output/upload directories, `-o` the job's own
+  directory, `-u` http(s)); any other is renamed `.resume.json.refused` and
+  logged.
+- Self-host: a job submitted with a browser Gemini key keeps that key, for its
+  resume only, in `<state>/resume-keys/<job_id>` (0600, never in the manifest),
+  deleted with the manifest; stale ones are swept at start.
+- Delivery (settle, archive, webhook) retries a failed settle at 0/2/10 s; if
+  it still fails the manifest is kept and delivery is tried again every
+  `DELIVERY_RETRY_SECONDS` (300) up to `DELIVERY_RETRY_LIMIT` (12), then an
+  urgent admin alert. These retries are not part of the drain.
 
 ## Failures the user should never see (`app.run_job_wrapper`)
 
@@ -613,3 +636,20 @@ Skipping the source's non-reference frames while decoding (`-skip_frame
 noref`) was measured and rejected: it saves part of the first read, but the
 frames it keeps are unevenly spaced and a quarter of the 30 fps output came
 out as repeats (visible judder).
+
+## Self-hosted resource guards
+
+- **Process group.** Every `main.py` job starts in its own session
+  (`start_new_session`), and a stop, a timeout (`LOCAL_MAX_SECONDS`) or a
+  cancelled run kills the whole group (`app._kill_job_group`), so ffmpeg,
+  renderers and range downloads never outlive their job. The remote worker
+  does the same before removing its job directory.
+- **Free disk.** Without billing, `/api/process` answers 507 while the
+  projects disk has less than `MIN_FREE_DISK_GB` (default 5, `0` turns it
+  off) free: projects are kept until deleted, so no sweep frees space.
+- **Logs.** A finished job keeps its last 1,500 log lines in memory
+  (`app._compact_finished_log`).
+- **Editor pool.** Editor renders, recuts, reframes, burns, dubbing, zips and
+  Thumbnail Studio downloads run on their own thread pool
+  (`EDITOR_RENDER_WORKERS`, default half the cores, at least 2), never the
+  event loop's default pool that short request tasks wait on.

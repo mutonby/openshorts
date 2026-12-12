@@ -1,5 +1,28 @@
 # Clip selection
 
+## Review candidate moments before rendering
+
+On a self-hosted installation, send `review_candidates: true` to
+`POST /api/process`. The dashboard has this option on by default. The first
+stage picks candidates and examines source stills and the words spoken inside
+each candidate. It rates the hook, action, reaction, clarity and payoff and can
+return fewer clips or an empty review. A weak moment is dropped. An uncertain
+moment keeps a neutral title and is flagged for manual review. When the visual
+check is unavailable, the dashboard can still preview transcript suggestions.
+The same event description goes to TikTok and Instagram, and the title and
+opening overlay describe that event.
+
+Poll `GET /api/status/{job_id}` for `status: "review"`. Its result includes
+candidate IDs and time ranges on the retained source. If an explicit section
+was selected, `source_offset` gives its start on the original timeline. Review
+does not occupy a worker slot. The review survives a restart while its source
+and job directory are retained.
+
+Send `{"candidate_ids":[2,4]}` to
+`POST /api/jobs/{job_id}/render-candidates` to render those moments. The second
+stage reads the previously saved timestamps and transcript and uses the same
+local source file. It skips download, speech recognition and moment picking.
+
 ## How many clips a job returns (`clip_selection.py`, `main.get_viral_clips`)
 
 The count is not a setting, it is derived. `get_viral_clips` builds ~90 s scoring
@@ -22,7 +45,14 @@ length, so a five-hour source came back with the 6-12 clips of a quarter of an
 hour while it was charged for every minute. On a five-hour transcript the
 count went from 6 clips to 58, from every hour of it, with ten detail calls
 instead of one. A pinned count (`CLIP_TARGET_MIN`/`MAX`: the user's
-own number, the free plan's cap) is never added to. The public pages that
+own number, the free plan's cap) is never added to. An editorial job (a
+candidate review, gameplay or streamer framing) keeps at most
+`candidate_review.MAX_CANDIDATES` (15) moments, so its shortlist stops at twice
+that (30 windows, three detail calls) whatever the length. Scoring sends 24
+windows per Gemini call (`score_batch_size`, `LLM_SCORE_BATCH`): 8 made a
+five-hour source about 38 serial calls. A Gemini quota error that is the
+day's quota (`hype_judge._quota` -> `QuotaExhausted`) is not retried; a
+per-minute one waits the delay the error names. The public pages that
 state the count (`dashboard/seo/clip-tools.js`, the landing FAQ, the game and
 stream pages) say the same: change them with it.
 
@@ -41,6 +71,58 @@ Two invariants keep that chain from leaking:
 
 `target_clips` on `/api/process` (dashboard: advanced options) pins both ends via
 `CLIP_TARGET_MIN` / `CLIP_TARGET_MAX` when the user wants an exact number.
+
+## Video type (`content_types.py`)
+
+What a complete clip is depends on the genre: a lesson needs the claim and the
+example, a comedy bit its punchline, an opinion its reasoning, a review its
+verdict and the why. `content_type` on `/api/process` (dashboard: "Video type";
+saved in recipe presets) is one of a closed list (podcast, education, howto,
+business, commentary, comedy, talk, review) and adds that genre's paragraph to
+both passes of `get_viral_clips` and to the vision pass, as
+`CLIP_CONTENT_TYPE`. Empty or "auto" leaves the prompts exactly as before. The
+remote worker accepts only the canonical names, so free text never reaches a
+prompt through this option. Not used with an exact range.
+
+## Collections (`clip_collections.py`)
+
+After a job, `POST /api/jobs/{id}/collections` asks the model once to group
+the clips into themed collections (a series to post together, or a montage):
+title, one-line description, clips in viewing order. The answer is checked
+in code: only real clip ids, a clip in at most one collection, at least two per
+collection, at most six. Gemini (BYOK header or managed key, editor rate limit
+on the Cloud) or, self-hosted with `LLM_BASE_URL`, the local model. Saved as
+`.collections.json` in the job directory and re-checked against the clips on
+`GET` (a removed clip drops out). Self-hosted, a collection opens the montage
+builder with its clips.
+
+## Sponsor reads and plugs: SponsorBlock (`sponsor_segments.py`)
+
+A sponsor read or a "like and subscribe" reminder is well spoken and on topic,
+so a transcript ranks it high, and it is the worst short a channel can post.
+For a YouTube link the job asks SponsorBlock (the community database yt-dlp's
+`--sponsorblock-*` options read) which stretches viewers marked, through
+yt-dlp's own networking inside `ssrf_guard`, before the download (URL only, so
+the early pick gets it too). The request names a 4-character prefix of the
+SHA-256 of the video id; the match happens here.
+
+- A scoring window at least 60 % marked is not shown to the model.
+- The windows it sees carry their marked stretches as `avoid`, and the prompt
+  says never to place a clip on them.
+- A returned clip still on one is trimmed at the edge it crosses, or dropped
+  when that leaves it under the shortest clip allowed or the stretch sits in
+  its middle; up to 2 s of overlap is let through. This runs **before** the
+  `min_clips` floor, so a dropped clip is replaced from the unused windows, and
+  the floor's own clips go through it too.
+- A community highlight (`poi_highlight`) puts its window on the shortlist.
+
+Marks measured on another cut of the video are ignored when the probe's
+stored extraction gives the real length; a partial job shifts them onto its
+own clock (`SOURCE_START_SECONDS`). Best effort: no YouTube id, the API down
+or a bad answer, and the job runs as before. `SPONSORBLOCK=0` turns it off;
+`SPONSORBLOCK_CATEGORIES` picks the marks (default sponsor, selfpromo,
+interaction, intro, outro, preview: not filler, hook or music_offtopic).
+An exact range, an upload and the vision fallback are not affected.
 
 ## Silent footage: the vision fallback (`main.get_visual_clips`)
 
@@ -111,8 +193,8 @@ answers whatever it does not. Without these variables nothing changes.
   can move to another release and price), the stage's pydantic schema as
   `json_schema` (a schemaless call asks for `json_object`), temperature 0.2,
   `XAI_TIMEOUT` (60 s). `x-grok-conv-id` is set per stage so calls sharing a
-  prompt prefix hit xAI's prompt cache. The score batch stays at 8 windows
-  (`score_batch_size` only shrinks it for the local backend).
+  prompt prefix hit xAI's prompt cache. The score batch is the Gemini one (24
+  windows; `score_batch_size` only shrinks it for the local backend).
 - **Fallback**: an HTTP error, a timeout, a connection error, a credit or rate
   refusal (402/429), a body that is not a JSON object, JSON that fails the
   schema or a truncated answer sends the same prompt to the existing Gemini
@@ -160,3 +242,15 @@ answers whatever it does not. Without these variables nothing changes.
 - **Alerts**: the API's `_llm_route_watch` sends the pause, resume and
   account-refusal messages through `alerts.notify` (daily digest unless
   per-event alerts are on).
+
+## Gemini spending limits (`ai_usage.py`, self-host)
+
+Every Gemini call is booked before it is made: `ai_usage.reserve` checks the
+daily and per-job limits and, in the same SQLite write transaction, books the
+call as `pending` at an estimate (the dearest of the last 50 calls, else
+`GEMINI_RESERVE_USD`, default 0.05). The call's real estimated cost replaces
+the booking afterwards (`record`); a booking never settled stops counting after
+15 minutes. Concurrent calls near a limit are therefore refused instead of all
+passing. A job stopped by a limit ends with "Gemini spending limit for today
+reached" or "Gemini call limit for this job reached", which is never retried
+(`app._PERMANENT_MARKERS`).

@@ -12,6 +12,7 @@ Pipeline:
   7. Composite final video with subtitles (FFmpeg)
 """
 
+import contextlib
 import os
 import re
 import json
@@ -21,8 +22,8 @@ import subprocess
 
 from ffmpeg_utils import video_encode_args, DELIVERY, mark_ai_generated
 import httpx
-from urllib.parse import urljoin
-from typing import Optional, List, Dict, Callable
+from urllib.parse import urljoin, urlparse
+from typing import List, Dict, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -121,8 +122,8 @@ Be thorough. Use REAL data from your search results, not made-up information."""
                     sources.append({"title": chunk.web.title, "url": chunk.web.uri})
         if metadata and metadata.web_search_queries:
             print(f"[SaaSShorts]   Searches performed: {metadata.web_search_queries}")
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - sources are optional
+        print(f"[SaaSShorts]   ⚠️ Search sources unavailable: {type(e).__name__}: {e}")
 
     # Parse response text as JSON
     raw = response.text
@@ -150,6 +151,80 @@ Be thorough. Use REAL data from your search results, not made-up information."""
     return research
 
 
+# Bodies are read up to these sizes, never into memory or onto disk unbounded.
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+try:
+    MAX_MEDIA_BYTES = max(1, int(os.environ.get("SAASSHORTS_MAX_MEDIA_MB", "1024"))) * 1024 * 1024
+except ValueError:
+    MAX_MEDIA_BYTES = 1024 * 1024 * 1024
+
+
+def _get_page(client, url, headers, limit=MAX_PAGE_BYTES):
+    """GET ``url`` without following redirects: ``(response, text)``, text
+    None for a redirect. A body past ``limit`` bytes is refused."""
+    with client.stream("GET", url, headers=headers) as response:
+        if response.has_redirect_location:
+            return response, None
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            body += chunk
+            if len(body) > limit:
+                raise RuntimeError(f"The page at {httpx.URL(url).host} is larger than {limit // (1024 * 1024)} MB.")
+    return response, bytes(body).decode(response.encoding or "utf-8", errors="replace")
+
+
+def _fal_url(value, fallback):
+    """A queue URL from fal's answer, used with the fal key only when it is
+    an https URL on fal's own domain; otherwise the documented one."""
+    if not isinstance(value, str) or not value:
+        return fallback
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        parsed = None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    if parsed and parsed.scheme == "https" and not parsed.username and not parsed.password and (
+            host == "fal.run" or host.endswith(".fal.run") or host == "fal.ai" or host.endswith(".fal.ai")):
+        return value
+    print(f"[fal.ai] ⚠️ Ignored a queue URL outside fal's domains ({host or 'no host'}); using the documented one.")
+    return fallback
+
+
+def _download_media(url: str, path: str, timeout: float) -> str:
+    """Fetch a generated image or video (a fal.ai result URL) to ``path``.
+
+    A refused or expired link used to be written out as is: the provider's
+    error page saved as the .png/.mp4, and the failure surfaced later as an
+    unreadable file in ffmpeg. The status and a non-empty body are checked,
+    the file appears only complete (temp + rename), and the fetch resolves
+    public addresses only (ssrf_guard), like every server-side fetch."""
+    import ssrf_guard
+    from security_utils import assert_public_url
+
+    assert_public_url(url)
+    tmp = f"{path}.part"
+    try:
+        with ssrf_guard.guarded(), httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with client.stream("GET", url) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"Media download failed (HTTP {response.status_code}).")
+                size = 0
+                with open(tmp, "wb") as f:
+                    for chunk in response.iter_bytes():
+                        size += len(chunk)
+                        if size > MAX_MEDIA_BYTES:
+                            raise RuntimeError(f"Media download is larger than {MAX_MEDIA_BYTES // (1024 * 1024)} MB "
+                                               "(SAASSHORTS_MAX_MEDIA_MB).")
+                        f.write(chunk)
+        if size == 0:
+            raise RuntimeError("Media download returned an empty file.")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return path
+
+
 def scrape_website(url: str) -> dict:
     """Scrape a SaaS website to extract key content for analysis.
 
@@ -161,7 +236,6 @@ def scrape_website(url: str) -> dict:
 
 
 def _scrape_website(url: str) -> dict:
-    from bs4 import BeautifulSoup
     from security_utils import assert_public_url
 
     # SSRF guard: reject non-http(s) / private / metadata hosts, and re-validate
@@ -174,16 +248,19 @@ def _scrape_website(url: str) -> dict:
     }
 
     with httpx.Client(timeout=30.0, follow_redirects=False) as client:
-        response = None
+        response = page = None
         for _ in range(5):
-            response = client.get(current, headers=headers)
-            if response.has_redirect_location:
+            response, page = _get_page(client, current, headers)
+            if page is None:
                 current = assert_public_url(str(response.next_request.url))
                 continue
             break
         response.raise_for_status()
+        if page is None:
+            raise RuntimeError("The website redirected too many times.")
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    from bs4 import BeautifulSoup  # only once the page is in and within its cap
+    soup = BeautifulSoup(page, "html.parser")
 
     # Remove non-content elements
     for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "iframe"]):
@@ -225,8 +302,8 @@ def _scrape_website(url: str) -> dict:
                 full_host = httpx.URL(full_url).host
                 if base_host and full_host and base_host == full_host:
                     subpages.add(full_url)
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - one bad link is skipped
+                print(f"[SaaSShorts]   ⚠️ Skipped a link that is not a URL: {type(e).__name__}")
 
     # Scrape subpages (max 3)
     additional = ""
@@ -238,15 +315,15 @@ def _scrape_website(url: str) -> dict:
             # host (e.g. 169.254.169.254 cloud metadata).
             sub_current = assert_public_url(sub_url)
             with httpx.Client(timeout=20.0, follow_redirects=False) as client:
-                resp = None
+                resp = sub_page = None
                 for _ in range(5):
-                    resp = client.get(sub_current, headers=headers)
-                    if resp.has_redirect_location:
+                    resp, sub_page = _get_page(client, sub_current, headers)
+                    if sub_page is None:
                         sub_current = assert_public_url(str(resp.next_request.url))
                         continue
                     break
-                if resp is not None and resp.status_code == 200:
-                    sub_soup = BeautifulSoup(resp.text, "html.parser")
+                if resp is not None and resp.status_code == 200 and sub_page is not None:
+                    sub_soup = BeautifulSoup(sub_page, "html.parser")
                     for tag in sub_soup(["script", "style", "nav", "footer", "header", "noscript"]):
                         tag.decompose()
                     sub_text = sub_soup.get_text(separator="\n", strip=True)[:5000]
@@ -616,8 +693,10 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
         return submit_data
 
     # Use the URLs from the submit response (guaranteed correct per docs)
-    status_url = submit_data.get("status_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status")
-    response_url = submit_data.get("response_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+        raise Exception("fal.ai returned an invalid request id")
+    status_url = _fal_url(submit_data.get("status_url"), f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status")
+    response_url = _fal_url(submit_data.get("response_url"), f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}")
 
     print(f"[fal.ai] Queued: {request_id}")
     print(f"[fal.ai] Status URL: {status_url}")
@@ -632,6 +711,8 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
             with httpx.Client(timeout=30.0) as client:
                 poll_resp = client.get(f"{status_url}?logs=1", headers=poll_headers)
             status_data = poll_resp.json()
+            if not isinstance(status_data, dict):
+                raise ValueError(f"unexpected status answer (HTTP {poll_resp.status_code})")
         except Exception as e:
             print(f"[fal.ai] Poll error (retrying): {e}")
             time.sleep(5)
@@ -748,10 +829,7 @@ def generate_actor_images(
             raise Exception(f"No images in actor result: {list(result.keys())}")
         img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
         img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img_url)
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
+        _download_media(img_url, img_path, 60.0)
         print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
         return img_path
 
@@ -761,18 +839,6 @@ def generate_actor_images(
             paths.append(future.result())
 
     return sorted(paths)
-
-    paths = []
-    for i, img in enumerate(result.get("images", [])):
-        img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img["url"])
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
-        paths.append(img_path)
-        print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
-
-    return paths
 
 
 def generate_actor_image(
@@ -887,10 +953,7 @@ def generate_talking_head(
     video_url = result["video"]["url"]
 
     # Download video
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _download_media(video_url, output_path, 180.0)
 
     print(f"[SaaSShorts] ✅ Talking head: {output_path}")
     return output_path
@@ -943,10 +1006,7 @@ def generate_talking_head_lowcost(
             raise Exception(f"No video in Hailuo result: {hailuo_result}")
 
         # Save Hailuo clip locally for retry cache
-        with httpx.Client(timeout=180.0) as client:
-            vid_resp = client.get(hailuo_video_url)
-            with open(hailuo_cache_path, "wb") as f:
-                f.write(vid_resp.content)
+        _download_media(hailuo_video_url, hailuo_cache_path, 180.0)
 
         print(f"[SaaSShorts]   Hailuo 2.3 Fast 6s clip ready (cached for retry).")
 
@@ -970,10 +1030,7 @@ def generate_talking_head_lowcost(
     else:
         raise Exception(f"No video in VEED Lipsync result: {lipsync_result}")
 
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(lipsync_video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _download_media(lipsync_video_url, output_path, 180.0)
 
     print(f"[SaaSShorts] ✅ Talking head (low cost): {output_path}")
     return output_path
@@ -1008,10 +1065,7 @@ def generate_broll(
         raise Exception(f"No images in b-roll result: {list(result.keys())}")
     img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
 
-    with httpx.Client(timeout=60.0) as client:
-        img_resp = client.get(img_url)
-        with open(img_path, "wb") as f:
-            f.write(img_resp.content)
+    _download_media(img_url, img_path, 60.0)
 
     # Step 2: Ken Burns effect — slow zoom in with slight pan
     fps = 30
@@ -1039,7 +1093,7 @@ def generate_broll(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True, capture_output=True)
+    _encode(cmd, output_path, quiet=True)
 
     # Cleanup temp image
     if os.path.exists(img_path):
@@ -1053,22 +1107,51 @@ def generate_broll(
 # Phase 4: Compositing (FFmpeg)
 # ═══════════════════════════════════════════════════════════════════════
 
+ENCODE_TIMEOUT_SECONDS = 1800
+
+
+def _encode(cmd, output_path, timeout=ENCODE_TIMEOUT_SECONDS, quiet=False):
+    """Run an ffmpeg command whose last argument is ``output_path`` into a
+    temporary name and move it into place only once it finished.
+
+    A retry reuses the job directory and takes any non-empty file as done, so
+    an encode that died part-way used to become a permanent broken input. The
+    timeout keeps a hung ffmpeg from holding the job thread for good.
+    """
+    assert cmd[-1] == output_path
+    root, ext = os.path.splitext(output_path)
+    partial = f"{root}.part{ext}"  # same extension: ffmpeg picks the muxer from it
+    try:
+        subprocess.run([*cmd[:-1], partial], check=True, timeout=timeout,
+                       capture_output=quiet)
+        os.replace(partial, output_path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
+        raise
+    return output_path
+
+
 def _get_media_duration(path: str) -> float:
-    """Get duration of a media file using ffprobe."""
+    """Get duration of a media file using ffprobe.
+
+    Raises when the file cannot be read: a guessed 30 s used to hide a broken
+    input until the composite failed on it with a less useful error.
+    """
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         path,
     ]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        output = result.stdout.strip()
-        if output:
-            return float(output)
-    except Exception as e:
-        print(f"[SaaSShorts] ⚠️ ffprobe failed for {path}: {e}")
-    return 30.0  # Fallback to 30s estimate
+        duration = float(result.stdout.strip())
+    except ValueError:
+        duration = 0.0
+    if result.returncode != 0 or not duration > 0:
+        raise RuntimeError(f"could not read the duration of {os.path.basename(path)}")
+    return duration
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -1159,33 +1242,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return output_path
 
 
-def generate_srt_from_script(segments: list, output_path: str) -> str:
-    """Fallback: generate basic SRT from script segments (used if no audio available)."""
-    srt_content = ""
-    index = 1
-    for seg in segments:
-        text = seg.get("subtitle_text") or seg.get("narration", "")
-        if not text:
-            continue
-        words = text.split()
-        chunk_size = 3
-        start_time = seg["start"]
-        end_time = seg["end"]
-        duration = end_time - start_time
-        chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
-        chunk_dur = duration / max(len(chunks), 1)
-        for i, chunk in enumerate(chunks):
-            cs = start_time + i * chunk_dur
-            ce = min(start_time + (i + 1) * chunk_dur, end_time)
-            h, m, s, ms = int(cs//3600), int((cs%3600)//60), int(cs%60), int((cs-int(cs))*1000)
-            h2, m2, s2, ms2 = int(ce//3600), int((ce%3600)//60), int(ce%60), int((ce-int(ce))*1000)
-            srt_content += f"{index}\n{h:02d}:{m:02d}:{s:02d},{ms:03d} --> {h2:02d}:{m2:02d}:{s2:02d},{ms2:03d}\n{' '.join(chunk).upper()}\n\n"
-            index += 1
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(srt_content)
-    return output_path
-
-
 def composite_video(
     talking_head_path: str,
     broll_clips: List[Dict],
@@ -1223,7 +1279,7 @@ def composite_video(
             "-c:a", "aac", "-b:a", "128k",
             output_path,
         ]
-        subprocess.run(cmd, check=True)
+        _encode(cmd, output_path)
         print(f"[SaaSShorts] ✅ Final video (simple): {output_path}")
         return output_path
 
@@ -1314,7 +1370,7 @@ def composite_video(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True)
+    _encode(cmd, output_path)
     print(f"[SaaSShorts] ✅ Final video (composite): {output_path}")
     return output_path
 

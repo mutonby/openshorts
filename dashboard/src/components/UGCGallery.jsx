@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Film, Download, Copy, Check, Loader2, Play, User } from 'lucide-react';
-import { getApiUrl } from '../config';
+import { apiJson } from '../lib/api';
 import SegmentedControl from './ui/SegmentedControl';
 import Modal from './ui/Modal';
 
@@ -8,33 +8,29 @@ export default function UGCGallery() {
   const [tab, setTab] = useState('videos');
   const [videos, setVideos] = useState([]);
   const [avatars, setAvatars] = useState([]);
-  const [loadingVideos, setLoadingVideos] = useState(true);
-  const [loadingAvatars, setLoadingAvatars] = useState(false);
+  const [videosLoaded, setVideosLoaded] = useState(false);
   const [avatarsLoaded, setAvatarsLoaded] = useState(false);
+  const [error, setError] = useState(null);
+  const [retry, setRetry] = useState(0);
   const [copied, setCopied] = useState('');
   const [selected, setSelected] = useState(null);
 
+  const loaded = tab === 'videos' ? videosLoaded : avatarsLoaded;
   useEffect(() => {
-    setLoadingVideos(true);
-    fetch(getApiUrl('/api/saasshorts/gallery?limit=100'))
-      .then((r) => (r.ok ? r.json() : { videos: [] }))
-      .then((d) => setVideos(d.videos || []))
-      .catch(() => {})
-      .finally(() => setLoadingVideos(false));
-  }, []);
-
-  useEffect(() => {
-    if (tab !== 'avatars' || avatarsLoaded) return;
-    setLoadingAvatars(true);
-    fetch(getApiUrl('/api/saasshorts/actor-gallery'))
-      .then((r) => (r.ok ? r.json() : { images: [] }))
-      .then((d) => setAvatars(d.images || []))
-      .catch(() => {})
-      .finally(() => {
-        setLoadingAvatars(false);
-        setAvatarsLoaded(true);
-      });
-  }, [tab, avatarsLoaded]);
+    if (loaded) return undefined;
+    const controller = new AbortController();
+    const isVideos = tab === 'videos';
+    setError(null);
+    apiJson(isVideos ? '/api/saasshorts/gallery?limit=100' : '/api/saasshorts/actor-gallery',
+      { signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      if (isVideos) { setVideos(result.videos || []); setVideosLoaded(true); }
+      else { setAvatars(result.images || []); setAvatarsLoaded(true); }
+    }).catch(() => {
+      if (!controller.signal.aborted) setError(isVideos ? 'Could not load videos.' : 'Could not load avatars.');
+    });
+    return () => controller.abort();
+  }, [tab, loaded, retry]);
 
   const handleCopy = (text, id) => {
     navigator.clipboard.writeText(text);
@@ -42,7 +38,8 @@ export default function UGCGallery() {
     setTimeout(() => setCopied(''), 2000);
   };
 
-  const loading = (tab === 'videos' && loadingVideos) || (tab === 'avatars' && loadingAvatars);
+  const loadError = loaded ? null : error;
+  const loading = !loaded && !loadError;
 
   return (
     <div className="space-y-6">
@@ -50,7 +47,7 @@ export default function UGCGallery() {
         <p className="eyebrow mb-1">05 · UGC GALLERY</p>
         <h2 className="font-display lowercase text-2xl md:text-3xl text-ink">ugc gallery</h2>
         <p className="readout mt-2">
-          {loadingVideos ? '…' : videos.length} videos
+          {videosLoaded ? videos.length : '…'} videos
           {avatarsLoaded ? ` · ${avatars.length} avatars` : ''}
         </p>
       </div>
@@ -61,13 +58,16 @@ export default function UGCGallery() {
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'videos', label: `Videos (${loadingVideos ? '…' : videos.length})`, icon: <Film size={14} /> },
+            { value: 'videos', label: `Videos (${videosLoaded ? videos.length : '…'})`, icon: <Film size={14} /> },
             { value: 'avatars', label: `Avatars (${avatarsLoaded ? avatars.length : '…'})`, icon: <User size={14} /> },
           ]}
         />
       </div>
 
-      {loading ? (
+      {loadError ? <div className="flex items-center gap-3 py-8 text-danger text-sm" role="alert">
+        <span>{loadError}</span>
+        <button type="button" className="btn-quiet" onClick={() => setRetry((previous) => previous + 1)}>retry</button>
+      </div> : loading ? (
         <div className="flex items-center justify-center h-64">
           <Loader2 size={24} className="animate-spin text-brass" />
           <span className="ml-2 text-muted lowercase">Loading gallery...</span>

@@ -136,8 +136,12 @@ def test_a_two_hour_source_gives_the_clips_of_two_hours(monkeypatch):
     # It was 6-12 clips whatever the length. Now: four stretches of the video,
     # one detail call each, and at least a clip per five minutes.
     assert len(calls) == 4 and all(len(c) == 10 for c in calls)
-    starts = [float(w["start"]) for c in calls for w in c]
-    assert starts == sorted(starts)                         # each call its own stretch
+    # Each call its own stretch: the calls may run in parallel
+    # (LLM_CONCURRENCY), so they are put in order by where they start, and
+    # their windows must then run in order with no overlap between calls.
+    by_stretch = sorted(calls, key=lambda c: float(c[0]["start"]))
+    starts = [float(w["start"]) for c in by_stretch for w in c]
+    assert starts == sorted(starts) and len(set(starts)) == len(starts)
     assert 24 <= len(clips) <= 48
     assert max(c["start"] for c in clips) > 3600            # from the second hour too
     assert [c["start"] for c in clips] == sorted(c["start"] for c in clips)
@@ -176,3 +180,26 @@ def test_a_capped_plan_gets_its_cap_however_long_the_source(monkeypatch):
     out = main.get_viral_clips(_transcript(480), 7200.0)
     assert len(calls) == 1 and len(calls[0]) == 10          # the old shortlist, one call
     assert len(out["shorts"]) == 2
+
+
+def test_duplicates_count_against_the_floor_not_after_it(monkeypatch):
+    # Six clips back, two of them the same moment (windows overlap): the
+    # floor must see five distinct clips and ask for more, instead of being
+    # satisfied by six and shipping five after the dedupe.
+    first = [_clip(i * 60, f"window_{i + 1:03d}") for i in range(5)]
+    first.append({**_clip(2.0, "window_002"), "predicted_score": 70})
+    second = [_clip(420, "window_008")]
+    clips, calls = _run(monkeypatch, [first, second])
+    assert len([c for c in calls if c[0] == "detail"]) == 2
+    assert len(clips) == 6
+
+
+def test_model_times_outside_the_source_are_clamped_or_dropped(monkeypatch):
+    # 600 s source: one clip entirely past the end, one reversed, one running
+    # past the end. None may reach the cut as the model wrote it.
+    odd = [_clip(i * 60, f"window_{i + 1:03d}") for i in range(5)]
+    odd += [{**_clip(700, "window_006")}, {**_clip(300, "window_007"), "end": 290},
+            {**_clip(585, "window_008"), "end": 640}]
+    clips, _ = _run(monkeypatch, [odd, []])
+    assert all(0 <= c["start"] < c["end"] <= 600.0 for c in clips)
+    assert not any(c["start"] >= 600 for c in clips)

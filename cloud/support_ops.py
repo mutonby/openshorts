@@ -241,7 +241,7 @@ def _sub_snapshot(row) -> Optional[dict]:
 
 
 async def _credits(session, user_id) -> float:
-    topups = await metering._topups_fifo(session, user_id)
+    topups = await metering._topups_fifo(session, user_id, with_spent=True)
     return _num(sum((Decimal(t.minutes_total) - Decimal(t.minutes_consumed) for t in topups),
                     Decimal(0)))
 
@@ -568,7 +568,7 @@ async def _set_credits(ctx, target: Decimal):
     the oldest top-ups first, the order metering spends them in."""
     if target < 0:
         raise _Bad("Credits cannot go below 0.")
-    topups = await metering._topups_fifo(ctx.session, ctx.user.id)
+    topups = await metering._topups_fifo(ctx.session, ctx.user.id, with_spent=True)
     current = sum((Decimal(t.minutes_total) - Decimal(t.minutes_consumed) for t in topups),
                   Decimal(0))
     delta = target - current
@@ -643,9 +643,15 @@ def _ban_snapshot(user) -> dict:
 def _set_ban(ctx, reason, banned_at):
     ctx.user.ban_reason = reason
     ctx.user.banned_at = banned_at if reason else None
-    if reason:
-        from . import owner_cache
-        owner_cache.forget_user(ctx.user.id)
+    # After the commit, never before (E-14): a poll landing between a forget
+    # and the commit would reload the still-unbanned user and cache it for
+    # the whole TTL. An unban forgets too (the media-token check remembers
+    # "banned"). A dry run commits nothing and forgets nothing.
+    if ctx.apply:
+        async def _forget(uid=ctx.user.id):
+            from . import owner_cache
+            owner_cache.forget_user(uid)
+        ctx.after_commit.append(_forget)
 
 
 def _check_field(name, value):

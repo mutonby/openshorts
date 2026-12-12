@@ -1,5 +1,4 @@
 import os
-import shutil
 # Check if PIL is installed, if not we can't run this locally but it will run in docker
 try:
     from hooks import create_hook_image

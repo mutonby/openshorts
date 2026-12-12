@@ -20,6 +20,7 @@ no transcript today — ``emphasis_times`` is a plain list of seconds, so wiring
 main.py's word timings in later needs no change here.
 """
 import os
+from fractions import Fraction
 
 import numpy as np
 
@@ -100,6 +101,31 @@ def zoom_curve(n_frames, fps, emphasis_times, max_zoom=None,
             # Overlapping pushes take the strongest rather than compounding.
             zooms[f] = max(zooms[f], 1.0 + (max_zoom - 1.0) * amount)
     return zooms
+
+
+def fixed_zoom_filter(width, height, fps, emphasis_times, *, max_zoom, focus_y=0.5):
+    """A one-frame zoom on a fixed canvas. ``ot`` is the edited clock."""
+    def smoothstep(value):
+        progress = f"clip({value},0,1)"
+        return f"pow({progress},2)*(3-2*{progress})"
+
+    envelopes = []
+    span = RISE_SECONDS + HOLD_SECONDS + FALL_SECONDS
+    for start in emphasis_times:
+        rise = smoothstep(f"(ot-{start:.6f})/{RISE_SECONDS}")
+        fall = smoothstep(f"({start + span:.6f}-ot)/{FALL_SECONDS}")
+        envelopes.append(f"({rise}*{fall})")
+    if not envelopes:
+        return None
+    amount = envelopes[0]
+    for envelope in envelopes[1:]:
+        amount = f"max({amount},{envelope})"
+    rate = Fraction(fps).limit_denominator(1001)
+    # Even coordinates keep subsampled chroma aligned as the shot moves.
+    return (f"zoompan=z='1+{max_zoom - 1:.6f}*{amount}':"
+            "x='floor((iw-iw/zoom)/4)*2':"
+            f"y='floor((ih-ih/zoom)*{focus_y:.6f}/2)*2':d=1:"
+            f"s={width}x{height}:fps={rate.numerator}/{rate.denominator}")
 
 
 def crop_boxes(xs, zooms, crop_w, crop_h, orig_w, orig_h):

@@ -127,7 +127,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "delete_key", lambda key: deleted.append(key))
     monkeypatch.setattr(storage, "job_key", lambda uid, jid, name: storage_key(name))
     monkeypatch.setattr(storage, "presigned_get",
-                        lambda key, expires=3600, download_name=None: f"https://r2.example/{key}")
+                        lambda key, expires=3600, download_name=None, **_kw: f"https://r2.example/{key}")
 
     events = []
 

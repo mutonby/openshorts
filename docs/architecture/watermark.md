@@ -36,7 +36,7 @@ and "upgrade to remove the watermark" would be false for clips already made.
   `clean_twin.materialize` repeats the pass's graph (hook overlay, captions)
   from the same source with the same encoder, so the twin is the file the
   pass used to write (`tests/test_clean_twin.py`). The recipe files ride to
-  R2 instead of the twin (`videos._archived_twins`). At the upgrade
+  R2 instead of the twin (`videos._ensure_archive_object`). At the upgrade
   `videos._clean_size` asks app.py (`_render_clean_twin`, two at a time) to
   encode a twin R2 does not hold, restoring the project first when its
   working files are gone, and uploads it; then the re-pointing goes on as

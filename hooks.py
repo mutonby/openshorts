@@ -1,13 +1,14 @@
+import hashlib
 import json
+import math
 import os
 import tempfile
 import re
 import shutil
-import textwrap
 import subprocess
 import urllib.request
 import uuid
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageFilter
 
 from ffmpeg_utils import video_encode_args, QUALITY, METADATA_SCRUB, finished_before_crash
 import gpu_decode
@@ -25,7 +26,15 @@ def _truncate_bytes(text, max_bytes):
     return encoded[:max_bytes].decode("utf-8", "ignore")
 
 FONT_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSerif/NotoSerif-Bold.ttf"
-FONT_DIR = "fonts"
+# The fonts ship in the repo's fonts/ folder, next to this module: never
+# relative to the working directory (a worker or script started elsewhere
+# would otherwise render every hook in PIL's bitmap font).
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+# SHA-256 of the NotoSerif-Bold.ttf that ships in fonts/. A download is used
+# only if it is that exact file.
+FONT_SHA256 = "3b2086a869bcded2aeb4416fc281ceec9d6ce3c06756cda19f8f763636204e7d"
+FONT_DOWNLOAD_TIMEOUT = 30
+FONT_MAX_BYTES = 8 * 1024 * 1024
 FONT_PATH = os.path.join(FONT_DIR, "NotoSerif-Bold.ttf")
 # Bundled (SIL OFL, see fonts/Montserrat-OFL.txt): the "pill" look's sans.
 PILL_FONT_PATH = os.path.join(FONT_DIR, "Montserrat-ExtraBold.ttf")
@@ -38,6 +47,7 @@ HOOK_FONTS = {
     "anton": (os.path.join(FONT_DIR, "Anton-Regular.ttf"), 0.08),
     "serif": (FONT_PATH, 0.05),
 }
+HOOK_SIZE_SCALE = {"S": 0.8, "M": 1.0, "L": 1.3}
 
 # Codepoint ranges NotoSerif has no glyphs for (would render as tofu boxes).
 _EMOJI_RE = re.compile(
@@ -185,22 +195,38 @@ def _break_long_word(draw, word, font, emoji_font, max_width):
     return pieces
 
 def download_font_if_needed():
-    """Downloads a serif font for the hook text if not present."""
-    if not os.path.exists(FONT_DIR):
-        os.makedirs(FONT_DIR)
-    if not os.path.exists(FONT_PATH):
-        print(f"⬇️ Downloading font from {FONT_URL}...")
-        try:
-            # Add user agent to avoid 403s slightly
-            req = urllib.request.Request(
-                FONT_URL, 
-                headers={'User-Agent': 'Mozilla/5.0'}
-            )
-            with urllib.request.urlopen(req) as response, open(FONT_PATH, 'wb') as out_file:
-                out_file.write(response.read())
-            print("✅ Font downloaded.")
-        except Exception as e:
-            print(f"❌ Failed to download font: {e}")
+    """Fetches the serif hook font only when the bundled copy is missing
+    (fonts/ ships it): with a timeout, and kept only if its SHA-256 matches
+    the bundled file's. Anything else is logged and the hook falls back to
+    PIL's default font (logged again where the font is loaded)."""
+    if os.path.exists(FONT_PATH):
+        return
+    print(f"⚠️ Bundled hook font missing at {FONT_PATH}; downloading it from {FONT_URL}")
+    temp = None
+    try:
+        os.makedirs(FONT_DIR, exist_ok=True)
+        req = urllib.request.Request(FONT_URL, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=FONT_DOWNLOAD_TIMEOUT) as response:
+            data = response.read(FONT_MAX_BYTES + 1)
+        if len(data) > FONT_MAX_BYTES:
+            raise ValueError(f"download larger than {FONT_MAX_BYTES} bytes")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != FONT_SHA256:
+            raise ValueError(f"SHA-256 {digest} does not match the bundled font's {FONT_SHA256}")
+        temp = f"{FONT_PATH}.{uuid.uuid4().hex}.part"
+        with open(temp, 'wb') as out_file:
+            out_file.write(data)
+        os.replace(temp, FONT_PATH)
+        temp = None
+        print("✅ Font downloaded and verified.")
+    except Exception as e:
+        print(f"❌ Failed to download the hook font: {type(e).__name__}: {e}")
+    finally:
+        if temp and os.path.exists(temp):
+            try:
+                os.remove(temp)
+            except OSError as e:
+                print(f"⚠️ Could not remove partial font download {temp}: {e}")
 
 # Hook visual styles. Each maps to box fill (RGBA, alpha 0 = no box), text
 # color, and an optional text outline (color, px) for box-less looks.
@@ -224,16 +250,18 @@ HOOK_STYLES = {
 }
 
 
-def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_image_path):
+def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_image_path,
+                *, outline=None, corner_radius=None):
     """One rounded box per line, stacked and centred (the "pill" style).
 
     Every box has the same height (from the font's own ascent/descent plus
     accents), so the stack reads as one block whatever the letters are.
     """
     lines = [ln for ln in lines if ln.strip()] or [" "]
-    pad_x = int(font_size * 0.48)
-    pad_y = int(font_size * 0.24)
-    radius = int(font_size * 0.36)
+    outline_padding = outline[1] + 2 if outline else 0
+    pad_x = max(int(font_size * 0.48), outline_padding)
+    pad_y = max(int(font_size * 0.24), outline_padding)
+    radius = int(font_size * 0.36) if corner_radius is None else corner_radius
     probe = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     top, bottom = probe.textbbox((0, 0), "ÁÉÍÓÚÑgjpqy", font=font)[1::2]
     line_h = (bottom - top) + 2 * pad_y
@@ -249,17 +277,17 @@ def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_
         y0 = 20 + i * line_h
         draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + line_h], radius=radius, fill=box_fill)
         _draw_mixed(img, draw, (x0 + pad_x, y0 + pad_y - top), ln, font, emoji_font,
-                    fill=text_fill, outline=None)
-    img.save(output_image_path)
+                    fill=text_fill, outline=outline)
+    img.save(output_image_path, format="PNG")
     return output_image_path, canvas_w, canvas_h
 
 
 def create_hook_image(text, target_width, output_image_path="hook_overlay.png", font_scale=1.0, style="pill",
-                      font=None):
+                      font=None, design=None):
     """
     Generates a hook overlay image using pixel-based wrapping.
     target_width: The max width the box should occupy (e.g. 85% of video)
-    style: one of HOOK_STYLES (pill/classic/dark/yellow/red/outline/outline_yellow)
+    style: a built-in hook style. Optional design fields override its artwork.
     """
     download_font_if_needed()
 
@@ -267,7 +295,6 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     box_fill = look["box"]
     text_fill = look["text"]
     outline = look["outline"]
-    has_box = box_fill[3] > 0
     draw_shadow = look["shadow"]
     
     # Configuration
@@ -276,21 +303,38 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     line_spacing = 20 # Increased spacing
     cornerradius = 20
     shadow_offset = (5, 5) 
-    shadow_blur = 10
     
     # Font Size Calculation (approx 5% of width - tuned to match Noto Serif Bold metrics in browser)
     pills = bool(look.get("pills"))
+    if design:
+        pixels_per_unit = target_width / (1080 * 0.9) * font_scale
+        pills = design["shape"] == "pill"
+        alpha = 0 if design["shape"] == "none" else 255
+        box_fill = (*ImageColor.getrgb(design["background_color"]), alpha)
+        text_fill = ImageColor.getrgb(design["text_color"])
+        stroke = round(design["outline_width"] * pixels_per_unit)
+        outline = (ImageColor.getrgb(design["outline_color"]), stroke) if stroke else None
+        cornerradius = round(design["corner_radius"] * pixels_per_unit)
+        draw_shadow = False
+        if design["text_case"] == "uppercase":
+            text = text.upper()
+    has_box = box_fill[3] > 0
     # A chosen typeface (HOOK_FONTS key) wins; otherwise the style's own
     # (pill -> Montserrat, the rest -> Noto Serif, as they always rendered).
-    default_font = "montserrat" if look.get("font") == PILL_FONT_PATH else "serif"
+    default_font = "montserrat" if pills else "serif"
     font_path, size_factor = HOOK_FONTS.get(font or default_font, HOOK_FONTS[default_font])
     base_font_size = int(target_width * size_factor)
     font_size = int(base_font_size * font_scale)
+    if design:
+        outline_padding = outline[1] + 2 if outline else 0
+        padding_x = max(int(font_size * 0.48) if pills else padding_x, outline_padding)
+        padding_y = max(padding_y, outline_padding)
     
     try:
         font = ImageFont.truetype(font_path, font_size)
     except Exception as e:
-        print(f"⚠️ Warning: Could not load font {font_path}, using default. Error: {e}")
+        print(f"⚠️ Warning: Could not load hook font {font_path}; falling back to PIL's default "
+              f"bitmap font, so this hook will not look as designed. Error: {type(e).__name__}: {e}")
         font = ImageFont.load_default()
 
     # Emoji handling: render with an emoji-capable font if one exists,
@@ -307,6 +351,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     draw = ImageDraw.Draw(dummy_img)
 
     max_text_width = target_width - (2 * padding_x)
+    if design:
+        max_text_width = max(1, max_text_width - 40)
 
     # Handle manual newlines first
     paragraphs = text.split('\n')
@@ -348,7 +394,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
 
     if pills:
         return _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill,
-                           output_image_path)
+                           output_image_path, outline=outline,
+                           corner_radius=cornerradius if design else None)
 
     # Recalculate true width/height
     max_line_width = 0
@@ -426,12 +473,12 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
 
         current_y += line_h + line_spacing
         
-    img.save(output_image_path)
+    img.save(output_image_path, format="PNG")
     return output_image_path, canvas_w, canvas_h
 
 def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, style, font,
                 video_width, video_height, duration, ranges, has_captions, first_dims,
-                precomputed_faces=None):
+                face_aware=True, start=0.0, design=None, precomputed_faces=None):
     """position='auto': pick the height (and, only if every height covers a
     face, a smaller text) with hook_placement. Returns {"image": (path, w, h),
     "y_px", "y", "scale"}, or None to fall back to the legacy top spot (no
@@ -439,16 +486,24 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
     import hook_placement
     import layout_ranges as _layouts
 
-    window_end = float(duration) if duration else hook_placement.DEFAULT_WINDOW
+    window_end = start + (float(duration) if duration else hook_placement.DEFAULT_WINDOW)
     if ranges is None and video_path:
         ranges = _layouts.read(video_path)
     ranges = _layouts.normalise(ranges)
-    bands = hook_placement.caption_bands(ranges, 0.0, window_end, has_captions)
+    bands = hook_placement.caption_bands(ranges, start, window_end, has_captions)
     # A WIDE picture floats in blur: keep the hook in the blur when it fits,
     # and only fall back to the caption-only rule when it does not.
-    pictures = hook_placement.content_bands(ranges, 0.0, window_end)
-    frames = (precomputed_faces if precomputed_faces is not None
-              else hook_placement.detect_faces(video_path, 0.0, window_end))
+    pictures = hook_placement.content_bands(ranges, start, window_end)
+    # Faces: the caller's (the fused GPU render already projected them, so
+    # the clip is not decoded again), none when face_aware is off (a plan
+    # made before the clip exists), else read from the video. None (nothing
+    # readable) keeps the top spot below.
+    if precomputed_faces is not None:
+        frames = precomputed_faces
+    elif not face_aware:
+        frames = []
+    else:
+        frames = hook_placement.detect_faces(video_path, start, window_end)
     if frames is None:
         print("   ℹ️ Hook placement: no frames read, keeping the top spot.")
         return None
@@ -458,7 +513,8 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
     def measure(rel):
         if rel not in dims:
             _, w, h = create_hook_image(text, target_box_width, hook_filename,
-                                        font_scale=font_scale * rel, style=style, font=font)
+                                        font_scale=font_scale * rel, style=style, font=font,
+                                        design=design)
             dims[rel] = (w, h)
         w, h = dims[rel]
         return w / video_width, h / video_height
@@ -476,7 +532,8 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
         return None
     # The temp PNG holds the last size measured: render the chosen one again.
     _, w, h = create_hook_image(text, target_box_width, hook_filename,
-                                font_scale=font_scale * rel, style=style, font=font)
+                                font_scale=font_scale * rel, style=style, font=font,
+                                design=design)
     n_faces = sum(len(f) for f in frames)
     print(f"   🎯 Hook placement: y={y:.2f} scale={rel:g} face cover={cost:.2f} "
           f"({n_faces} faces in {len(frames)} frames, bands={bands})")
@@ -484,43 +541,144 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
             "y": round(y, 3), "scale": rel}
 
 
-def plan_hook_overlay(text, video_width, video_height, stem="clip", position="auto",
-                      font_scale=1.0, duration=5.0, style="pill", font=None,
-                      layout_ranges=None, has_captions=True, precomputed_faces=None):
-    """Build the hook PNG and compute `(x, y)` without touching an encoded clip.
+def seam_hook_y(ranges, video_height, box_h):
+    """Top of the hook on a streamer stack. The seam (composition.py records
+    it in the layout ranges) is over neither the face nor the action; when the
+    captions sit on it too, the hook goes just under them, over the top of the
+    game for its few seconds, never over the streamer's face."""
+    import layout_ranges as _layouts
+    seam = _layouts.seam_of(ranges or [], 0.0)
+    if seam is None:
+        seam = _layouts.STACK_SEAM_DEFAULT
+    caption_y = None
+    for r in _layouts.normalise(ranges or []):
+        if r["layout"] == "stack" and r["start"] <= 0.0 + 1e-6:
+            caption_y = r.get("caption_y", seam)
+    seam_px = int(video_height * seam)
+    if caption_y is not None and abs(caption_y - seam) < 0.02:
+        return min(int(video_height * 0.80) - box_h, seam_px + int(video_height * 0.045))
+    return max(int(video_height * 0.06), seam_px - box_h // 2)
 
-    Used by the fused GPU render+burn path so hook placement uses already-known
-    projected face boxes instead of decoding the reframed clip again. Caller
-    removes the returned `img_path` when done.
-    """
-    target_box_width = int(video_width * 0.9)
-    hook_filename = os.path.join(
-        tempfile.gettempdir(),
-        f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
-    img_path, box_w, box_h = create_hook_image(
-        text, target_box_width, hook_filename, font_scale=font_scale, style=style, font=font)
+
+def _positioned_image(video_path, text, image_path, width, height, *, position,
+                      font_scale, style, font, duration, layout_ranges,
+                      has_captions, face_aware, start=0.0, design=None,
+                      precomputed_faces=None):
+    target_width = int(width * 0.9)
+    _, box_w, box_h = create_hook_image(text, target_width, image_path,
+                                        font_scale=font_scale, style=style, font=font,
+                                        design=design)
     placed = None
     if position == "auto":
-        placed = _auto_place(None, text, target_box_width, hook_filename, font_scale,
-                             style, font, video_width, video_height, duration,
-                             layout_ranges, has_captions, (box_w, box_h),
-                             precomputed_faces=precomputed_faces)
+        placed = _auto_place(video_path, text, target_width, image_path, font_scale,
+                             style, font, width, height, duration, layout_ranges,
+                             has_captions, (box_w, box_h), face_aware, start=start,
+                             design=design, precomputed_faces=precomputed_faces)
         if placed:
-            img_path, box_w, box_h = placed["image"]
-    overlay_x = (video_width - box_w) // 2
+            _, box_w, box_h = placed["image"]
     if placed:
-        overlay_y = placed["y_px"]
+        y = placed["y_px"]
     elif position == "center":
-        overlay_y = (video_height - box_h) // 2
-    elif position == "bottom":
-        overlay_y = int(video_height * 0.70)
+        y = (height - box_h) // 2
+    elif position == "seam":
+        y = seam_hook_y(layout_ranges, height, box_h)
     else:
-        overlay_y = int(video_height * 0.20)
-    print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")
+        y = int(height * (0.70 if position == "bottom" else 0.20))
+    return (width - box_w) // 2, y, box_h, placed
+
+
+def plan_overlay(text, width, height, *, position="auto", font_scale=1.0, style="pill", font=None,
+                 duration=None, layout_ranges=None, has_captions=True, design=None):
+    """The hook image and where it goes on a ``width`` x ``height`` clip that
+    is not rendered yet: (image path, x, y, placement or None). The same
+    drawing and the same placement add_hook_to_video makes with
+    ``face_aware=False``, which reads nothing from the video (the layout
+    ranges say where the captions and the picture are). The caller deletes
+    the image."""
+    if layout_ranges is None:
+        raise ValueError("planning a hook without a video needs its layout ranges")
+    image = os.path.join(tempfile.gettempdir(), f"temp_hook_{uuid.uuid4().hex[:8]}_plan.png")
+    x, y, _box_h, placed = _positioned_image(
+        None, text, image, width, height, position=position, font_scale=font_scale, style=style,
+        font=font, duration=duration, layout_ranges=layout_ranges, has_captions=has_captions,
+        face_aware=False, design=design)
+    return image, x, y, placed
+
+
+def add_hook_and_cta_to_video(video_path, text, output_path, *, cta, position="auto",
+                              font_scale=1.0, duration=None, style="pill", font=None,
+                              layout_ranges=None, has_captions=True, face_aware=True,
+                              design=None):
+    """Burn a closing call to action and an optional opening hook in one encode."""
+    info = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height,duration:format=duration", "-of", "json", video_path,
+    ], timeout=30))
+    stream = info["streams"][0]
+    width, height = int(stream["width"]), int(stream["height"])
+    stream_duration = stream.get("duration")
+    if stream_duration in (None, "N/A") or float(stream_duration) <= 0:
+        stream_duration = info["format"]["duration"]
+    clip_duration = float(stream_duration)
+    cta_duration = float(cta["duration_seconds"])
+    if not (math.isfinite(clip_duration) and clip_duration > 0 and
+            math.isfinite(cta_duration) and cta_duration > 0):
+        raise ValueError("Invalid video or call-to-action duration")
+    cta_start = max(0.0, clip_duration - cta_duration)
+    hook_end = min(float(duration), cta_start) if duration is not None else cta_start
+
+    with tempfile.TemporaryDirectory(prefix="openshorts-text-") as temp_dir:
+        shared = dict(style=style, font=font, layout_ranges=layout_ranges,
+                      has_captions=has_captions, face_aware=face_aware, design=design)
+        cta_image = os.path.join(temp_dir, "cta.png")
+        x, y, _, _ = _positioned_image(
+            video_path, cta["text"], cta_image, width, height,
+            position=cta["position"], font_scale=HOOK_SIZE_SCALE[cta["size"]],
+            start=cta_start, duration=clip_duration - cta_start, **shared)
+        inputs = []
+        graph = "[0:v]"
+        if text and hook_end > 0:
+            hook_image = os.path.join(temp_dir, "hook.png")
+            hook_x, hook_y, _, _ = _positioned_image(
+                video_path, text, hook_image, width, height, position=position,
+                font_scale=font_scale, duration=hook_end, **shared)
+            inputs.extend(["-i", hook_image])
+            graph += f"[1:v]overlay={hook_x}:{hook_y}:enable='lt(t,{hook_end:.6f})'[intro];[intro]"
+
+        cta_input = 2 if inputs else 1
+        inputs.extend(["-i", cta_image])
+        graph += f"[{cta_input}:v]overlay={x}:{y}:enable='gte(t,{cta_start:.6f})'[text]"
+        cmd = ["ffmpeg", "-y", "-i", video_path, *inputs, "-filter_complex", graph,
+               "-map", "[text]", "-map", "0:a?", *_encode_tail(), output_path]
+        result = _run_encode(cmd, video_path, [output_path])
+        if result.returncode != 0 and not finished_before_crash(result, [output_path]):
+            raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
+
+
+def plan_hook_overlay(text, video_width, video_height, stem="clip", position="auto",
+                      font_scale=1.0, duration=5.0, style="pill", font=None,
+                      layout_ranges=None, has_captions=True, precomputed_faces=None,
+                      design=None):
+    """Build the hook PNG and compute where it goes without touching an
+    encoded clip, for the fused GPU render+burn path: placement uses the
+    face boxes it already projected (``precomputed_faces``) instead of
+    decoding the reframed clip again. Same drawing and placement as
+    plan_overlay / add_hook_to_video (one code path: _positioned_image).
+    Returns {"img_path", "x", "y", "y_frac", "scale", "height"}; the caller
+    removes ``img_path``."""
+    image = os.path.join(
+        tempfile.gettempdir(),
+        f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
+    x, y, box_h, placed = _positioned_image(
+        None, text, image, video_width, video_height, position=position,
+        font_scale=font_scale, style=style, font=font, duration=duration,
+        layout_ranges=layout_ranges, has_captions=has_captions, face_aware=True,
+        design=design, precomputed_faces=precomputed_faces)
+    print(f"🎬 Overlaying hook: '{text}' at {x},{y}")
     return {
-        "img_path": img_path,
-        "x": overlay_x,
-        "y": overlay_y,
+        "img_path": image,
+        "x": x,
+        "y": y,
         "y_frac": placed["y"] if placed else None,
         "scale": placed["scale"] if placed else 1.0,
         "height": round(box_h / video_height, 3),
@@ -529,10 +687,11 @@ def plan_hook_overlay(text, video_width, video_height, stem="clip", position="au
 
 def add_hook_to_video(video_path, text, output_path, position="top", font_scale=1.0, duration=None, style="pill",
                       also=None, font=None, layout_ranges=None, has_captions=True,
-                      mark=None, clean=True):
+                      mark=None, face_aware=True, design=None, clean=True):
     """
     Overlays text hook onto video.
-    position: 'top', 'center', 'bottom', or 'auto' (hook_placement: off the
+    position: 'top', 'center', 'bottom', 'seam' (the streamer stack's
+    facecam/gameplay seam), or 'auto' (hook_placement: off the
       faces in the hook's window and off the caption bands; what the job
       pipeline and an editor left on "auto" use). An explicit top/center/
       bottom is drawn exactly where it always was.
@@ -571,10 +730,6 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
         video_width = 1080
         video_height = 1920
         
-    # 2. Generate Image
-    # Box check: Don't let it be wider than 90% of screen
-    target_box_width = int(video_width * 0.9)
-    
     # Unique per invocation so parallel jobs can't overwrite each other's overlay.
     # The uuid alone guarantees that; the source name rides along only as a
     # debugging hint, so it is trimmed by BYTES (filesystems cap at 255 bytes,
@@ -589,31 +744,13 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
         f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
     
     try:
-        img_path, box_w, box_h = create_hook_image(text, target_box_width, hook_filename, font_scale=font_scale, style=style,
-                                                       font=font)
-        placed = None
-        if position == "auto":
-            placed = _auto_place(video_path, text, target_box_width, hook_filename, font_scale,
-                                 style, font, video_width, video_height, duration,
-                                 layout_ranges, has_captions, (box_w, box_h))
-            if placed:
-                img_path, box_w, box_h = placed["image"]
+        img_path = hook_filename
+        overlay_x, overlay_y, box_h, placed = _positioned_image(
+            video_path, text, img_path, video_width, video_height, position=position,
+            font_scale=font_scale, style=style, font=font, duration=duration,
+            layout_ranges=layout_ranges, has_captions=has_captions, face_aware=face_aware,
+            design=design)
 
-        # 3. Calculate Overlay Position
-        overlay_x = (video_width - box_w) // 2
-        
-        if placed:
-            overlay_y = placed["y_px"]
-        elif position == "center":
-            overlay_y = (video_height - box_h) // 2
-        elif position == "bottom":
-             # Bottom 20% mark (approx)
-             overlay_y = int(video_height * 0.70)
-        else:
-             # Top 20% mark
-             overlay_y = int(video_height * 0.20)
-        
-        # 4. FFmpeg Command
         print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")
         
         overlay = _overlay_graph(overlay_x, overlay_y, duration)

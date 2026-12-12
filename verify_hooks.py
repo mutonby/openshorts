@@ -1,5 +1,4 @@
 import os
-import shutil
 from hooks import create_hook_image
 
 def verify():

@@ -146,10 +146,10 @@ def mark_ai_generated(path, detail=""):
         return False
 
 
-def audio_encode_args():
+def audio_encode_args(*, normalize=True):
     """AAC encode args for a delivered clip, with loudness normalisation."""
     args = ["-c:a", "aac"]
-    if os.environ.get("AUDIO_NORMALIZE", "1").strip() != "0":
+    if normalize and os.environ.get("AUDIO_NORMALIZE", "1").strip() != "0":
         args = ["-af", LOUDNORM_FILTER] + args
     return args
 
@@ -250,15 +250,6 @@ def nvenc_available():
     return _nvenc_ok
 
 
-def reset_encoder_cache():
-    """Test hook: forget the cached probe result."""
-    global _nvenc_ok, _nvenc_reprobe_at, _announced
-    with _probe_lock:
-        _nvenc_ok = None
-        _nvenc_reprobe_at = None
-        _announced = False
-
-
 def video_encode_args(tier=QUALITY):
     """Return the codec/quality args for one encode, honoring FFMPEG_ENCODER."""
     global _announced
@@ -280,9 +271,11 @@ def video_encode_args(tier=QUALITY):
 
     if use_nvenc and tier == INTERMEDIATE:
         return _intermediate_nvenc_args()
-    if use_nvenc:
-        return list(_NVENC_ARGS[tier])
-    return _x264_with_preset(_X264_ARGS[tier])
+    args = list(_NVENC_ARGS[tier]) if use_nvenc else _x264_with_preset(_X264_ARGS[tier])
+    if tier != INTERMEDIATE and os.environ.get("CLIP_EXPORT_DETAIL") == "1":
+        quality_flag, value = ("-cq", "23") if use_nvenc else ("-crf", "16")
+        args[args.index(quality_flag) + 1] = value
+    return args
 
 
 # libx264 presets a deployment may pick with X264_PRESET (same CRF, less CPU
@@ -398,6 +391,7 @@ def escape_filter_value(value):
 # bytes of ftyp, or nothing at all. Anything a real cut produces is orders of
 # magnitude larger, so this only ever catches a failed encode.
 MIN_CUT_BYTES = 1024
+CUT_TIMEOUT_SECONDS = 1800
 
 # Retries of a failed cut, on the SAME encoder, and how long to wait before
 # each one. Deliberately not a fallback to libx264: the clip has to come out
@@ -562,8 +556,14 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
                        clip_temp_path]
 
     def _run_one(cmd):
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True, errors="replace")
+        # Bounded like every other encode: a wedged NVDEC/NVENC session must
+        # end as a failed attempt (the CPU retry follows), never hang the job
+        # with its slot and reservation held.
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", timeout=CUT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return False, f"timed out after {CUT_TIMEOUT_SECONDS}s"
         # ffmpeg has been seen exiting 0 having written nothing, so the file
         # itself is the verdict, not just the return code.
         size = os.path.getsize(clip_temp_path) if os.path.exists(clip_temp_path) else 0

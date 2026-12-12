@@ -16,9 +16,8 @@ there are fronts, and only the rest reaches the engine:
 * /api/status of a job still waiting or running comes from the snapshot the
   engine publishes (``app.front_status_view``); without a usable one the
   poll goes to the engine like any other request.
-* Everything else is passed to the engine as it came, streamed both ways
-  (uploads and downloads never sit in memory here), headers untouched, so
-  the engine sees the same client address, scheme and host it always did.
+* Everything else is streamed to the engine. Uvicorn resolves trusted proxy
+  headers on ingress. Each front forwards the resolved address and scheme.
 """
 import os
 

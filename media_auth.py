@@ -126,6 +126,17 @@ def _digest(secret: str, message: str) -> str:
                     hashlib.sha256).hexdigest()[:32]
 
 
+def digests_match(given, expected: str) -> bool:
+    """Constant-time comparison of a signature from a request with ours.
+
+    ``hmac.compare_digest`` raises TypeError on a non-ASCII str, so a
+    ``sig=%C3%A9`` was a 500: compare UTF-8 bytes, and anything that is not
+    text is simply no match (E-11)."""
+    if not isinstance(given, str) or not isinstance(expected, str):
+        return False
+    return hmac.compare_digest(given.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
+
+
 # --- path capability -------------------------------------------------------
 
 def path_signature(rel_path: str, exp: int, secret: str) -> str:
@@ -178,7 +189,7 @@ def verify_path_signature(rel_path: str, exp, sig: str, secret: str) -> bool:
         expected = path_signature(rel_path, exp_i, secret)
     except MediaPathError:
         return False
-    return hmac.compare_digest(sig, expected)
+    return digests_match(sig, expected)
 
 
 # --- per-user token --------------------------------------------------------
@@ -192,7 +203,7 @@ def mint_user_token(user_id, secret: str, ttl: Optional[int] = None) -> str:
 
 def verify_user_token(token: str, secret: str) -> Optional[str]:
     """Return the user id a media token proves, or None if it proves nothing."""
-    if not secret or not token or token.count(".") != 2:
+    if not secret or not isinstance(token, str) or not token or token.count(".") != 2:
         return None
     uid, exp_s, sig = token.split(".")
     try:
@@ -201,7 +212,7 @@ def verify_user_token(token: str, secret: str) -> Optional[str]:
         return None
     if exp <= int(time.time()):
         return None
-    if not hmac.compare_digest(sig, _digest(secret, f"mediatoken:{uid}:{exp}")):
+    if not digests_match(sig, _digest(secret, f"mediatoken:{uid}:{exp}")):
         return None
     return uid
 

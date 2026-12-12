@@ -118,6 +118,12 @@ function render(data) {
   clips.forEach(function (clip) {
     var card = document.createElement('div');
     card.className = 'card';
+    // Only a web link is played or opened: a javascript: or data: URL from
+    // a forged message must never become a clickable link here.
+    if (clip.video_url && !safeHttpUrl(clip.video_url)) {
+      console.warn('Clip link ignored: not an http(s) URL');
+      clip = Object.assign({}, clip, {video_url: null});
+    }
     if (clip.video_url) {
       var v = document.createElement('video');
       v.src = clip.video_url;
@@ -187,8 +193,20 @@ function fromOpenai() {
   return false;
 }
 
+function safeHttpUrl(value) {
+  try {
+    var u = new URL(String(value), location.href);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch (e) {
+    return false;
+  }
+}
+
 // Data path 3: MCP Apps / mcp-ui hosts push render data after we report ready.
+// Only the host that embeds this picker may: any other window (a popup, a
+// frame it opened) could otherwise paint its own clips and links here.
 window.addEventListener('message', function (ev) {
+  if (ev.source !== window.parent) return;
   var m = ev.data || {};
   var d = (m.payload && (m.payload.renderData || m.payload.toolOutput ||
            m.payload.structuredContent)) ||

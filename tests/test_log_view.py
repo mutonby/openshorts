@@ -1,4 +1,4 @@
-from log_view import friendly_log_line, friendly_logs
+from log_view import friendly_logs
 
 # Raw lines captured from a real production job.
 RAW_JOB = [
@@ -41,16 +41,16 @@ def test_no_paths_ever_leak():
 
 
 def test_technical_lines_are_hidden():
-    assert friendly_log_line("🎙️ [ASR] parakeet ok: lang=es segments=43") is None
-    assert friendly_log_line("🎞️ [Encoder] video encoder: h264_nvenc") is None
-    assert friendly_log_line("🧠 Step 2: Preparing Active Tracking...") is None
-    assert friendly_log_line("yt-dlp downloading format 137") is None
+    assert friendly_logs(["🎙️ [ASR] parakeet ok: lang=es segments=43"]) == []
+    assert friendly_logs(["🎞️ [Encoder] video encoder: h264_nvenc"]) == []
+    assert friendly_logs(["🧠 Step 2: Preparing Active Tracking..."]) == []
+    assert friendly_logs(["yt-dlp downloading format 137"]) == []
 
 
 def test_errors_kept_without_paths():
-    assert friendly_log_line("Process failed with exit code 1") == \
+    assert friendly_logs(["Process failed with exit code 1"])[0] == \
         "Process failed with exit code 1"
-    out = friendly_log_line("❌ Could not read output/abc/clip.mp4")
+    out = friendly_logs(["❌ Could not read output/abc/clip.mp4"])[0]
     assert out is not None and "output/" not in out
 
 

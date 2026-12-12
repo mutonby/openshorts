@@ -16,6 +16,8 @@ def sent(monkeypatch):
     """Capture payloads instead of POSTing; pretend OpenPanel is configured."""
     box = []
     monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid")
+    # No built-in default host any more (E-06): the endpoint comes from env.
+    monkeypatch.setenv("OPENPANEL_API_URL", "https://analytics.example")
     monkeypatch.setenv("OPENPANEL_CLIENT_SECRET", "sec")
 
     class _Loop:

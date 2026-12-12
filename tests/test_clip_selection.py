@@ -10,7 +10,6 @@ from clip_selection import (
     score_batches,
     shortlist_target,
     snap_clip_to_words,
-    compact_words,
     lookup_model_prices,
     trim_to_best,
     vision_segments,
@@ -102,12 +101,6 @@ class TestPricing:
     def test_unknown_model_returns_none(self):
         assert lookup_model_prices("gpt-9-mega") is None
         assert lookup_model_prices(None) is None
-
-
-class TestCompactWords:
-    def test_rounds_timestamps(self):
-        words = [{"w": " hi", "s": 17.240000000000002, "e": 17.899999999999999}]
-        assert compact_words(words) == [{"w": " hi", "s": 17.24, "e": 17.9}]
 
 
 class TestClipCountTargets:
@@ -364,6 +357,10 @@ def test_a_pinned_count_is_never_added_to(unpinned):
     assert length_floor(5 * 3600) == 0
     assert shortlist_target(5 * 3600) == 10
     assert detail_plan(_windows(10))[2:] == (2, 2)
+    # A shortlist long enough to split into several detail groups (a
+    # SponsorBlock or viewer-clip promotion on a long source) keeps it too.
+    groups, _, low, high = detail_plan(_windows(24))
+    assert len(groups) > 1 and (low, high) == (2, 2)
 
 
 def test_the_length_rule_can_be_switched_off_and_the_cap_moved(unpinned):

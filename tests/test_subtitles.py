@@ -1,5 +1,6 @@
 """Tests for subtitle word merging, SRT generation and style sanitizing."""
 import subprocess
+import pytest
 from subtitles import (
     merge_continuation_words,
     generate_srt,
@@ -70,6 +71,34 @@ class TestGenerateSrt:
         out = tmp_path / "subs.srt"
         words = [_w(" spaet", 50.0, 50.5)]
         assert generate_srt(self._transcript(words), 0, 10, str(out)) is False
+
+    def test_boundary_words_and_sync_offsets_stay_inside_the_clip(self, tmp_path, monkeypatch):
+        from subtitles import _collect_word_blocks
+        transcript = self._transcript([_w(" Left", 9.5, 10.4), _w(" Right", 10.8, 11.3)])
+        monkeypatch.setenv("CAPTION_OFFSET_SECONDS", "0")
+        out = tmp_path / "bounded.srt"
+        assert generate_srt(transcript, 10, 11, out, max_chars=5)
+        assert "00:00:00,000 --> 00:00:00,400" in out.read_text(encoding="utf-8-sig")
+        assert "00:00:00,800 --> 00:00:01,000" in out.read_text(encoding="utf-8-sig")
+        monkeypatch.setenv("CAPTION_OFFSET_SECONDS", "0.3")
+        blocks = _collect_word_blocks(transcript, 10, 11, 5, 2)
+        assert len(blocks) == 1 and blocks[0][0]["start"] == pytest.approx(0.3)
+        assert blocks[0][0]["end"] == pytest.approx(0.7)
+        monkeypatch.setenv("CAPTION_OFFSET_SECONDS", "-0.5")
+        blocks = _collect_word_blocks(transcript, 10, 11, 5, 2)
+        assert len(blocks) == 1 and blocks[0][0]["word"] == "Right"
+        assert blocks[0][0]["start"] == pytest.approx(0.3)
+        assert blocks[0][0]["end"] == pytest.approx(0.5)
+
+
+def test_webvtt_rounding_carries_into_minutes_and_hours(monkeypatch):
+    from subtitles import _format_vtt_time, clip_subtitle_text
+    assert _format_vtt_time(59.9996) == "00:01:00.000"
+    assert _format_vtt_time(3599.9996) == "01:00:00.000"
+    assert _format_vtt_time(-0.1) == "00:00:00.000"
+    monkeypatch.setenv("CAPTION_OFFSET_SECONDS", "0")
+    text = clip_subtitle_text({"segments": [{"words": [_w(" Last", 59.9996, 60.5)]}]}, 0, 61, fmt="vtt")
+    assert "00:01:00.000 --> 00:01:00.500" in text
 
 
 class TestStyleSanitizing:

@@ -114,7 +114,7 @@ class _Session:
     def begin(self):
         return self
 
-    async def get(self, model, key):
+    async def get(self, model, key, **_lock_options):
         return self.objs.get(str(key))
 
     async def execute(self, *a, **k):

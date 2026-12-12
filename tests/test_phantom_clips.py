@@ -11,10 +11,9 @@ the Project row, so the job could not even be restored), and the dashboard
 offered clips whose only existence was a title — "download all" then answered
 404 "No clip files found for this job".
 
-Reported as ticket #4711 (job 89d76bbc, 6-sep-2026): two titles, two viral
-scores, blank players, and 404 on download. Measured over the R2 archive on
-7-sep-2026: 195 of 1687 archived jobs held a metadata file and not one clip,
-across 184 users.
+Reported by a user: two titles, two viral scores, blank players, and 404 on
+download. A sizeable share of archived jobs held a metadata file and not one
+clip.
 """
 import os
 
@@ -37,6 +36,18 @@ def _write(job_dir, name, size=1024):
 class TestPhantomClips:
     """_clips_actually_rendered is the gate between 'promised' and 'delivered'."""
 
+    def test_saved_edit_wins_when_another_clip_is_repaired(self, tmp_path, monkeypatch):
+        job = "repair-existing-edit"
+        original = "MKG_clip_1.mp4"
+        edited = "edited_deadbeef_MKG_clip_1.mp4"
+        _write(str(tmp_path), original)
+        _write(str(tmp_path), edited)
+        monkeypatch.setitem(app.jobs, job, {"ready_files": {0: original}})
+        clip = {**_clip("saved"), "video_url": f"/videos/{job}/{edited}"}
+        kept, missing = app._clips_actually_rendered(job, str(tmp_path), "MKG", [clip])
+        assert missing == 0
+        assert kept[0]["video_url"].endswith("/" + edited)
+
     def test_drops_clips_whose_file_was_never_written(self, tmp_path):
         job_dir = str(tmp_path)
         _write(job_dir, "MKG_clip_1.mp4")  # only clip 1 rendered
@@ -48,7 +59,7 @@ class TestPhantomClips:
         assert kept[0]["video_url"] == "/videos/job-1/MKG_clip_1.mp4"
 
     def test_a_job_that_rendered_nothing_keeps_nothing(self, tmp_path):
-        """The ticket #4711 shape: metadata on disk, not a single mp4."""
+        """The reported shape: metadata on disk, not a single mp4."""
         kept, missing = app._clips_actually_rendered(
             "89d76bbc", str(tmp_path), "89d76bbc_MKG ep 3 draft 4_6",
             [_clip("This Car Design Detail Is Perfection"),

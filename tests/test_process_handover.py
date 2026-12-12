@@ -142,6 +142,9 @@ def test_url_wins_over_session_id(dirs, session, monkeypatch):
     import security_utils
     monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
     monkeypatch.setattr(app_module, "QUALITY_GATE_MIN_HEIGHT", 0)
+    # This is a handover contract test; URL safety has its own DNS fixtures.
+    import security_utils
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda value: value)
     monkeypatch.setattr(app_module, "MIN_SOURCE_SECONDS", 0)
     resp = _post_process({
         "thumbnail_session_id": "sess1",

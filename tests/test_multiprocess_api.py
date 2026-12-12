@@ -336,9 +336,14 @@ async def _call(front, method, path, **kw):
 
 
 def test_the_engine_gets_the_request_as_it_came():
+    # CI installs no server; the middleware is uvicorn's own.
+    pytest.importorskip("uvicorn")
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
     seen = []
     body = os.urandom(300_000)
-    r = asyncio.run(_call(_front(seen), "POST", "/api/process?x=1&y=%2F",
+    ingress = ProxyHeadersMiddleware(_front(seen), trusted_hosts="127.0.0.1")
+    r = asyncio.run(_call(ingress, "POST", "/api/process?x=1&y=%2F",
                           content=body, headers={"Authorization": "Bearer t",
                                                  "X-Forwarded-For": "203.0.113.9"}))
     assert r.status_code == 207 and r.json() == {"app": "engine", "len": len(body)}
@@ -354,9 +359,10 @@ def test_the_engine_gets_the_request_as_it_came():
 
 def test_a_direct_hit_still_names_the_client():
     seen = []
-    asyncio.run(_call(_front(seen), "GET", "/api/history"))
+    asyncio.run(_call(_front(seen), "GET", "/api/history",
+                      headers={"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Proto": "https"}))
     assert seen[-1]["app"] == "engine"
-    assert b"x-forwarded-for" in seen[-1]["headers"]
+    assert seen[-1]["headers"][b"x-forwarded-for"] == b"127.0.0.1"
     assert seen[-1]["headers"][b"x-forwarded-proto"] == b"http"
 
 

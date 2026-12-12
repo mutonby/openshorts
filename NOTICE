@@ -6,3 +6,10 @@ The OpenShorts core application is licensed under the MIT License (see LICENSE).
 EXCEPTION: All content that resides under the "cloud/" directory of this
 repository is licensed under the license defined in "cloud/LICENSE"
 (the OpenShorts Commercial License), not under the MIT License.
+
+Klipperz
+This repository is a modified version of OpenShorts
+(https://github.com/mutonby/openshorts). The changes outside "cloud/" are
+available under the same MIT License. "cloud/" stays under its own license.
+"OpenShorts" is the name of the original project; Klipperz is not affiliated
+with it or endorsed by it.

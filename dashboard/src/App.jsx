@@ -1,16 +1,31 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, Trash2, Radio } from 'lucide-react';
 import KeyInput from './components/KeyInput';
-import MediaInput from './components/MediaInput';
+import CreateClips from './components/CreateClips';
+import { BRAND, LOGO, UPSTREAM_URL } from './lib/brand';
+import { SelectionNote } from './components/ClipReport';
+import { canReplace } from './lib/autoClips';
+import { ORDERS, clipsCsv, clipsText, needsAttention, ordered } from './lib/clipSheet';
+import CandidateReview from './components/CandidateReview';
+import DiscoveryPreview, { EarlyPreviewCard } from './components/DiscoveryPreview';
 import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
+import ClipCollections from './components/ClipCollections';
 import ProcessingAnimation from './components/ProcessingAnimation';
-import { clipProgress, FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from './lib/clipProgress';
-// import Gallery from './components/Gallery';
+import { clipProgress, lastJobError, FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from './lib/clipProgress';
 import ThumbnailStudio from './components/ThumbnailStudio';
 import SaaShortsTab from './components/SaaShortsTab';
 import UGCGallery from './components/UGCGallery';
 import ScheduleWeekModal from './components/ScheduleWeekModal';
+import ContentCalendar from './components/ContentCalendar';
+import DesktopPublishingTab from './components/DesktopPublishingTab';
+import LocalProviderSetup from './components/LocalProviderSetup';
+import LocalRetentionSettings from './components/LocalRetentionSettings';
+import LocalAiUsage from './components/LocalAiUsage';
+import LocalCaptionVocabulary from './components/LocalCaptionVocabulary';
+import SelfHostedAutomationTab from './components/SelfHostedAutomationTab';
+import LocalMarketplaceTab from './components/LocalMarketplaceTab';
+import LocalGenerationTab from './components/LocalGenerationTab';
 import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
@@ -18,7 +33,6 @@ import TopUpModal from './components/TopUpModal';
 import BillingNotice from './components/BillingNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
-import StarBanner from './components/StarBanner';
 import PlanChoiceModal from './components/PlanChoiceModal';
 import ClipTutorial from './components/ClipTutorial';
 import OnboardingSurvey from './components/OnboardingSurvey';
@@ -27,6 +41,8 @@ import LoginModal from './components/LoginModal';
 import TrialGate from './components/TrialGate';
 import AdvancedBanner from './components/AdvancedBanner';
 import HistoryTab from './components/HistoryTab';
+import LiveReplaysTab from './components/LiveReplaysTab';
+import DeleteProjectDialog from './components/DeleteProjectDialog';
 import AutopilotTab from './components/AutopilotTab';
 import ProfileMenu from './components/ProfileMenu';
 import Modal from './components/ui/Modal';
@@ -36,10 +52,17 @@ import { SOCIAL_PLATFORMS } from './lib/socialPlatforms';
 import { track } from './lib/analytics';
 import { readConnectReturn, stripConnectReturn } from './lib/connectReturn';
 import { rememberTabAfterLogin } from './lib/tabAfterLogin';
-import { JobPollError, pollFailureAction } from './lib/jobPoll';
+import { JOB_POLL_TIMEOUT, JobPollError, pollFailureAction, waitForPoll } from './lib/jobPoll';
+import { captionStylePayload } from './lib/captionStyle';
+import { createProjectEdits, mergeProjectEdits } from './lib/projectEdits';
+import { plainError, plainServerText } from './lib/errors';
+import { createSubmissionTracker, plainJobId } from './lib/submissions';
+import { bulkCaptionInput } from './lib/bulkCaptions';
+import { useFocusTrap } from './lib/focusTrap';
 
-// Enhanced "Encryption" using XOR + Base64 with a Salt
-// This is better than plain Base64 but still client-side.
+// Obfuscation, NOT encryption: XOR with a key compiled into the public bundle,
+// then Base64. It only keeps the keys from being readable at a glance in
+// localStorage; anything that can run script on this origin can reverse it.
 const SECRET_KEY = import.meta.env.VITE_ENCRYPTION_KEY || "OpenShorts-Static-Salt-Change-Me";
 const ENCRYPTION_PREFIX = "ENC:";
 
@@ -265,30 +288,43 @@ const SESSION_KEY = 'openshorts_session';
 // answers {"detail": "..."} or {"detail": {"message": ...}}. Showing the raw
 // JSON (or a generic "failed") hid actionable reasons such as "this video is
 // only 30s long", and new users in the tutorial saw only "That run failed".
-const readableError = (raw) => {
-  const text = String(raw || '').trim();
-  try {
-    const body = JSON.parse(text);
-    const d = body?.detail ?? body;
-    if (typeof d === 'string' && d) return d.slice(0, 300);
-    if (d && typeof d.message === 'string') return d.message.slice(0, 300);
-  } catch (_) { /* not JSON */ }
-  return text.replace(/^Error:\s*/, '').slice(0, 300) || 'Something went wrong.';
-};
+// A failed job's Python exception is put in plain words without server
+// paths (lib/errors.plainServerText).
+const readableError = (raw) => plainServerText(raw, 'Something went wrong.');
 // Matches the self-host JOB_RETENTION_SECONDS default. A restore whose job was
 // already purged server-side (Cloud keeps it 1 h) gets a 404 from the status
 // poll, which clears the saved session (see lib/jobPoll.js).
 const SESSION_MAX_AGE = 86400000; // 24 hours
 
-const pollJob = async (jobId) => {
-  const res = await apiFetch(`/api/status/${jobId}`);
+const pollJob = async (jobId, options = {}) => {
+  const timeout = AbortSignal.timeout(JOB_POLL_TIMEOUT);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const res = await apiFetch(`/api/status/${jobId}`, { ...options, signal });
   if (!res.ok) throw new JobPollError(res.status);
   return res.json();
 };
 
+function clipIndexAt(clip, position) {
+  return Number.isInteger(clip.clip_index) ? clip.clip_index : position;
+}
+
+/** A state updater that keeps the current value when ``next`` has the same
+ * content, so polling the same job state does not re-render its subtree. */
+function keepIfSame(next) {
+  return (prev) => {
+    if (prev === next || prev == null || next == null) return next;
+    try {
+      return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+    } catch {
+      return next;
+    }
+  };
+}
+
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
   const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const sessionKey = billingEnabled ? `${SESSION_KEY}:${me?.user?.id || 'signed-out'}` : SESSION_KEY;
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -305,6 +341,7 @@ function App() {
   const [firstVideoJob, setFirstVideoJob] = useState(false);
   // {position, ahead, eta_seconds} while the job waits in line, else null.
   const [queueInfo, setQueueInfo] = useState(null);
+  const [jobReconnecting, setJobReconnecting] = useState(false);
   // A free video far back in a saturated queue: the server says later
   // arrivals can still pass it (eta_is_minimum) and its minimum wait is long.
   // The first seconds of a new video are never this (it enters at the front
@@ -348,7 +385,28 @@ function App() {
     return '';
   });
 
+  const [uploadPostKeyCommitted, setUploadPostKeyCommitted] = useState(uploadPostKey);
   const [uploadUserId, setUploadUserId] = useState(() => localStorage.getItem('uploadUserId') || '');
+  const [localProviders, setLocalProviders] = useState({ items: [], loading: true, error: '' });
+  const [localRetention, setLocalRetention] = useState(null);
+  const [localGenerationEditor, setLocalGenerationEditor] = useState('local');
+  const localMode = !authLoading && !billingEnabled;
+  const retentionSeconds = localMode && localRetention
+    ? (localRetention.keep_projects ? 0 : localRetention.retention_days * 86400)
+    : jobRetentionSeconds;
+  const uploadPostProvider = localProviders.items.find((provider) => provider.id === 'upload_post');
+  const localUploadPostConfigured = localMode && Boolean(
+    uploadPostProvider?.fields?.find((field) => field.name === 'api_key')?.configured,
+  );
+  const localPostizConfigured = localMode && Boolean(
+    localProviders.items.find((provider) => provider.id === 'postiz')?.configured,
+  );
+  const localUploadProfile = uploadPostProvider?.fields?.find((field) => field.name === 'profile')?.value;
+  // An ElevenLabs key saved under Settings → Server providers: /api/translate
+  // uses it when the browser sends none (self-host only).
+  const localElevenLabsConfigured = localMode && Boolean(
+    localProviders.items.find((provider) => provider.id === 'elevenlabs')?.configured,
+  );
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
   // Post-generation social nudge: shown at the results peak until the user
   // either connects a network or dismisses it. Only 2.7% of cloud users who
@@ -369,27 +427,59 @@ function App() {
   const [jobId, setJobId] = useState(null);
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
   const [results, setResults] = useState(null);
+  const [transcriptIndexJob, setTranscriptIndexJob] = useState(null);
+  const [firstPreview, setFirstPreview] = useState(null);
+  const [openDiscoveryPreview, setOpenDiscoveryPreview] = useState(null);
+  const discoveryPreview = firstPreview?.jobId === jobId ? firstPreview : null;
+  const [firstExportLink, setFirstExportLink] = useState(null);
+  const [firstExportStatus, setFirstExportStatus] = useState(null);
+  const exportLink = firstExportLink?.parentId === jobId ? firstExportLink : null;
+  const earlyExport = exportLink && (firstExportStatus?.link === exportLink ? firstExportStatus : { status: 'queued' });
+  const syncFirstPreview = useCallback((data, id) => {
+    setFirstPreview(keepIfSame(data.first_preview ? { ...data.first_preview, jobId: id } : null));
+    if (data.first_export_id) {
+      setFirstExportLink((link) => link?.parentId === id && link.exportId === data.first_export_id
+        ? link : { parentId: id, exportId: data.first_export_id });
+    }
+  }, []);
+  const [canPauseDiscovery, setCanPauseDiscovery] = useState(false);
+  const [discoveryAction, setDiscoveryAction] = useState('');
+  const [discoveryActionError, setDiscoveryActionError] = useState('');
+  const [repairingClip, setRepairingClip] = useState(null);
+  const [repairError, setRepairError] = useState('');
+  const [replaceError, setReplaceError] = useState('');
+  // A submission answered after the user opened another project (or started
+  // over): its job runs on, offered here instead of taking the screen over.
+  // { jobId } when it started, { error } when it could not.
+  const [backgroundJob, setBackgroundJob] = useState(null);
+  const submissions = useRef(null);
+  if (!submissions.current) submissions.current = createSubmissionTracker();
   // Best clips first. The backend hands them back in transcript order, which
   // buries the strongest one wherever it happens to fall in the video — and
   // the first card is the one people actually watch and publish.
   //
-  // The ORIGINAL array position travels with each clip and is what gets passed
-  // down as `index`: it is the clip's identity everywhere else (clip_index on
-  // /api/subtitle, /api/edit and publishing, the clip-N.mp4 download name, the
-  // saved per-clip project state). Sorting the array itself would silently
-  // repoint all of that at the wrong clip.
+  // The clip_index in project metadata survives missing renders and sorting.
+  // Older results use the clip's original array position.
   const rankedClips = useMemo(() => {
     const clips = results?.clips;
     if (!Array.isArray(clips)) return [];
     return clips
-      .map((clip, index) => ({ clip, index }))
+      .map((clip, index) => ({ clip, index: clipIndexAt(clip, index) }))
       .sort((a, b) => {
+        if (a.clip?.assessment && b.clip?.assessment) return 0;
         const sa = Number.isFinite(a.clip?.predicted_score) ? a.clip.predicted_score : -1;
         const sb = Number.isFinite(b.clip?.predicted_score) ? b.clip.predicted_score : -1;
         // Ties (and clips with no score at all) keep transcript order.
         return sb - sa || a.index - b.index;
       });
   }, [results]);
+  const [clipOrder, setClipOrder] = useState('best');
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  const attentionCount = useMemo(() => rankedClips.filter(({ clip }) => needsAttention(clip)).length, [rankedClips]);
+  const shownClips = useMemo(() => {
+    const list = ordered(rankedClips, clipOrder);
+    return attentionOnly ? list.filter(({ clip }) => needsAttention(clip)) : list;
+  }, [rankedClips, clipOrder, attentionOnly]);
   // Bulk subtitles: apply one style to every clip of the job (triggered from
   // within a clip's subtitle modal via "apply to all").
   const [bulkSub, setBulkSub] = useState({ running: false, current: 0, total: 0, errors: 0 });
@@ -403,6 +493,7 @@ function App() {
   // results panel can say "3/5" instead of an open-ended wait.
   const progress = useMemo(() => clipProgress(logs), [logs]);
   const clipsMaking = status === 'processing' && progress.total > 0;
+  const indexingTranscript = status === 'processing' && jobId && transcriptIndexJob === jobId;
   // Collapsed on phones: the log tail is the least useful thing on a 360px
   // screen and it was pushing the actual clips a full scroll down.
   const [logsVisible, setLogsVisible] = useState(() => {
@@ -420,12 +511,17 @@ function App() {
   const [noSource, setNoSource] = useState(false);
 
   const [sessionRecovered, setSessionRecovered] = useState(false);
+  const restoredCompletion = useRef(null);
   // The job a restored session was polling is no longer on the server.
   const [jobGone, setJobGone] = useState(false);
   const [showScheduleWeek, setShowScheduleWeek] = useState(false);
+  const [showContentCalendar, setShowContentCalendar] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   // Clip editor overlay: index of the clip being edited, or null.
   const [editingClip, setEditingClip] = useState(null);
   const [reframingClip, setReframingClip] = useState(null);
+  const editingClipData = results?.clips?.find((clip, position) => clipIndexAt(clip, position) === editingClip);
+  const reframingClipData = results?.clips?.find((clip, position) => clipIndexAt(clip, position) === reframingClip);
 
   // Silent-success "saved" states for the settings key inputs (design.md: no alert popups)
   const [elevenLabsSaved, setElevenLabsSaved] = useState(false);
@@ -448,35 +544,40 @@ function App() {
     setIsSyncedPlaying(false);
   };
 
-  // --- Project persistence (paid mode) ---
-  // Debounced sync of each clip's browser-only edit state (Remotion layers +
-  // current server file) to the backend, so a reopened project resumes intact.
-  const clipStateSync = useRef({ jobId: null, pending: {}, files: {}, timer: null });
+  const [projectSaveErrors, setProjectSaveErrors] = useState({});
+  const editedFiles = useRef({ jobId: null, files: {} });
+  const projectEdits = useMemo(() => createProjectEdits({
+    storage: localStorage,
+    storageKey: `${sessionKey}:pending-edits:`,
+    save: (id, clips, signal) => apiJson(`/api/projects/${encodeURIComponent(id)}/state`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clips }), signal,
+    }),
+    onError: (id, error) => setProjectSaveErrors((previous) => {
+      if (error) return { ...previous, [id]: error };
+      if (!previous[id]) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    }),
+  }), [sessionKey]);
   // Read by in-flight async chases to notice that the user moved on to another job.
   const jobIdRef = useRef(jobId);
   useEffect(() => { jobIdRef.current = jobId; }, [jobId]);
-
-  const flushClipState = () => {
-    const s = clipStateSync.current;
-    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-    const entries = Object.entries(s.pending);
-    if (!s.jobId || entries.length === 0) return;
-    const clips = entries.map(([i, v]) => ({
-      index: Number(i),
-      active_layers: v.activeLayers,
-      server_file: v.serverVideoFile,
-    }));
-    s.pending = {};
-    apiFetch(`/api/projects/${s.jobId}/state`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clips }),
-    }).catch(() => {});
-  };
+  useEffect(() => {
+    if (authLoading || (!localMode && !isManaged)) return undefined;
+    projectEdits.resume();
+    const retry = () => {
+      const current = jobIdRef.current;
+      if (current) { projectEdits.load(current); void projectEdits.flush(current, true); }
+    };
+    retry();
+    window.addEventListener('online', retry);
+    return () => { window.removeEventListener('online', retry); projectEdits.pause(); };
+  }, [authLoading, localMode, isManaged, projectEdits]);
 
   // One /api/history read, reduced to this job's clips.
   const fetchDurableMap = async () => {
-    const d = await apiJson('/api/history');
+    const d = await apiJson(`/api/history?job_id=${encodeURIComponent(jobId)}`);
     const map = {};
     for (const v of (d.videos || [])) {
       if (v.job_id === jobId && v.clip_index != null) map[v.clip_index] = { url: v.view_url, filename: v.filename };
@@ -552,11 +653,12 @@ function App() {
         await new Promise((r) => setTimeout(r, delay));
         if (cancelled || jobIdRef.current !== jobId) return;
         let data;
-        try { data = await pollJob(jobId); } catch { continue; }
+        try { data = await pollJob(jobId); } catch (e) { console.error('Clean-twin chase: status read failed, retrying', e); continue; }
         if (cancelled || jobIdRef.current !== jobId) return;
         if (data?.result) setResults(data.result);
         if (!(data?.result?.clips || []).some(isMarked)) {
-          fetchDurableMap().then((m) => { if (!cancelled) setDurableClips(m); }).catch(() => {});
+          fetchDurableMap().then((m) => { if (!cancelled) setDurableClips(m); })
+            .catch((e) => console.error('Clean-twin chase: archived clip list read failed', e));
           return;
         }
       }
@@ -571,7 +673,7 @@ function App() {
       await new Promise((r) => setTimeout(r, delay));
       if (jobIdRef.current !== forJob) return;
       let map;
-      try { map = await fetchDurableMap(); } catch { return; }
+      try { map = await fetchDurableMap(); } catch (e) { console.error('Archived clip lookup after an edit failed', e); return; }
       // A new job started mid-chase: this map describes the old one, so dropping
       // it here keeps it from overwriting the new job's URLs.
       if (jobIdRef.current !== forJob) return;
@@ -580,39 +682,73 @@ function App() {
     }
   };
 
+  // The server file each card holds now (a hook, dub or auto-edit makes a
+  // newer one than results' video_url): "apply to all" captions from it.
+  const reportedClipFiles = useRef({ jobId: null, files: {} });
+  // Mounted cards caption themselves for "apply to all" (ResultCard
+  // captionOnServer), keeping their own file and browser layers.
+  const bulkCaptioners = useRef(new Map());
+  const registerBulkCaption = useCallback((index, caption, previous) => {
+    if (caption) bulkCaptioners.current.set(index, caption);
+    else if (bulkCaptioners.current.get(index) === previous) bulkCaptioners.current.delete(index);
+  }, []);
+
   const handleClipStateChange = (index, state) => {
-    if (!isManaged || !jobId) return;
-    const s = clipStateSync.current;
-    if (s.jobId !== jobId) { s.pending = {}; s.files = {}; s.jobId = jobId; }
-    s.pending[index] = state;
+    if (jobId && typeof state?.serverVideoFile === 'string' && state.serverVideoFile) {
+      if (reportedClipFiles.current.jobId !== jobId) reportedClipFiles.current = { jobId, files: {} };
+      reportedClipFiles.current.files[index] = state.serverVideoFile;
+    }
+    const restored = restoredCompletion.current;
+    if (restored?.jobId === jobId) {
+      // Cards normalize their saved layers on mount (a baked end card clears
+      // them). Compare later reports with that baseline, not the saved objects.
+      const mounted = restored.cardStates || (restored.cardStates = Object.create(null));
+      const value = JSON.stringify([state.serverVideoFile,
+        ...['subtitles', 'hook', 'effects'].map((layer) => state.activeLayers?.[layer] ?? null)]);
+      if (!Object.hasOwn(mounted, index)) mounted[index] = value;
+      else if (mounted[index] !== value) restoredCompletion.current = null;
+    }
+    if ((!isManaged && !localMode) || !jobId) return;
+    const edit = { index, active_layers: state.activeLayers, server_file: state.serverVideoFile };
+    projectEdits.queue(jobId, edit);
+    setProjectState((previous) => mergeProjectEdits(previous, [edit]));
     // Cards report on mount too, so only an actual change of server file means an
     // edit just landed. The first report per clip is the mount, never a chase.
-    const files = s.files || (s.files = {});
+    if (editedFiles.current.jobId !== jobId) editedFiles.current = { jobId, files: {} };
+    const files = editedFiles.current.files;
     const file = state?.serverVideoFile;
     if (file && files[index] !== file) {
       const isMount = files[index] === undefined;
       files[index] = file;
-      if (!isMount) chaseDurableFile(index, file);
+      if (!isMount && isManaged) chaseDurableFile(index, file);
     }
-    if (s.timer) clearTimeout(s.timer);
-    s.timer = setTimeout(flushClipState, 2000);
   };
 
   // A recut replaced the clip's server file with a fresh render (burned layers
   // reset), so update the results, the reopened-project state and the synced
   // per-clip edit state, and let the ResultCard remount from the new file.
   const handleClipRerendered = (index, data) => {
+    // A recut keeps running after its editor closes: if another project is open
+    // by the time it answers, its file belongs to that other job, never to the
+    // clip with the same index here.
+    const forJob = /^\/videos\/([^/]+)\//.exec(data?.new_video_url || '')?.[1];
+    if (forJob && decodeURIComponent(forJob) !== jobIdRef.current) return;
     const newFile = (data.new_video_url || '').split('/').pop();
     setResults((prev) => {
-      if (!prev?.clips?.[index]) return prev;
+      const position = prev?.clips?.findIndex((clip, i) => clipIndexAt(clip, i) === index);
+      if (position == null || position < 0) return prev;
       const clips = prev.clips.slice();
-      clips[index] = {
-        ...clips[index],
+      clips[position] = {
+        ...clips[position],
         video_url: data.new_video_url,
         start: data.start,
         end: data.end,
-        recipe: data.recipe,
-        mode: data.mode ?? clips[index].mode,
+        ...(Object.hasOwn(data, 'recipe') ? { recipe: data.recipe } : {}),
+        mode: data.mode ?? clips[position].mode,
+        ...(Object.hasOwn(data, 'burned_hook') ? { auto_hook: data.burned_hook } : {}),
+        ...(Object.hasOwn(data, 'endcard') ? { endcard: data.endcard } : {}),
+        ...(Object.hasOwn(data, 'intro_id') ? { intro_id: data.intro_id, intro_duration: data.intro_duration } : {}),
+        ...(Object.hasOwn(data, 'export_duration') ? { export_duration: data.export_duration } : {}),
       };
       return { ...prev, clips };
     });
@@ -671,12 +807,20 @@ function App() {
   // Reopen an archived project from the History tab: the backend re-downloads
   // its files from R2 into the server's working dir and returns the full state.
   const restoreProject = async (projectJobId) => {
+    // A submission still uploading must not take this project's screen over.
+    submissions.current.abandon();
+    if (jobId && jobId !== projectJobId) void projectEdits.flush(jobId);
+    projectEdits.load(projectJobId);
+    await projectEdits.flush(projectJobId, true);
     const data = await apiJson(`/api/projects/${projectJobId}/restore`, { method: 'POST' });
-    flushClipState();
-    setProjectState(data.project_state || null);
+    setProjectState(mergeProjectEdits(data.project_state || null, projectEdits.pending(projectJobId)));
     setNoSource(true);
+    // Nothing of the job that was on screen before belongs to this one
+    // (a range start would shift every clip's source seek).
+    resetPerJobState();
     setJobId(data.job_id);
     setResults(data.result || null);
+    syncFirstPreview(data, data.job_id);
     setLogs(['♻️ Project restored from your library.']);
     setLogTimes([Date.now() / 1000]);
     setProcessingMedia(null);
@@ -697,50 +841,63 @@ function App() {
     const clips = results?.clips || [];
     const total = clips.length;
     if (!total) return;
+    const forJob = jobId;
     setBulkSub({ running: true, current: 0, total, errors: 0 });
     let errors = 0;
     for (let i = 0; i < total; i++) {
+      // Another project opened meanwhile: stop, and leave its screen alone.
+      if (jobIdRef.current !== forJob) {
+        setBulkSub({ running: false, current: i, total, errors });
+        return;
+      }
       setBulkSub({ running: true, current: i + 1, total, errors });
+      const clipIndex = clipIndexAt(clips[i], i);
       try {
-        const res = await apiFetch('/api/subtitle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            job_id: jobId,
-            clip_index: i,
-            position: options.position,
-            font_size: options.fontSize,
-            font_name: options.fontName,
-            font_color: options.fontColor,
-            border_color: options.borderColor,
-            border_width: options.borderWidth,
-            bg_color: options.bgColor,
-            bg_opacity: options.bgOpacity,
-            style: options.style || 'pill',
-            highlight_color: options.highlightColor || '#FFD700',
-            effect: options.effect || 'none',
-            base_opacity: options.baseOpacity ?? 1.0,
-            uppercase: options.uppercase || false,
-            reveal: options.reveal || false,
-            shadow: options.shadow || 0,
-            max_chars: options.maxChars ?? null,
-            max_duration: options.maxDuration ?? null,
-            // Chain from the clip's current server file (its video_url basename).
-            input_filename: (clips[i].video_url || '').split('/').pop(),
-          }),
-        });
-        if (!res.ok) errors++;
-      } catch {
+        const viaCard = bulkCaptioners.current.get(clipIndex);
+        if (viaCard) {
+          // The card captions from its own latest file and keeps its layers,
+          // exactly like its own subtitle action.
+          await viaCard(options);
+        } else {
+          const reported = reportedClipFiles.current.jobId === forJob ? reportedClipFiles.current.files : {};
+          const res = await apiFetch('/api/subtitle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              job_id: forJob,
+              clip_index: clipIndex,
+              ...captionStylePayload(options),
+              // Chain from the clip's latest server file (hook, dub, auto-edit
+              // included), not the one the results list was first given.
+              input_filename: bulkCaptionInput(clips[i], clipIndex, { reportedFiles: reported, projectClips: projectState?.clips }),
+            }),
+          });
+          if (!res.ok) {
+            errors++;
+            console.error(`Apply captions to all: clip ${clipIndex + 1} refused (${res.status})`);
+          }
+        }
+      } catch (e) {
         errors++;
+        console.error(`Apply captions to all: clip ${clipIndex + 1} failed`, e);
+        if (e instanceof QuotaError) {
+          // Out of minutes: the rest would fail the same way.
+          openQuotaWall(e, 'bulk_captions');
+          errors += total - i - 1;
+          break;
+        }
       }
     }
     setBulkSub({ running: false, current: total, total, errors });
     refreshMe();
     // Refresh results so each ResultCard picks up its new subtitled video_url.
     try {
-      const data = await pollJob(jobId);
-      if (data.result) setResults(data.result);
-    } catch { /* keep current results */ }
+      const data = await pollJob(forJob);
+      if (data.result && jobIdRef.current === forJob) setResults(data.result);
+    } catch (e) {
+      // The cards already show their new files; the list catches up on the next read.
+      console.error('Apply captions to all: could not refresh the results', e);
+    }
   };
 
   const handleDownloadAll = async () => {
@@ -748,58 +905,109 @@ function App() {
     setDownloadingAll(true);
     try {
       const res = await apiFetch(`/api/jobs/${jobId}/download-all`);
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(readableError(await res.text()));
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `openshorts_clips_${(jobId || '').slice(0, 8)}.zip`;
+      a.download = `klipperz_clips_${(jobId || '').slice(0, 8)}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     } catch (e) {
-      alert(`Download failed: ${e.message}`);
+      console.error('Download all clips failed', e);
+      alert(`Download failed: ${plainError(e, 'the server did not send the clips.')}`);
     } finally {
       setDownloadingAll(false);
     }
   };
 
+  // Titles and captions of every clip, in the order shown: a spreadsheet, or
+  // plain text to paste. Built here from the results; nothing is uploaded.
+  const handleExportText = (kind) => {
+    const entries = ordered(rankedClips, clipOrder);
+    const body = kind === 'csv' ? clipsCsv(entries) : clipsText(entries);
+    const blob = new Blob([kind === 'csv' ? '\uFEFF' + body : body], { type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `klipperz_captions_${(jobId || '').slice(0, 8)}.${kind}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   // Session Recovery: Restore on mount
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(SESSION_KEY);
+      // Older cloud sessions have no owner identity. Never restore those
+      // into another account on a shared browser.
+      if (billingEnabled) localStorage.removeItem(SESSION_KEY);
+      const saved = localStorage.getItem(sessionKey);
       if (!saved) return;
       const session = JSON.parse(saved);
       if (Date.now() - session.timestamp > SESSION_MAX_AGE) {
-        localStorage.removeItem(SESSION_KEY);
+        localStorage.removeItem(sessionKey);
         return;
       }
       if (session.jobId && session.status && session.status !== 'idle') {
+        const restoredStatus = ['review', 'paused'].includes(session.status) ? 'processing'
+          : session.status === 'completed' ? 'complete' : session.status;
+        const restoredResults = session.results || null;
+        if (restoredStatus === 'complete') {
+          restoredCompletion.current = { jobId: session.jobId, results: restoredResults };
+        }
         setJobId(session.jobId);
-        setResults(session.results || null);
+        setResults(restoredResults);
         // Restore the source preview. Older sessions (or uploads) saved no
         // media, so fall back to the backend-served source for this job —
         // except for reopened projects, whose source was never persisted.
         if (session.processingMedia) setProcessingMedia(session.processingMedia);
         else if (!session.noSource) setProcessingMedia({ type: 'server', payload: `/api/source/${session.jobId}` });
         if (session.noSource) setNoSource(true);
-        if (session.projectState) setProjectState(session.projectState);
+        const pendingEdits = projectEdits.pending(session.jobId);
+        setProjectState(mergeProjectEdits(session.projectState || null, pendingEdits));
+        if (pendingEdits.length) void projectEdits.flush(session.jobId);
         if (session.activeTab) setActiveTab(session.activeTab);
-        // If was processing, resume polling; if complete/error, just show results
-        setStatus(session.status === 'processing' ? 'processing' : session.status);
+        setStatus(restoredStatus);
         setSessionRecovered(true);
         setTimeout(() => setSessionRecovered(false), 5000);
       }
     } catch (e) {
-      localStorage.removeItem(SESSION_KEY);
+      console.error('The saved session could not be restored; it was cleared', e);
+      localStorage.removeItem(sessionKey);
     }
+    // The parent remounts this component when its authenticated owner changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Show the saved results immediately and check once for newer server edits.
+  useEffect(() => {
+    const restored = restoredCompletion.current;
+    if (!restored || restored.jobId !== jobId || status !== 'complete'
+        || authLoading || (billingEnabled && !isSignedIn)) return;
+    const controller = new AbortController();
+    pollJob(jobId, { signal: controller.signal, cache: 'no-store' }).then((data) => {
+      if (controller.signal.aborted || restoredCompletion.current !== restored) return;
+      if (data.status === 'completed' && Array.isArray(data.result?.clips)) {
+        setResults((current) => current === restored.results ? data.result : current);
+        syncFirstPreview(data, jobId);
+      }
+    }).catch((e) => {
+      // An expired server copy may still have playable clips in the library.
+      if (!controller.signal.aborted) console.error('Checking the restored job for newer edits failed', e);
+    }).finally(() => {
+      if (!controller.signal.aborted && restoredCompletion.current === restored) restoredCompletion.current = null;
+    });
+    return () => controller.abort();
+  }, [authLoading, billingEnabled, isSignedIn, jobId, status, syncFirstPreview]);
 
   // Session Recovery: Save state changes
   useEffect(() => {
     if (status === 'idle') {
-      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(sessionKey);
       return;
     }
     try {
@@ -819,46 +1027,65 @@ function App() {
         projectState,
         timestamp: Date.now()
       };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(sessionData));
+      localStorage.setItem(sessionKey, JSON.stringify(sessionData));
     } catch (e) {
-      // localStorage full or serialization error - ignore
+      // localStorage full or serialization error: the session is not saved,
+      // the screen itself is unaffected.
+      console.error('Saving the session for recovery failed', e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, status, results, activeTab, noSource, projectState]);
+  }, [jobId, status, results, activeTab, noSource, projectState, sessionKey]);
 
+  // A key cleared in Settings is removed from storage too: it used to stay
+  // there, come back on the next load and keep being sent. The keys are read
+  // from storage synchronously on the first render, so an empty value here is
+  // always the user's own choice.
   useEffect(() => {
-    // Encrypt Gemini Key too for consistency if desired, but user asked specifically about Social integration not saving well.
-    // For now keeping gemini plain for compatibility unless requested.
+    // Gemini stays plain for compatibility with existing installs.
     if (apiKey) localStorage.setItem('gemini_key', apiKey);
+    else localStorage.removeItem('gemini_key');
   }, [apiKey]);
 
   useEffect(() => {
-    if (uploadPostKey) {
-      localStorage.setItem('uploadPostKey_v3', encrypt(uploadPostKey));
-    }
+    if (uploadPostKey) localStorage.setItem('uploadPostKey_v3', encrypt(uploadPostKey));
+    else localStorage.removeItem('uploadPostKey_v3');
     if (uploadUserId) {
       localStorage.setItem('uploadUserId', uploadUserId);
     }
   }, [uploadPostKey, uploadUserId]);
 
   useEffect(() => {
-    if (elevenLabsKey) {
-      localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
-    }
+    if (elevenLabsKey) localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
+    else localStorage.removeItem('elevenLabsKey_v1');
   }, [elevenLabsKey]);
 
   useEffect(() => {
-    if (falKey) {
-      localStorage.setItem('falKey_v1', encrypt(falKey));
-    }
+    if (falKey) localStorage.setItem('falKey_v1', encrypt(falKey));
+    else localStorage.removeItem('falKey_v1');
   }, [falKey]);
 
+  const refreshLocalProviders = useCallback(async (updatedProvider) => {
+    try {
+      const data = await apiJson('/api/local/providers');
+      setLocalProviders({ items: Array.isArray(data.providers) ? data.providers : [], loading: false, error: '' });
+      if (updatedProvider === 'upload_post') setUserProfiles([]);
+    } catch (error) {
+      setLocalProviders((previous) => ({ ...previous, loading: false, error: error.detail || 'Could not load server providers.' }));
+    }
+  }, []);
+
   useEffect(() => {
-    if ((uploadPostKey || isManaged) && userProfiles.length === 0) {
+    if (localMode) refreshLocalProviders();
+  }, [localMode, refreshLocalProviders]);
+
+  // Looked up with a finished key only (loaded from storage, the field left,
+  // or Connect pressed): every keystroke used to send a partial key upstream.
+  useEffect(() => {
+    if ((uploadPostKeyCommitted || localUploadPostConfigured || isManaged) && userProfiles.length === 0) {
       fetchUserProfiles({ silent: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uploadPostKey, isManaged]);
+  }, [uploadPostKeyCommitted, localUploadPostConfigured, isManaged, userProfiles.length]);
 
   // For managed users, fetch the durable R2 URLs of the current job's clips. The
   // preview player prefers them (free egress, edge-served, and not competing with
@@ -871,7 +1098,8 @@ function App() {
     let cancelled = false;
     fetchDurableMap()
       .then((map) => { if (!cancelled) setDurableClips(map); })
-      .catch(() => {});
+      // Background: the cards stream from /videos meanwhile.
+      .catch((e) => { if (!cancelled) console.error('Archived clip list read failed', e); });
     return () => { cancelled = true; };
     // Keyed on the clip COUNT, not on results: the status poll hands back a new
     // results object every couple of seconds while the job runs, and this used to
@@ -892,7 +1120,7 @@ function App() {
         if (delay) await new Promise((r) => setTimeout(r, delay));
         if (cancelled) return;
         let map;
-        try { map = await fetchDurableMap(); } catch { return; }
+        try { map = await fetchDurableMap(); } catch (e) { console.error('Archived clip list read failed', e); return; }
         if (cancelled) return;
         setDurableClips(map);
         if (Object.keys(map).length >= count) return;
@@ -904,20 +1132,20 @@ function App() {
 
   // Read at failure time: the poll effect must not restart when auth settles.
   const historyAvailableRef = useRef(false);
-  historyAvailableRef.current = billingEnabled && isSignedIn;
+  historyAvailableRef.current = localMode || (billingEnabled && isSignedIn);
   const handleResetRef = useRef(null);
 
   useEffect(() => {
     let timer;
     let stopped = false;
-    let failures = 0;
+    const controller = new AbortController();
     // One poll at a time (the next is scheduled when this one answers, so a
     // slow server never gets a pile of them), and at the pace the job needs:
     // every 2 s while it renders, 5 s while it waits in the queue, 15 s in a
     // tab nobody is looking at.
     let nextDelay = 2000;
     let inFlight = false;
-    const stop = () => { stopped = true; clearTimeout(timer); };
+    const stop = () => { stopped = true; clearTimeout(timer); controller.abort(); };
     const schedule = () => {
       if (stopped) return;
       const delay = (typeof document !== 'undefined' && document.hidden) ? 15000 : nextDelay;
@@ -933,42 +1161,51 @@ function App() {
         if (stopped || inFlight) return;
         inFlight = true;
         try {
-          const data = await pollJob(jobId);
-          failures = 0;
-          console.log("Job status:", data);
+          const data = await pollJob(jobId, { signal: controller.signal });
+          if (stopped) return;
+          setJobReconnecting(false);
 
           // Update results if available (real-time)
+          // The same content keeps the same object: a new one every 2 s
+          // re-rendered every result card and the log view for nothing.
           if (data.result) {
-            setResults(data.result);
+            setResults(keepIfSame(data.result));
           }
 
-          if (data.partial) setPartialJob(data.partial);
-          setQueueInfo(data.status === 'queued' && data.queue ? data.queue : null);
+          syncFirstPreview(data, jobId);
+          setTranscriptIndexJob(data.operation === 'index_transcript' ? jobId : null);
+          setCanPauseDiscovery(data.can_pause === true);
+          if (data.partial) setPartialJob(keepIfSame(data.partial));
+          setQueueInfo(keepIfSame(data.status === 'queued' && data.queue ? data.queue : null));
           nextDelay = data.status === 'queued' ? 5000 : 2000;
+          if (data.logs) {
+            setLogs(keepIfSame(data.logs));
+            setLogTimes(keepIfSame(data.log_times || []));
+          }
 
           if (data.status === 'completed') {
             setQueueInfo(null);
+            setDiscoveryAction('');
             setStatus('complete');
             stop();
             refreshMe();
+          } else if (data.status === 'review') {
+            setStatus('review');
+            stop();
+          } else if (data.status === 'paused') {
+            setStatus('paused');
+            setDiscoveryAction('');
+            stop();
           } else if (data.status === 'failed') {
+            setDiscoveryAction('');
             setStatus('error');
-            const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
-            setJobError(readableError(errorMsg));
-            setLogs(prev => [...prev, "Error: " + errorMsg]);
+            setJobError(readableError(data.error || lastJobError(data.logs || [])));
             stop();
             refreshMe();
-          } else {
-            // Update logs if available
-            if (data.logs) {
-              setLogs(data.logs);
-              setLogTimes(data.log_times || []);
-            }
           }
         } catch (e) {
-          console.error("Polling error", e);
-          failures += 1;
-          if (pollFailureAction(e, failures) === 'gone') {
+          if (stopped) return;
+          if (pollFailureAction(e) === 'gone') {
             stop();
             // Back to idle (which drops the saved session) and on to History,
             // where a finished job's clips are kept.
@@ -976,12 +1213,15 @@ function App() {
             setSessionRecovered(false);
             setJobGone(true);
             if (historyAvailableRef.current) setActiveTab('history');
+          } else {
+            setJobReconnecting(true);
+            nextDelay = 5000;
           }
         }
         inFlight = false;
         schedule();
     };
-    if ((status === 'processing' || status === 'completed') && jobId) {
+    if (status === 'processing' && jobId) {
       document.addEventListener('visibilitychange', onVisible);
       timer = setTimeout(tick, 2000);
     }
@@ -989,40 +1229,64 @@ function App() {
       stop();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [status, jobId, refreshMe]);
+  }, [status, jobId, refreshMe, syncFirstPreview]);
+
+  // An approved export keeps running after the parent finishes or pauses discovery.
+  useEffect(() => {
+    if (!exportLink) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const observe = async () => {
+      while (!signal.aborted) {
+        try {
+          const data = await pollJob(exportLink.exportId, { signal, cache: 'no-store' });
+          if (signal.aborted) return;
+          setFirstExportStatus({ link: exportLink, status: data.status, result: data.result });
+          if (data.status === 'completed' || data.status === 'failed') return;
+        } catch (error) {
+          if (signal.aborted) return;
+          const gone = pollFailureAction(error) === 'gone';
+          setFirstExportStatus({ link: exportLink, status: gone ? 'failed' : 'reconnecting' });
+          if (gone) return;
+        }
+        try { await waitForPoll(document.hidden ? 15000 : 2000, signal); } catch { return; }
+      }
+    };
+    void observe();
+    return () => controller.abort();
+  }, [exportLink]);
 
 
   // silent: background auto-fetch — never alert(), just log. Managed users need
   // no local key (the server resolves its own); BYOK sends the header.
   const fetchUserProfiles = async ({ silent = false } = {}) => {
-    if (!uploadPostKey && !isManaged) return;
+    if (!uploadPostKey && !localUploadPostConfigured && !isManaged) return;
     try {
       const res = await apiFetch('/api/social/user', {
         headers: uploadPostKey ? { 'X-Upload-Post-Key': uploadPostKey } : {}
       });
-      if (!res.ok) throw new Error("Failed to fetch");
+      if (!res.ok) throw new Error(`Upload-Post profiles answered ${res.status}`);
       const data = await res.json();
-      if (data.profiles && data.profiles.length > 0) {
+      if (Array.isArray(data?.profiles) && data.profiles.length > 0) {
         setUserProfiles(data.profiles);
-        // Auto select first if none selected
-        if (!uploadUserId) {
-          setUploadUserId(data.profiles[0].username);
-        }
+        setUploadUserId((selected) => (
+          [selected, localUploadProfile].find((id) => data.profiles.some((profile) => profile.username === id))
+            || data.profiles[0].username
+        ));
       } else if (!silent) {
         alert("No profiles found for this API Key.");
       }
     } catch (e) {
       if (!silent) alert("Error fetching User Profiles. Please check key.");
-      console.error(e);
+      console.error('Upload-Post profile lookup failed', e);
     }
   };
 
-  // Hosted is paid-only (no BYOK core). Self-host uses BYOK keys.
-  // `keysMissing` now means "self-host BYOK keys missing" — it never fires on hosted.
-  // A self-hosted server running the moment picker on a local LLM
-  // (LLM_BASE_URL) does not need a Gemini key for the core pipeline.
-  const geminiOk = !!apiKey || !!localLlm;
-  const keysMissing = !billingEnabled && (!geminiOk || !uploadPostKey);
+  // A self-hosted moment picker can run through Gemini or a local model.
+  const localTextConfigured = localMode && localProviders.items.some((provider) =>
+    provider.configured && ['gemini', 'local_llm'].includes(provider.id));
+  const geminiOk = Boolean(apiKey || localLlm || localTextConfigured);
+  const keysMissing = localMode && activeTab === 'dashboard' && !geminiOk;
   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
 
   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
@@ -1089,13 +1353,14 @@ function App() {
   // dropped so a reload does not keep forcing the tab.
   const [autopilotConnected, setAutopilotConnected] = useState(null); // connect outcome, see lib/connectReturn.js
   useEffect(() => {
-    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
+    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts', 'live-replays'];
     const apply = () => {
       const hash = window.location.hash || '';
       if (!hash.startsWith('#app?')) return;
       const params = new URLSearchParams(hash.slice(5));
       const tab = params.get('tab');
       if (!tab || !DEEP_LINK_TABS.includes(tab)) return;  // e.g. #app?tutorial=1
+      if (tab === 'live-replays' && billingEnabled) return;
       setActiveTab(tab);
       // The connect outcome rides in the query string, not in the hash
       // (lib/connectReturn.js): a cancel also comes back with connected=1.
@@ -1109,7 +1374,7 @@ function App() {
     apply();
     window.addEventListener('hashchange', apply);
     return () => window.removeEventListener('hashchange', apply);
-  }, []);
+  }, [billingEnabled]);
 
   // Signed out on a tab that needs a session (the clips-ready email links to
   // #app?tab=history): remember it, so the sign-in comes back here instead of
@@ -1193,7 +1458,7 @@ function App() {
     autopilotCheckedRef.current = true;
     apiJson('/api/autopilot')
       .then((d) => { if (d?.settings?.enabled) setAutopilotOn(true); })
-      .catch(() => { /* keep the nudge */ });
+      .catch((e) => console.error('Autopilot status read failed; keeping the nudge', e));
   }, [status, showAutopilotNudge, plan]);
 
   const dismissAutopilotNudge = (event) => {
@@ -1231,18 +1496,6 @@ function App() {
     }
   };
 
-  // Open the Upload-Post white-label page (which includes the scheduling calendar)
-  // in a new tab, for consulting/managing scheduled posts from the dashboard.
-  const handleOpenCalendar = async () => {
-    try {
-      const { access_url } = await apiJson('/api/social/connect', { method: 'POST' });
-      if (access_url) window.open(access_url, '_blank', 'noopener');
-    } catch (e) {
-      if (e instanceof QuotaError) { openQuotaWall(e, 'calendar'); return; }
-      alert('Could not open the calendar. Please try again.');
-    }
-  };
-
   const handleProcess = async (data, forceLowQuality = false) => {
     // Hosted: must be signed in AND on an active plan/trial. Self-host: BYOK keys.
     if (billingEnabled) {
@@ -1253,12 +1506,20 @@ function App() {
       // fall through the same gates.
       if (!isSignedIn) { stashPendingJob(data); setShowLogin(true); return; }
       if (!isManaged) { window.location.hash = '#/pricing'; return; }
-    } else if (keysMissing) {
+    } else if (!geminiOk && !data.exactRange) {
       setShowKeyModal(true);
       return;
     }
     // Past every gate, so this request is really running: nothing left to resume.
+    restoredCompletion.current = null;
     clearPendingJob();
+    // This submission owns the screen until the user opens something else.
+    const submission = submissions.current.begin();
+    const superseded = () => !submissions.current.isCurrent(submission);
+    // The previous job's id must go with it: the status poll restarts on
+    // 'processing' + jobId, and would otherwise poll the old job (showing its
+    // clips again, or resetting the screen on its 404) until this one's id arrives.
+    setJobId(null);
     setStatus('processing');
     setJobError('');
     setLogs(["Starting process..."]);
@@ -1270,8 +1531,7 @@ function App() {
     setQualityGate(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
+    resetPerJobState();
 
     try {
       let body;
@@ -1282,13 +1542,37 @@ function App() {
       // Advanced generation controls: only sent when the user set them, so the
       // default request stays byte-identical to the pre-feature one.
       const advanced = {
+        exact_range: data.exactRange ? 'true' : null,
         target_clips: data.targetClips || null,
         clip_min_seconds: data.clipMinSeconds || null,
         clip_max_seconds: data.clipMaxSeconds || null,
+        moment_brief: data.momentBrief || null,
+        content_type: data.contentType || null,
+        visual_discovery: data.visualDiscovery ? 'true' : null,
+        export_detail: data.exportDetail ? 'true' : null,
+        export_resolution: data.exportResolution || null,
         // Sent explicitly both ways: absent means off for raw API callers,
         // but the dashboard always states the user's choice.
         auto_hook: data.autoHook ? '1' : '0',
         auto_hook_style: data.autoHook ? (data.autoHookStyle || 'pill') : null,
+        auto_hook_design: data.autoHook ? data.autoHookDesign ?? null : null,
+        captions: typeof data.captions === 'boolean' ? String(data.captions) : null,
+        caption_preset: data.captionPreset || null,
+        caption_accent: data.captionAccent || null,
+        color_filter: data.colorFilter || null,
+        endcard_settings: JSON.stringify(data.endcard || null),
+        intro_id: data.introId || null,
+        framing_method: data.framingMethod || null,
+        campaign_id: data.campaignId || null,
+        source_rights: data.sourceRights || null,
+        source_audio_language: data.sourceAudioLanguage || null,
+        viral_edit: typeof data.viralEdit === 'boolean' ? (data.viralEdit ? '1' : '0') : null,
+        framing_focus: data.framingFocus || null,
+        sound_effects: typeof data.soundEffects === 'boolean' ? (data.soundEffects ? '1' : '0') : null,
+        review_candidates: data.reviewCandidates ? 'true' : null,
+        highlight_discovery: data.highlightDiscovery ? 'true' : null,
+        audio_first: data.audioFirst ? 'true' : null,
+        chat_offset: data.chatOffset ?? null,
         // 'auto' is the server default, so only a deliberate choice travels.
         layouts: data.layout && data.layout !== 'auto' ? data.layout : null,
         // Set when the user took the quota wall's "clip the first N minutes"
@@ -1299,7 +1583,7 @@ function App() {
         source_end: data.sourceEnd ?? null,
       };
 
-      if (data.type === 'url') {
+      if (data.type === 'url' && !data.chatReplay) {
         headers['Content-Type'] = 'application/json';
         body = JSON.stringify({
           url: data.payload,
@@ -1320,11 +1604,14 @@ function App() {
         });
       } else {
         const formData = new FormData();
-        formData.append('file', data.payload);
+        if (data.type === 'url') formData.append('url', data.payload);
+        else formData.append('file', data.payload);
+        if (forceLowQuality) formData.append('force_low_quality', 'true');
+        if (data.chatReplay) formData.append('chat_replay', data.chatReplay);
         formData.append('acknowledged', data.acknowledged ? 'true' : 'false');
         formData.append('output_format', data.outputFormat || 'auto');
         for (const [k, v] of Object.entries(advanced)) {
-          if (v != null) formData.append(k, v);
+          if (v != null) formData.append(k, typeof v === 'object' ? JSON.stringify(v) : v);
         }
         body = formData;
       }
@@ -1333,6 +1620,25 @@ function App() {
 
       if (!res.ok) throw new Error(await res.text());
       const resData = await res.json();
+
+      // The user opened another project or started over while this was
+      // uploading: their screen stays theirs, the job runs on aside.
+      if (superseded()) {
+        const startedId = plainJobId(resData?.job_id);
+        if (resData?.needs_confirmation) {
+          setBackgroundJob({ error: 'Your earlier video is below the usual quality and was not started. Submit it again to choose.' });
+        } else if (startedId) {
+          setBackgroundJob({ jobId: startedId });
+          refreshMe();
+        } else {
+          console.error('Earlier submission answered without a job id', resData);
+          setBackgroundJob({ error: 'Your earlier video could not start: the server gave no job.' });
+        }
+        return;
+      }
+      if (!resData?.needs_confirmation && !plainJobId(resData?.job_id)) {
+        throw new Error('The server accepted the video but gave no job to follow.');
+      }
 
       // Quality gate: the source is below the min resolution — ask before burning
       // 20 min on it. On confirm we resend with force_low_quality.
@@ -1358,6 +1664,11 @@ function App() {
       refreshMe();
 
     } catch (e) {
+      if (superseded()) {
+        console.error('An earlier submission failed after the screen moved on', e);
+        setBackgroundJob({ error: `Your earlier video could not start: ${e instanceof QuotaError ? plainError(e) : readableError(e.message)}` });
+        return;
+      }
       if (e instanceof QuotaError && e.code === 'free_queue_full') {
         // The free queue is full: nothing was reserved or spent. Same plan
         // wall, its own copy and source so the funnel is measured apart.
@@ -1393,11 +1704,113 @@ function App() {
         }
         return;
       }
-      const reason = readableError(e.message);
+      console.error('Starting the job failed', e);
+      const reason = e instanceof TypeError ? plainError(e) : readableError(e.message);
       setJobError(reason);
       setStatus('error');
       setLogs(l => [...l, `Error starting job: ${reason}`]);
     }
+  };
+
+  const setDiscoveryRunning = async (running) => {
+    if (!jobId || discoveryAction) return;
+    setDiscoveryAction(running ? 'resuming' : 'pausing');
+    setDiscoveryActionError('');
+    try {
+      const headers = apiKey ? { 'X-Gemini-Key': apiKey } : {};
+      await apiJson(`/api/jobs/${jobId}/${running ? 'resume' : 'pause'}-discovery`, { method: 'POST', headers });
+      if (running) {
+        setDiscoveryAction('');
+        setStatus('processing');
+      }
+    } catch (error) {
+      console.error('Pause/resume discovery failed', error);
+      setDiscoveryActionError(plainError(error, 'Could not change discovery status.'));
+      setDiscoveryAction('');
+    }
+  };
+
+  const retryCheckedClip = async (clip) => {
+    if (repairingClip != null || !jobId) return;
+    setRepairingClip(clip.index);
+    setRepairError('');
+    try {
+      await apiJson('/api/clip/rerender', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          job_id: jobId,
+          clip_index: clip.index,
+          segments: [{ start: clip.start, end: clip.end }],
+          framing: 'gameplay',
+          reapply_captions: true,
+        }),
+      });
+      const forJob = jobId;
+      const updated = await pollJob(forJob);
+      if (jobIdRef.current !== forJob) return;  // another project is open now
+      setResults(updated.result);
+      setStatus(updated.status === 'completed' ? 'complete' : 'error');
+    } catch (error) {
+      console.error('Repairing the clip failed', error);
+      setRepairError(plainError(error, 'Could not render the repaired clip.'));
+    } finally {
+      setRepairingClip(null);
+    }
+  };
+
+  const handleApproveCandidates = async (candidateIds, candidateRevisions) => {
+    await apiJson(`/api/jobs/${jobId}/render-candidates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { 'X-Gemini-Key': apiKey } : {}) },
+      body: JSON.stringify({ candidate_ids: candidateIds, candidate_revisions: candidateRevisions }),
+    });
+    setProcessingMedia({ type: 'server', payload: `/api/source/${jobId}` });
+    setFirstPreview(null);
+    setTranscriptIndexJob(null);
+    setResults(null);
+    setStatus('processing');
+  };
+
+  // Swap one finished clip for the next moment the video already gave
+  // (regenerate.py): the job runs again for that clip only, its other clips
+  // stay on the page.
+  const handleReplaceClip = async (clipIndex) => {
+    setReplaceError('');
+    try {
+      await apiJson(`/api/clip/${jobId}/${clipIndex}/replace`, {
+        method: 'POST',
+        headers: apiKey ? { 'X-Gemini-Key': apiKey } : {},
+      });
+      setStatus('processing');
+    } catch (error) {
+      console.error('Replacing the clip failed', error);
+      setReplaceError(plainError(error, 'The clip could not be replaced.'));
+    }
+  };
+
+  const handleApproveEarlyPreview = async () => {
+    const data = await apiJson(`/api/jobs/${jobId}/render-first-preview`, {
+      method: 'POST',
+      headers: apiKey ? { 'X-Gemini-Key': apiKey } : {},
+    });
+    if (jobIdRef.current !== jobId) return;
+    setFirstExportLink({ parentId: jobId, exportId: data.job_id });
+    setOpenDiscoveryPreview(null);
+  };
+
+  const handleIndexTranscript = async () => {
+    const response = await apiJson(`/api/jobs/${jobId}/index-transcript`, { method: 'POST' });
+    if (response.status === 'review') {
+      const latest = await pollJob(jobId);
+      setResults(latest.result);
+      return;
+    }
+    setProcessingMedia(null);
+    setTranscriptIndexJob(jobId);
+    setLogs(['Queued the remaining source audio for transcription.']);
+    setLogTimes([]);
+    setStatus('processing');
   };
 
   // Resume the job the visitor started before signing in. Runs on the render
@@ -1421,11 +1834,29 @@ function App() {
     handleProcessRef.current(pending.data);
   }, [billingEnabled, isSignedIn]);
 
-  const handleReset = () => {
+  // State that belongs to one job and must never leak into the next one
+  // (G-09, G-14): range start, first-video grant, queue place, discovery and
+  // repair/replace messages.
+  const resetPerJobState = () => {
+    setPartialJob(null);
+    setFirstVideoJob(false);
+    setQueueInfo(null);
     setJobGone(false);
+    setJobError('');
+    setCanPauseDiscovery(false);
+    setDiscoveryAction('');
+    setDiscoveryActionError('');
+    setRepairError('');
+    setReplaceError('');
+  };
+
+  const handleReset = () => {
+    restoredCompletion.current = null;
+    // A submission still uploading no longer owns the screen.
+    submissions.current.abandon();
     // Flush any pending edit-state sync before dropping the project: the clips
     // themselves are already archived to R2 as they were edited.
-    flushClipState();
+    if (jobId) void projectEdits.flush(jobId);
     setStatus('idle');
     setJobId(null);
     setResults(null);
@@ -1434,15 +1865,60 @@ function App() {
     setProcessingMedia(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
-    setQueueInfo(null);
-    setJobError('');
-    localStorage.removeItem(SESSION_KEY);
+    resetPerJobState();
+    localStorage.removeItem(sessionKey);
   };
   useEffect(() => {
     handleResetRef.current = handleReset;
   });
+
+  const handleProjectDeleted = (deletedJobId) => {
+    setDeleteTarget(null);
+    projectEdits.discard(deletedJobId);
+    if (firstExportLink?.exportId === deletedJobId) {
+      setFirstExportLink(null);
+      setFirstPreview((preview) => preview?.jobId === firstExportLink.parentId ? { ...preview, can_export: false } : preview);
+    }
+    if (deletedJobId !== jobIdRef.current) return;
+    handleReset();
+  };
+
+  // Put a job that is not finished on screen, as its own status reads.
+  const showJob = async (id) => {
+    const data = await pollJob(id);
+    if (data.status === 'completed') {
+      await restoreProject(id);
+      return;
+    }
+    handleReset();
+    setJobId(id);
+    setResults(data.result || null);
+    setLogs(Array.isArray(data.logs) ? data.logs : []);
+    setLogTimes(Array.isArray(data.log_times) ? data.log_times : []);
+    setProcessingMedia({ type: 'server', payload: `/api/source/${id}` });
+    setQualityGate(null);
+    // Anything but review is followed by the status poll, which settles it
+    // (paused, failed with its reason, or done).
+    setStatus(data.status === 'review' ? 'review' : 'processing');
+    setActiveTab('dashboard');
+  };
+
+  const handleOpenObsReplay = async (id) => {
+    await apiJson(`/api/local/obs-replays/${id}/review`, { method: 'POST' });
+    await showJob(id);
+  };
+
+  // "Open it" on the notice of a submission that finished uploading after the
+  // user had moved on (G-01).
+  const openBackgroundJob = async (id) => {
+    setBackgroundJob(null);
+    try {
+      await showJob(id);
+    } catch (e) {
+      console.error('Opening the earlier submission failed', e);
+      setBackgroundJob({ jobId: id, error: plainError(e, 'Could not open it here. Look for it in History.') });
+    }
+  };
 
   // --- UI Components ---
 
@@ -1453,17 +1929,24 @@ function App() {
     { id: 'dashboard', ord: '01', icon: LayoutDashboard, label: 'Clip Generator', short: 'clips', primary: true },
     // Cloud only: it runs on the managed pipeline and the Upload-Post connection.
     ...(billingEnabled ? [{ id: 'autopilot', ord: '02', icon: Rocket, label: 'Autopilot', short: 'autopilot', isNew: true }] : []),
-    { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: true, primary: true },
+    ...(localMode ? [{ id: 'live-replays', icon: Radio, label: 'Live Replays', short: 'live' }] : []),
+    ...(localMode ? [{ id: 'automation', icon: Rocket, label: 'Automation', short: 'automation' }] : []),
+    { id: 'saasshorts', ord: '03', icon: Sparkles, label: 'AI Shorts', short: 'ai shorts', byok: !localMode, primary: true },
     { id: 'ai-agent', ord: '04', icon: Bot, label: 'AI Agent', short: 'agent', byok: true },
     { id: 'ugc-gallery', ord: '05', icon: LayoutGrid, label: 'UGC Gallery', short: 'gallery', primary: true },
     { id: 'thumbnails', ord: '06', icon: Image, label: 'YouTube Studio', short: 'studio', primary: true },
-    ...(billingEnabled && isSignedIn ? [{ id: 'history', ord: '07', icon: History, label: 'History', short: 'history' }] : []),
+    ...(localMode || (billingEnabled && isSignedIn) ? [{ id: 'history', ord: '07', icon: History, label: 'History', short: 'history' }] : []),
+    ...(localMode ? [{ id: 'publishing', icon: Calendar, label: 'Publishing', short: 'publishing' }] : []),
+    ...(localMode ? [{ id: 'marketplace', icon: Users, label: 'Campaigns', short: 'campaigns' }] : []),
     { id: 'settings', ord: '08', icon: Settings, label: 'Settings', short: 'settings' },
   ];
   const activeNav = navItems.find((n) => n.id === activeTab);
 
   // Escape closes the mobile drawer. The shell itself is overflow-hidden, so
-  // there is no body scroll to lock behind it.
+  // there is no body scroll to lock behind it. It is a modal dialog: focus
+  // moves into it, Tab stays inside, and returns to the menu button.
+  const navDrawerRef = useRef(null);
+  useFocusTrap(navDrawerRef, navOpen);
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
@@ -1482,21 +1965,21 @@ function App() {
   // desktop rail and the mobile drawer, so they can never drift apart.
   const NavFooterLinks = ({ collapsed = false }) => (
     <>
-      <a
+      {billingEnabled && <a
         href="#landing"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <Globe size={14} className="shrink-0" />
         <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>landing page</span>
-      </a>
+      </a>}
       <a
-        href="https://github.com/mutonby/openshorts"
+        href={UPSTREAM_URL}
         target="_blank"
         rel="noopener noreferrer"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <svg height="14" viewBox="0 0 16 16" version="1.1" width="14" aria-hidden="true" fill="currentColor" className="shrink-0"><path fillRule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
-        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>open source</span>
+        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>built on openshorts</span>
       </a>
       {billingEnabled && (
         <a
@@ -1507,13 +1990,13 @@ function App() {
           <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>plans &amp; pricing</span>
         </a>
       )}
-      <a
+      {billingEnabled && <a
         href="mailto:info@openshorts.app"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <Mail size={14} className="shrink-0" />
         <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>info@openshorts.app</span>
-      </a>
+      </a>}
     </>
   );
 
@@ -1521,14 +2004,14 @@ function App() {
   // entirely — an unlabelled 80px rail ate a fifth of a phone screen.
   const Sidebar = () => (
     <div className="hidden md:flex w-20 lg:w-64 bg-paper2 border-r border-rule flex-col h-full shrink-0 transition-all duration-300">
-      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title="openshorts home">
+      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title={`${BRAND} home`}>
         <div className="w-8 h-8 bg-paper3 rounded-input flex items-center justify-center shrink-0 overflow-hidden border border-rule">
-          <img src="/logo-openshorts.png" alt="Logo" className="w-full h-full object-cover" />
+          <img src={LOGO} alt="Logo" className="w-full h-full object-cover" />
         </div>
-        <span className="font-display lowercase text-lg text-ink hidden lg:block">openshorts</span>
+        <span className="font-display lowercase text-lg text-ink hidden lg:block">{BRAND}</span>
       </a>
 
-      <nav className="flex-1 px-4 py-4 space-y-1">
+      <nav className="flex-1 overflow-y-auto custom-scrollbar px-4 py-4 space-y-1">
         {navItems.map((item) => {
           const NavIcon = item.icon;
           const isActive = activeTab === item.id;
@@ -1563,8 +2046,12 @@ function App() {
   );
 
   // Mobile drawer: the complete nav, reachable from the header's menu button.
+  // Called as a function, not mounted as <MobileNavDrawer />: a component
+  // defined in here is a new type on every render, so the drawer was rebuilt
+  // (and lost keyboard focus) each time the job poll re-rendered the app.
   const MobileNavDrawer = () => (
     <div
+      ref={navDrawerRef}
       className="md:hidden fixed inset-0 z-[90] flex"
       role="dialog"
       aria-modal="true"
@@ -1579,9 +2066,9 @@ function App() {
         <div className="flex items-center justify-between px-5 h-14 border-b border-rule shrink-0">
           <a href="#app" className="flex items-center gap-2.5" onClick={() => goToTab('dashboard')}>
             <div className="w-7 h-7 bg-paper3 rounded-input overflow-hidden border border-rule shrink-0">
-              <img src="/logo-openshorts.png" alt="" className="w-full h-full object-cover" />
+              <img src={LOGO} alt="" className="w-full h-full object-cover" />
             </div>
-            <span className="font-display lowercase text-lg text-ink">openshorts</span>
+            <span className="font-display lowercase text-lg text-ink">{BRAND}</span>
           </a>
           <button
             onClick={() => setNavOpen(false)}
@@ -1633,7 +2120,7 @@ function App() {
     const tabs = navItems.filter((n) => n.primary);
     const moreActive = !tabs.some((t) => t.id === activeTab);
     return (
-      <nav className="md:hidden shrink-0 border-t border-rule bg-paper2/95 backdrop-blur-sm safe-bottom">
+      <nav className="md:hidden shrink-0 border-t border-rule bg-paper2 safe-bottom">
         <div className="flex items-stretch">
           {tabs.map((item) => {
             const NavIcon = item.icon;
@@ -1667,13 +2154,18 @@ function App() {
     );
   };
 
+  const earlyPreviewCard = (discoveryPreview || earlyExport) ? (
+    <EarlyPreviewCard preview={discoveryPreview} earlyExport={earlyExport} discovering={canPauseDiscovery}
+      onPreview={() => setOpenDiscoveryPreview(discoveryPreview)} />
+  ) : null;
+
   return (
     /* h-dvh where supported: on mobile Safari/Chrome `100vh` is the tallest the
        viewport ever gets, so a h-screen shell hides its own bottom bar behind
        the browser chrome until the user scrolls. */
     <div className="flex h-screen supports-[height:100dvh]:h-[100dvh] bg-paper overflow-hidden">
       <Sidebar />
-      {navOpen && <MobileNavDrawer />}
+      {navOpen && MobileNavDrawer()}
 
       <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden relative">
         {/* Top Header */}
@@ -1689,7 +2181,7 @@ function App() {
               <Menu size={20} />
             </button>
             <span data-tutorial="nav-clips" className="md:hidden font-display lowercase text-base text-ink truncate">
-              {activeNav?.label || 'openshorts'}
+              {activeNav?.label || BRAND}
             </span>
             {status !== 'idle' && (
               <button
@@ -1742,17 +2234,10 @@ function App() {
               <button
                 onClick={() => (billingEnabled && !isSignedIn ? setShowLogin(true) : goToTab('settings'))}
                 className="badge-warn hover:brightness-125 transition-all hidden sm:inline-flex"
-                title="Configure API keys or choose a plan"
+                title="Configure connected services"
               >
                 <AlertTriangle size={12} />
-                <span className="hidden md:inline">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Gemini & Upload-Post keys missing'
-                    : !geminiOk
-                      ? 'Gemini API Key Missing'
-                      : 'Upload-Post API Key Missing'}
-                </span>
-                <span className="md:hidden">keys missing</span>
+                <span>Set up highlight selection</span>
               </button>
             )}
           </div>
@@ -1761,19 +2246,13 @@ function App() {
         {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
         {billingEnabled && isSignedIn && <BillingNotice />}
 
-        {/* Persistent Missing Keys Banner — visible on every screen */}
-        {keysMissing && activeTab !== 'settings' && (
+        {keysMissing && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">
             <div className="flex items-start sm:items-center gap-2.5 sm:gap-3 text-sm text-ink2 min-w-0 flex-1">
               <KeyRound size={16} className="shrink-0 text-warn mt-0.5 sm:mt-0" />
               <div className="min-w-0">
-                <span className="font-medium text-ink">Required API keys missing.</span>{' '}
                 <span className="text-muted">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Set your Gemini and Upload-Post API keys to use OpenShorts.'
-                    : !geminiOk
-                      ? 'Set your Gemini API key to use OpenShorts.'
-                      : 'Set your Upload-Post API key to use OpenShorts.'}
+                  Set up a local language model or Gemini for automatic highlight selection. You can still export a chosen range: choose Advanced, then Export one clip.
                 </span>
               </div>
             </div>
@@ -1826,6 +2305,36 @@ function App() {
           </div>
         )}
 
+        {/* A submission that finished uploading after the user had moved on. */}
+        {backgroundJob && (
+          <div role={backgroundJob.error ? 'alert' : 'status'} className="mx-3 sm:mx-6 mt-2 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex items-start justify-between gap-3 animate-fade shrink-0">
+            <div className="flex items-start sm:items-center gap-2 text-sm text-ink2 flex-wrap min-w-0">
+              {backgroundJob.error
+                ? <AlertTriangle size={16} className="text-warn shrink-0 mt-0.5 sm:mt-0" />
+                : <Activity size={16} className="text-brass shrink-0 mt-0.5 sm:mt-0" />}
+              {backgroundJob.jobId && !backgroundJob.error && (
+                <>
+                  <span className="font-medium">Your earlier video started as its own project</span>
+                  <span className="text-muted text-xs">It keeps running while you work here. When it finishes, it is also in History.</span>
+                </>
+              )}
+              {backgroundJob.error && <span>{backgroundJob.error}</span>}
+              {backgroundJob.jobId && (
+                <button type="button" className="btn-quiet text-xs" onClick={() => openBackgroundJob(backgroundJob.jobId)}>
+                  Open it
+                </button>
+              )}
+            </div>
+            <button
+              onClick={() => setBackgroundJob(null)}
+              aria-label="dismiss"
+              className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
         {/* Included tools (Clip Generator, YouTube Studio): non-blocking trial prompt. */}
         {gateThisTab && <TrialGate toolName={TOOL_NAMES[activeTab] || 'this'} />}
 
@@ -1844,12 +2353,18 @@ function App() {
                   <h1 className="font-display lowercase text-2xl text-ink">Settings</h1>
                 </div>
                 <div className="flex items-center gap-2 text-xs text-muted mt-1">
-                  <Shield size={12} className="text-ok shrink-0" /> Privacy: keys only live in your browser (sent to backend just to process)
+                  <Shield size={12} className="text-ok shrink-0" />
+                  {localMode ? 'Server providers and browser keys' : 'Privacy: browser keys are sent only with your requests'}
                 </div>
               </div>
               {/* Self-hosted installs have no account page, so the agent
                   how-to lives here; cloud users get it (with OAuth) in Account. */}
               {!billingEnabled && <div className="mb-6"><McpConnectCard cloud={false} /></div>}
+              {localMode && <LocalProviderSetup providers={localProviders.items} loading={localProviders.loading}
+                error={localProviders.error} onRefresh={refreshLocalProviders} />}
+              {localMode && <LocalAiUsage />}
+              {localMode && <LocalRetentionSettings onChange={setLocalRetention} />}
+              {localMode && <LocalCaptionVocabulary />}
               {isManaged ? (
                 <div className="card p-6 mb-2">
                   <div className="flex items-center justify-between mb-3">
@@ -1870,7 +2385,7 @@ function App() {
                     <button onClick={handleConnectSocials} className="btn-primary py-2 px-4 text-sm">
                       <Share2 size={16} /> Connect social accounts
                     </button>
-                    <button onClick={handleOpenCalendar} className="btn-quiet py-2 px-4 text-sm">
+                    <button onClick={() => setShowContentCalendar(true)} className="btn-quiet py-2 px-4 text-sm">
                       <Calendar size={16} /> Content calendar
                     </button>
                   </div>
@@ -1905,25 +2420,32 @@ function App() {
                     </div>
                     <h2 className="text-base font-medium text-ink lowercase">Social Integration</h2>
                   </div>
-                  <span className="badge-warn">Required</span>
+                  <span className="text-xs text-muted">Optional</span>
                 </div>
                 <p className="text-xs text-muted mb-6 leading-relaxed">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts via <strong>Upload-Post</strong>.
-                  Includes a <strong>free tier</strong> (no credit card required).
+                  Connect <strong>Upload-Post</strong> to publish clips to your social accounts.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">Upload-Post API Key</label>
+                  <label htmlFor="settings-upload-post-key" className="block text-sm text-muted">Upload-Post API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-upload-post-key"
                       type="password"
                       value={uploadPostKey}
                       onChange={(e) => setUploadPostKey(e.target.value)}
+                      onBlur={() => setUploadPostKeyCommitted(uploadPostKey)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="ey..."
                     />
-                    <button onClick={fetchUserProfiles} className="btn-quiet py-2 px-4 text-sm">
+                    <button onClick={() => { setUploadPostKeyCommitted(uploadPostKey); fetchUserProfiles(); }} className="btn-quiet py-2 px-4 text-sm">
                       Connect
                     </button>
+                    {(uploadPostKey || localUploadPostConfigured) && uploadUserId && (
+                      <button onClick={() => setShowContentCalendar(true)} className="btn-quiet py-2 px-4 text-sm shrink-0">
+                        <Calendar size={16} /> Content calendar
+                      </button>
+                    )}
                   </div>
                   <div className="text-xs text-muted leading-relaxed">
                     Connect your Upload-Post account to enable one-click publishing.
@@ -1967,28 +2489,32 @@ function App() {
                   languages using <strong>ElevenLabs</strong> AI dubbing (billed by ElevenLabs). Not covered by your plan.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">ElevenLabs API Key</label>
+                  <label htmlFor="settings-elevenlabs-key" className="block text-sm text-muted">ElevenLabs API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-elevenlabs-key"
                       type="password"
                       value={elevenLabsKey}
                       onChange={(e) => setElevenLabsKey(e.target.value)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="sk_..."
                     />
+                    {/* The key is kept in this browser as it is typed (and
+                        removed when emptied); the button confirms it. */}
                     <button
                       onClick={() => {
-                        if (elevenLabsKey) {
-                          localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
-                          setElevenLabsSaved(true);
-                          setTimeout(() => setElevenLabsSaved(false), 2000);
-                        }
+                        setElevenLabsSaved(true);
+                        setTimeout(() => setElevenLabsSaved(false), 2000);
                       }}
                       className={elevenLabsSaved ? 'badge-ok px-4' : 'btn-quiet py-2 px-4 text-sm'}
                     >
-                      {elevenLabsSaved ? <><Check size={12} /> saved</> : 'Save'}
+                      {elevenLabsSaved ? <><Check size={12} /> {elevenLabsKey ? 'saved' : 'removed'}</> : 'Save'}
                     </button>
                   </div>
+                  {localElevenLabsConfigured && !elevenLabsKey && (
+                    <p className="text-xs text-ok">Dubbing uses the ElevenLabs key saved under Server providers.</p>
+                  )}
                   <div className="text-xs text-muted leading-relaxed">
                     Get your API key from ElevenLabs to enable video translation.
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2025,26 +2551,25 @@ function App() {
                   providers, ~$0.65-2 per video). Your plan still covers the AI script &amp; orchestration.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">fal.ai API Key</label>
+                  <label htmlFor="settings-fal-key" className="block text-sm text-muted">fal.ai API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-fal-key"
                       type="password"
                       value={falKey}
                       onChange={(e) => setFalKey(e.target.value)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="fal_..."
                     />
                     <button
                       onClick={() => {
-                        if (falKey) {
-                          localStorage.setItem('falKey_v1', encrypt(falKey));
-                          setFalSaved(true);
-                          setTimeout(() => setFalSaved(false), 2000);
-                        }
+                        setFalSaved(true);
+                        setTimeout(() => setFalSaved(false), 2000);
                       }}
                       className={falSaved ? 'badge-ok px-4' : 'btn-quiet py-2 px-4 text-sm'}
                     >
-                      {falSaved ? <><Check size={12} /> saved</> : 'Save'}
+                      {falSaved ? <><Check size={12} /> {falKey ? 'saved' : 'removed'}</> : 'Save'}
                     </button>
                   </div>
                   <div className="text-xs text-muted leading-relaxed">
@@ -2071,7 +2596,20 @@ function App() {
 
           {/* View: SaaS Shorts */}
           {activeTab === 'saasshorts' && (
-            <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
+            localMode && localGenerationEditor === 'local' ? (
+              <LocalGenerationTab onOpenProject={restoreProject} onSettings={() => goToTab('settings')}
+                onExternalEditor={() => setLocalGenerationEditor('providers')} />
+            ) : (
+              <div className="h-full flex flex-col min-h-0">
+                {localMode && <div className="px-4 sm:px-8 py-3 border-b border-rule flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-muted">External provider editor · uses your provider credentials</p>
+                  <button type="button" className="btn-quiet text-xs" onClick={() => setLocalGenerationEditor('local')}>Back to local generation</button>
+                </div>}
+                <div className="flex-1 min-h-0">
+                  <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
+                </div>
+              </div>
+            )
           )}
 
           {/* View: AI Agent */}
@@ -2121,7 +2659,7 @@ function App() {
                     </div>
                     <h3 className="font-medium text-ink lowercase">2. AI clippers work</h3>
                     <p className="text-xs text-muted leading-relaxed">
-                      Whisper transcribes, Gemini 3 Flash spots viral beats, FFmpeg cuts each clip and adds a hook overlay.
+                      Whisper transcribes, Gemini 3.1 Flash-Lite spots viral beats, FFmpeg cuts each clip and adds a hook overlay.
                     </p>
                   </div>
 
@@ -2177,7 +2715,7 @@ function App() {
                     </div>
                     <div className="flex items-start gap-2 text-ink2">
                       <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Gemini 3 Flash multimodal moment detection</span>
+                      <span>Gemini 3.1 Flash-Lite multimodal moment detection</span>
                     </div>
                     <div className="flex items-start gap-2 text-ink2">
                       <Check size={16} className="text-brass shrink-0 mt-0.5" />
@@ -2238,11 +2776,27 @@ function App() {
                     <button onClick={() => setShowLogin(true)} className="btn-primary">sign in</button>
                   </div>
                 ) : (
-                  <HistoryTab onReopenProject={restoreProject} />
+                  <HistoryTab local={localMode} onReopenProject={restoreProject} onProjectDeleted={handleProjectDeleted} />
                 )}
               </div>
             </div>
           )}
+
+          {localMode && activeTab === 'publishing' && (
+            <DesktopPublishingTab profiles={userProfiles} profile={uploadUserId}
+              uploadPostKey={uploadPostKey} providerConfigured={localUploadPostConfigured}
+              onSelectProfile={setUploadUserId} onOpenCalendar={() => setShowContentCalendar(true)}
+              onSettings={() => goToTab('settings')} />
+          )}
+
+          {localMode && activeTab === 'live-replays' && <LiveReplaysTab onOpenReplay={handleOpenObsReplay} />}
+
+          {localMode && activeTab === 'automation' && (
+            <SelfHostedAutomationTab canPublish={Boolean(uploadPostProvider?.configured)} publishProfile={localUploadProfile}
+              onOpenProject={restoreProject} onSettings={() => goToTab('settings')} />
+          )}
+
+          {localMode && activeTab === 'marketplace' && <LocalMarketplaceTab onSettings={() => setActiveTab('settings')} />}
 
           {activeTab === 'thumbnails' && (
             <ThumbnailStudio
@@ -2250,6 +2804,7 @@ function App() {
               uploadPostKey={uploadPostKey}
               uploadUserId={uploadUserId}
               managed={isManaged}
+              onSettings={() => goToTab('settings')}
               onCreateClips={(sessionId) => {
                 setActiveTab('dashboard');
                 // The Studio source is the user's own upload, published to their
@@ -2259,53 +2814,60 @@ function App() {
             />
           )}
 
-          {/* View: Gallery */}
-          {/* {activeTab === 'gallery' && (
-            <Gallery />
-          )} */}
-
           {/* View: Dashboard (Idle) */}
           {activeTab === 'dashboard' && status === 'idle' && (
             <div className="h-full overflow-y-auto custom-scrollbar animate-fade">
-              <div className="min-h-full flex flex-col items-center justify-center px-4 py-5 sm:p-6">
+              <div className="min-h-full flex flex-col items-center px-4 py-6 sm:px-6 sm:py-10">
               {/* On a phone the hero used to fill the fold on its own and push
                   the uploader — the whole point of the screen — below it. The
                   eyebrow, the display size and the gaps all shrink first. */}
-              <div className="max-w-xl w-full text-center space-y-5 sm:space-y-8">
-                <div className="space-y-2.5 sm:space-y-4">
-                  <p className="eyebrow hidden sm:block">01 · CLIP GENERATOR</p>
-                  <h1 className="font-display lowercase text-3xl sm:text-4xl md:text-5xl text-ink">
-                    Create Viral Shorts
+              <div className="max-w-xl w-full space-y-4 sm:space-y-6">
+                <div className="space-y-2">
+                  <h1 className="font-display lowercase text-3xl sm:text-4xl text-ink">
+                    Create shorts
                   </h1>
-                  <p className="text-muted text-[15px] sm:text-lg leading-snug sm:leading-normal max-w-sm sm:max-w-none mx-auto">
-                    Drop your long-form video below to instantly generate viral clips with AI.
+                  <p className="text-muted text-sm leading-relaxed">
+                    Turn a long video into short clips for YouTube, Instagram, and TikTok.
                   </p>
-                  {/* The same pipeline is an MCP server: point people at the
-                      one place that explains how to drive it from an agent. */}
-                  {!tutorialLock && (
-                  <p className="text-xs text-muted">
-                    Or let an agent do it:{' '}
+                </div>
+
+                {/* Shown only while idle: a running job replaces this view, so
+                    there is no "processing" state to pass down here. */}
+                <CreateClips onProcess={handleProcess} />
+
+                {!tutorialLock && (
+                  <p className="text-xs text-muted text-center">
                     <a
                       href={billingEnabled ? '#/account' : '#app'}
                       onClick={(e) => { if (!billingEnabled) { e.preventDefault(); goToTab('settings'); } }}
                       className="text-ink2 underline underline-offset-2 hover:text-brass transition-colors"
                     >
-                      connect Claude, ChatGPT or n8n →
+                      Generate clips with Claude, ChatGPT, or n8n
                     </a>
                   </p>
-                  )}
-                </div>
-
-                <MediaInput onProcess={handleProcess} isProcessing={status === 'processing'} />
-
-                <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-8 text-muted text-xs sm:text-sm">
-                  <span className="flex items-center gap-2"><Youtube size={16} /> YouTube</span>
-                  <span className="flex items-center gap-2"><Instagram size={16} /> Instagram</span>
-                  <span className="flex items-center gap-2"><TikTokIcon size={16} /> TikTok</span>
-                </div>
+                )}
               </div>
               </div>
             </div>
+          )}
+
+          {activeTab === 'dashboard' && status === 'review' && (
+            <CandidateReview key={jobId} jobId={jobId} results={results}
+                onReviewChange={setResults} onApprove={handleApproveCandidates} onIndexTranscript={handleIndexTranscript}
+                earlyPreview={earlyPreviewCard} onBackToReplays={() => goToTab('live-replays')} />
+          )}
+
+          {activeTab === 'dashboard' && status === 'paused' && (
+            <section className="p-4 sm:p-6">
+              <div className="card p-4 max-w-lg">
+                <h2 className="text-ink font-medium">Discovery paused</h2>
+                <p className="text-sm text-muted mt-2">{logs.findLast((line) => line.startsWith('The audio connection was interrupted.')) || 'Resume from the audio, transcript, and analysis saved so far.'}</p>
+                {discoveryActionError && <p className="text-xs text-danger mt-2" role="alert">{discoveryActionError}</p>}
+                <button className="btn-primary mt-3" type="button" disabled={!!discoveryAction}
+                    onClick={() => setDiscoveryRunning(true)}>Resume discovery</button>
+              </div>
+              {earlyPreviewCard && <div className="max-w-lg mt-4">{earlyPreviewCard}</div>}
+            </section>
           )}
 
           {/* View: Processing / Results (Split View) */}
@@ -2317,7 +2879,7 @@ function App() {
                 <div className="mb-4 sm:mb-6 flex items-center justify-between gap-2">
                   <h2 className="text-sm font-medium text-ink lowercase flex items-center gap-2">
                     <Activity className={`text-brass ${status === 'processing' ? 'animate-pulse' : ''}`} size={18} />
-                    Live Analysis
+                    Processing
                   </h2>
                   <span className={status === 'processing' ? 'badge-brass' :
                     status === 'complete' ? 'badge-ok' :
@@ -2326,6 +2888,41 @@ function App() {
                     {status.toUpperCase()}
                   </span>
                 </div>
+
+                {status === 'processing' && canPauseDiscovery && (
+                  <button className="btn-quiet self-start mb-3" type="button" disabled={!!discoveryAction}
+                      onClick={() => setDiscoveryRunning(false)}>{discoveryAction ? 'Pausing…' : 'Pause discovery'}</button>
+                )}
+                {discoveryActionError && <p className="text-xs text-danger mb-2" role="alert">{discoveryActionError}</p>}
+                {status === 'processing' && (
+                  <p role="status" className="flex items-center gap-2 mb-4 text-sm text-ink2">
+                    <Loader2 size={16} className="animate-spin text-brass shrink-0" aria-hidden="true" />
+                    <span>{jobId && jobReconnecting ? 'Reconnecting to the job' : queueInfo ? 'In queue' : !jobId && processingMedia?.type === 'file' ? 'Uploading source' : progress.stage}</span>
+                    {jobId && !jobReconnecting && !queueInfo && progress.transfer && (
+                      <span className="text-xs text-muted">{progress.transfer}</span>
+                    )}
+                  </p>
+                )}
+                {results?.validation_issues?.length > 0 && (
+                  <div className="mb-4 space-y-2 text-sm">
+                    {results.validation_issues.map(clip => (
+                      <div className="rounded-input border border-rule p-3" key={clip.index}>
+                        <p className="text-ink">{clip.title}</p>
+                        <p className="text-xs text-warn mt-1">{clip.issues.join(' ')}</p>
+                        <button className="btn-quiet mt-2 text-xs" type="button" disabled={repairingClip != null}
+                            onClick={() => retryCheckedClip(clip)}>
+                          {repairingClip === clip.index ? 'Rendering…' : 'Retry with Gameplay Priority'}
+                        </button>
+                      </div>
+                    ))}
+                    {repairError && <p className="text-xs text-danger" role="alert">{repairError}</p>}
+                  </div>
+                )}
+                {status === 'error' && (
+                  <p role="alert" className="mb-4 rounded-input border border-rule2 bg-paper px-3 py-2.5 text-sm text-danger break-words">
+                    {jobError || 'Clip generation failed.'}
+                  </p>
+                )}
 
                 {/* Trimmed run: say it while it renders, not only once the
                     clips land, so the shorter result is no surprise. */}
@@ -2382,36 +2979,17 @@ function App() {
                   </div>
                 )}
 
-                {/* Video Preview */}
+                {/* Keep the source monitor distinct from the downloadable render. */}
                 {processingMedia && (
-                  <ProcessingAnimation
-                    media={processingMedia}
-                    isComplete={status === 'complete'}
-                    syncedTime={syncedTime}
-                    isSyncedPlaying={isSyncedPlaying}
-                    syncTrigger={syncTrigger}
-                  />
-                )}
-
-                {/* Phones only. The scan box drops its invented telemetry at
-                    this size and the log terminal below starts collapsed, so
-                    without this the screen would say nothing about what the job
-                    is actually doing. The log tail is the real answer. */}
-                {status === 'processing' && (
-                  <div className="sm:hidden mb-3 flex items-start gap-2 text-xs text-ink2 min-w-0">
-                    <Loader2 size={14} className="animate-spin text-brass shrink-0 mt-px" />
-                    <span className="min-w-0 leading-snug break-words">
-                      {logs.length ? logs[logs.length - 1] : 'starting up…'}
-                    </span>
-                  </div>
-                )}
-
-                {/* The render is dead time: the user is watching a progress bar
-                    with nothing to do, so this is where the one star ask goes. */}
-                {status === 'processing' && (
-                  <div className="my-3">
-                    <StarBanner message="Got a minute while this renders?" />
-                  </div>
+                  <figure>
+                    <figcaption className="text-xs text-muted mb-2">Original source footage</figcaption>
+                    <ProcessingAnimation
+                      media={processingMedia}
+                      syncedTime={syncedTime}
+                      isSyncedPlaying={isSyncedPlaying}
+                      syncTrigger={syncTrigger}
+                    />
+                  </figure>
                 )}
 
                 {/* Logs Terminal */}
@@ -2457,7 +3035,9 @@ function App() {
                     "schedule week" pill under the title on a phone. */}
                 <div className="mb-4 sm:mb-6 shrink-0 space-y-3">
                   <h2 className="font-display lowercase text-lg sm:text-xl text-ink flex flex-wrap items-center gap-2">
-                    <span className="mr-auto">Generated Shorts</span>
+                    <span className="mr-auto">{indexingTranscript ? 'Source transcript'
+                      : status === 'processing' && discoveryPreview && earlyExport?.status !== 'completed'
+                        ? 'Candidate preview' : 'Rendered clips'}</span>
                     {clipsMaking ? (
                       <span className="readout bg-paper3 px-2.5 py-1 rounded-full text-brass">
                         {progress.ready}/{progress.total} Clips
@@ -2485,19 +3065,39 @@ function App() {
                       />
                     </div>
                   )}
-                  {results?.clips?.length > 0 && status === 'complete' && (
+                  {jobId && (status === 'complete' || status === 'error') && (
                     <div className="flex flex-col sm:flex-row sm:justify-end items-stretch sm:items-center gap-2">
                       <button
-                        onClick={handleDownloadAll}
-                        disabled={downloadingAll}
-                        className="btn-ghost px-3 py-2 text-xs"
-                        title="Download all clips as a ZIP"
+                        type="button"
+                        onClick={() => setDeleteTarget({ jobId, title: results?.clips?.[0]?.video_title_for_youtube_short })}
+                        className="btn-quiet px-3 py-2 text-xs"
                       >
-                        {downloadingAll
-                          ? <><Loader2 size={14} className="animate-spin" />zipping…</>
-                          : <><Download size={14} />download all</>}
+                        <Trash2 size={14} /> delete project
                       </button>
-                      {results.clips.length > 1 && (
+                      {status === 'complete' && results?.clips?.length > 0 && (
+                        <button
+                          onClick={handleDownloadAll}
+                          disabled={downloadingAll}
+                          className="btn-ghost px-3 py-2 text-xs"
+                          title="Download all clips as a ZIP"
+                        >
+                          {downloadingAll
+                            ? <><Loader2 size={14} className="animate-spin" />zipping…</>
+                            : <><Download size={14} />download all</>}
+                        </button>
+                      )}
+                      {status === 'complete' && results?.clips?.length > 0 && (
+                        <details className="relative">
+                          <summary className="btn-ghost px-3 py-2 text-xs list-none cursor-pointer" title="Titles, hooks and captions of every clip">
+                            <Download size={14} /> captions &amp; titles
+                          </summary>
+                          <div className="absolute right-0 z-10 mt-1 flex flex-col rounded-input border border-rule bg-paper2 p-1 text-xs shadow-lg">
+                            <button type="button" className="btn-quiet justify-start px-3 py-1.5" onClick={() => handleExportText('csv')}>Spreadsheet (.csv)</button>
+                            <button type="button" className="btn-quiet justify-start px-3 py-1.5" onClick={() => handleExportText('txt')}>Text (.txt)</button>
+                          </div>
+                        </details>
+                      )}
+                      {status === 'complete' && results?.clips?.length > 1 && (
                         <button
                           onClick={() => setShowScheduleWeek(true)}
                           className="btn-primary px-4 py-2 text-xs"
@@ -2634,19 +3234,48 @@ function App() {
                     )}
                     {/* Self-host only: cloud archives clips to the video library,
                         here they really are gone once the retention sweep runs. */}
-                    {!billingEnabled && jobRetentionSeconds > 0 && (
+                    {!billingEnabled && retentionSeconds > 0 && (
                       <div className="px-3 py-2.5 rounded-input bg-paper3 border border-paper3 text-sm">
-                        <span className="text-ink">Clips are kept for {formatRetention(jobRetentionSeconds)}, then deleted.</span>{' '}
-                        <span className="text-muted">Download what you want to keep, or raise JOB_RETENTION_SECONDS in your env.</span>
+                        <span className="text-ink">Clips are kept for {formatRetention(retentionSeconds)}, then deleted.</span>{' '}
+                        <span className="text-muted">You can change project retention in Settings.</span>
                       </div>
                     )}
                   </div>
                 )}
 
+                {projectSaveErrors[jobId] && (
+                  <div className="flex items-center gap-3 p-2 text-sm text-warn" role="status">
+                    <span>{projectSaveErrors[jobId]}</span>
+                    <button type="button" className="btn-quiet" onClick={() => projectEdits.flush(jobId, true)}>
+                      retry save
+                    </button>
+                  </div>
+                )}
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
+                  {earlyPreviewCard && <div className="mb-3">{earlyPreviewCard}</div>}
+                  {status === 'complete' && <SelectionNote selection={results?.selection} replacement={results?.replacement} />}
+                  {replaceError && <p className="mb-3 text-sm text-danger" role="alert">{replaceError}</p>}
+                  {status === 'complete' && results?.clips?.length > 1 && (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                      <label className="flex items-center gap-1.5 text-muted">Sort
+                        <select className="input-field py-1 text-xs w-auto" value={clipOrder} onChange={(e) => setClipOrder(e.target.value)}>
+                          {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                        </select>
+                      </label>
+                      {attentionCount > 0 && (
+                        <button type="button" aria-pressed={attentionOnly} onClick={() => setAttentionOnly((on) => !on)}
+                          className={`btn-quiet px-2.5 py-1 ${attentionOnly ? 'text-warn' : ''}`}>
+                          <AlertTriangle size={13} /> {attentionOnly ? 'Show all clips' : `${attentionCount} to look at before posting`}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {status === 'complete' && jobId && results?.clips?.length >= 3 && (
+                    <ClipCollections jobId={jobId} clips={results.clips} geminiApiKey={apiKey} localMode={localMode} />
+                  )}
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
-                      {rankedClips.map(({ clip, index: i }) => (
+                      {(status === 'complete' ? shownClips : rankedClips).map(({ clip, index: i }) => (
                         <ResultCard
                           key={`${jobId}-${i}-${clip.video_url || ''}`}
                           clip={clip}
@@ -2654,40 +3283,45 @@ function App() {
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
+                          onReplaceClip={status === 'complete' && canReplace(results, localMode) ? handleReplaceClip : null}
                           onModeChanged={status === 'processing' ? null : handleClipRerendered}
                           onUpgrade={isManaged ? openUpsell : null}
-                          initialState={projectState?.clips?.find((c) => c.index === i) || null}
+                          initialState={projectState?.clips?.find((c) => c.index === i
+                            && (!c.server_file || clip.video_url?.endsWith(`/${c.server_file}`))) || null}
                           onStateChange={handleClipStateChange}
                           durable={durableClips[i]}
                           uploadPostKey={uploadPostKey}
+                          providerConfigured={localUploadPostConfigured}
+                          postizConfigured={localPostizConfigured}
                           uploadUserId={uploadUserId}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
+                          elevenLabsServerKey={localElevenLabsConfigured}
                           isManaged={isManaged}
                           connectedPlatforms={(userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected ?? null}
                           onConnectSocials={isManaged ? handleConnectSocials : null}
                           onPlay={(time) => handleClipPlay(time)}
                           onPause={handleClipPause}
                           onBulkSubtitle={handleBulkSubtitles}
+                          registerBulkCaption={registerBulkCaption}
                           clipCount={results.clips.length}
                           bulkProgress={bulkSub}
                         />
                       ))}
                     </div>
                   ) : (
-                    status === 'processing' ? (
+                    status === 'processing' && !earlyPreviewCard ? (
                       <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-muted space-y-3 text-center px-4">
                         <Loader2 size={28} className="animate-spin text-brass" />
                         <p className="text-sm lowercase">
-                          {clipsMaking ? `Making ${progress.total} ${progress.total === 1 ? 'clip' : 'clips'}...` : 'Waiting for clips...'}
-                        </p>
-                        <p className="text-xs text-muted/80 max-w-[26ch] leading-snug">
-                          They appear here one by one as each finishes rendering.
+                          {indexingTranscript ? 'Review will reopen when transcription finishes' : 'Waiting for the first clip'}
                         </p>
                       </div>
+                    ) : results?.no_highlights ? (
+                      <p className="text-sm text-muted">No moments with a clear payoff were found.</p>
                     ) : status === 'error' ? (
-                      <div className="h-full min-h-[120px] flex flex-col items-center justify-center text-danger space-y-2">
-                        <p>Generation failed.</p>
+                      <div className="h-full min-h-[120px] flex items-center justify-center text-muted text-sm">
+                        <p>No clips available</p>
                       </div>
                     ) : null
                   )}
@@ -2710,11 +3344,7 @@ function App() {
         isOpen={showKeyModal}
         onClose={() => setShowKeyModal(false)}
         eyebrow="SETUP"
-        title={!geminiOk && !uploadPostKey
-          ? 'Required API Keys Missing'
-          : !geminiOk
-            ? 'Gemini API Key Required'
-            : 'Upload-Post API Key Required'}
+        title="Set up highlight selection"
         footer={
           <div className="flex gap-3">
             <button
@@ -2734,7 +3364,7 @@ function App() {
       >
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            OpenShorts needs both a <strong className="text-ink2">Gemini</strong> API key and an <strong className="text-ink2">Upload-Post</strong> API key. Both have free tiers.
+            Choose a local language model in Settings or enter a Gemini key below.
           </p>
 
           {/* Gemini block */}
@@ -2752,7 +3382,7 @@ function App() {
                   <li>Copy the key and paste it below</li>
                 </ol>
                 <input
-                  type="text"
+                  type="password"
                   placeholder="Paste your Gemini API key here..."
                   className="input-field"
                   onKeyDown={(e) => {
@@ -2765,48 +3395,44 @@ function App() {
             )}
           </div>
 
-          {/* Upload-Post block */}
-          <div className={`rounded-input p-4 space-y-2 border ${!uploadPostKey ? 'border-rule2' : 'border-rule opacity-70'}`}>
-            <p className="text-xs font-medium text-ink flex items-center gap-2">
-              {uploadPostKey ? <Check size={12} className="text-ok" /> : <AlertTriangle size={12} className="text-warn" />}
-              Upload-Post API Key {uploadPostKey && <span className="text-ok">— set</span>}
-            </p>
-            {!uploadPostKey && (
-              <>
-                <p className="text-xs text-muted">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts. Free tier available, no credit card needed.
-                </p>
-                <ol className="text-xs text-muted space-y-1 list-decimal list-inside">
-                  <li>Register at <a href="https://app.upload-post.com/login" target="_blank" rel="noopener noreferrer" className="text-brass underline">app.upload-post.com</a></li>
-                  <li>Connect your TikTok, Instagram, or YouTube accounts</li>
-                  <li>Go to <a href="https://app.upload-post.com/api-keys" target="_blank" rel="noopener noreferrer" className="text-brass underline">API Keys</a> and generate one</li>
-                  <li>Paste it below</li>
-                </ol>
-                <input
-                  type="text"
-                  placeholder="Paste your Upload-Post API key here..."
-                  className="input-field"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && e.target.value.trim()) {
-                      setUploadPostKey(e.target.value.trim());
-                    }
-                  }}
-                />
-              </>
-            )}
-          </div>
         </div>
       </Modal>
 
       <ScheduleWeekModal
         isOpen={showScheduleWeek}
         onClose={() => setShowScheduleWeek(false)}
+        onViewCalendar={() => {
+          setShowScheduleWeek(false);
+          setShowContentCalendar(true);
+        }}
         clips={results?.clips || []}
         jobId={jobId}
         uploadPostKey={uploadPostKey}
+        providerConfigured={localUploadPostConfigured}
         uploadUserId={uploadUserId}
         isManaged={isManaged}
       />
+      {showContentCalendar && (
+        <ContentCalendar
+          key={isManaged ? 'managed' : uploadUserId}
+          isManaged={isManaged}
+          uploadPostKey={uploadPostKey}
+          providerConfigured={localUploadPostConfigured}
+          uploadUserId={uploadUserId}
+          onConnect={() => {
+            setShowContentCalendar(false);
+            handleConnectSocials();
+          }}
+          onClose={() => setShowContentCalendar(false)}
+        />
+      )}
+      {deleteTarget && (
+        <DeleteProjectDialog
+          project={deleteTarget}
+          onClose={() => setDeleteTarget(null)}
+          onDeleted={handleProjectDeleted}
+        />
+      )}
 
       {/* Pre-flight quality gate */}
       {qualityGate && (
@@ -2835,23 +3461,31 @@ function App() {
       )}
 
 
-      {editingClip !== null && results?.clips?.[editingClip] && (
+      {editingClipData && (
         <ClipEditor
           jobId={jobId}
           clipIndex={editingClip}
-          clipTitle={results.clips[editingClip].video_title_for_youtube_short || ''}
+          clipTitle={editingClipData.video_title_for_youtube_short || ''}
           onClose={() => setEditingClip(null)}
           onRerendered={handleClipRerendered}
         />
       )}
-      {reframingClip !== null && results?.clips?.[reframingClip] && (
+      {reframingClipData && (
         <ReframeEditor
           jobId={jobId}
           clipIndex={reframingClip}
-          clipTitle={results.clips[reframingClip].video_title_for_youtube_short || ''}
+          clipTitle={reframingClipData.video_title_for_youtube_short || ''}
+          showLayoutPresets={localMode}
           onClose={() => setReframingClip(null)}
           onReframed={handleClipRerendered}
         />
+      )}
+      {openDiscoveryPreview?.jobId === jobId && (
+        <Modal isOpen onClose={() => setOpenDiscoveryPreview(null)} size="lg" title="Early candidate preview">
+          <DiscoveryPreview key={jobId} preview={openDiscoveryPreview} retry={earlyExport?.status === 'failed'}
+            onExport={openDiscoveryPreview.can_export && (!earlyExport || earlyExport.status === 'failed')
+              ? handleApproveEarlyPreview : undefined} />
+        </Modal>
       )}
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} queued={typeof peekPendingJob()?.data?.payload === 'string'} />}
       {showSurvey && <OnboardingSurvey onDone={() => setSurveyDone(true)} />}

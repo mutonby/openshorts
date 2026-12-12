@@ -105,7 +105,10 @@ def youtube_non_video_reason(url):
     host = (parts.hostname or "").lower()
     if host == "youtu.be":
         return None if parts.path.strip("/") else "youtu.be link without a video id"
-    if not (host == "youtube.com" or host.endswith(".youtube.com")):
+    # youtube-nocookie.com is YouTube too (main.is_youtube_url routes it
+    # with the account and the paid chain): the same allowlist applies.
+    if not (host in ("youtube.com", "youtube-nocookie.com")
+            or host.endswith((".youtube.com", ".youtube-nocookie.com"))):
         return None
     path = parts.path.rstrip("/") or "/"
     segments = [seg for seg in path.split("/") if seg]

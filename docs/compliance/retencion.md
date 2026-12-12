@@ -22,13 +22,12 @@ alargarlos por encima de lo que dice la política sin actualizarla.
 | Subidas pendientes de trabajo (huecos de subida para agentes) | **6 h** | `app._sweep_pending_uploads`, `UPLOAD_TTL_SECONDS` |
 | Ficheros en `uploads/` | **1 h** (misma vuelta del barrido) | `app.cleanup_jobs` |
 | **Miniaturas generadas y fotogramas muestreados** (`output/thumbnails/<sesión>`) — recortes de la cara del presentador | **24 h desde la última descarga**; servir un fichero reinicia el reloj | `app._sweep_thumbnail_sessions`, `THUMBNAIL_RETENTION_SECONDS` |
-| **Fotos de actor subidas** (`output/actor_uploads/*.png`) — fotografías de personas | **1 h** (el reloj del trabajo) | `app._sweep_actor_uploads`, `ACTOR_UPLOAD_RETENTION_SECONDS` |
+| **Fotos de actor subidas** (`output/saas_actors_<id>` y el directorio anterior `output/actor_uploads/`) — fotografías de personas | **1 h** desde la última escritura | `app._sweep_actor_uploads`, `ACTOR_UPLOAD_RETENTION_SECONDS` |
 | Tope de disco: se purgan los trabajos más antiguos por encima del límite | Al superarlo, salvo los tocados en los últimos 30 minutos | `app._enforce_output_size_cap`, `OUTPUT_MAX_GB`, `OUTPUT_CAP_GRACE_SECONDS` |
 
-Antes del 4-sep-2026 las dos filas en negrita **no tenían ningún plazo**: el
-barrido horario salta deliberadamente `output/thumbnails`, y `actor_uploads`
-solo desaparecía cuando el directorio entero envejecía como si fuese un
-trabajo, es decir una hora después de la *última* subida de cualquier usuario.
+El reloj de una miniatura se actualiza al servir una imagen a un usuario
+autorizado o al reutilizar la sesión. La foto de actor elegida para generar un
+vídeo se copia al directorio del trabajo y sigue el plazo de ese directorio.
 
 ## 2. Contenido del usuario en almacenamiento durable (Cloudflare R2)
 
@@ -88,8 +87,8 @@ trabajo, es decir una hora después de la *última* subida de cualquier usuario.
   depende del demonio de Docker del host.
 - **Programar `ops/pg_backup.sh`** en el host de la base de datos y hacer **una
   restauración de prueba**.
-- **Retención en OpenPanel**: confirmar en la instancia
-  (`openpanel.fotoexamen.com`) que los perfiles caducan a 13 meses y los eventos
+- **Retención en OpenPanel**: confirmar en la instancia configurada en
+  `OPENPANEL_API_URL` que los perfiles caducan a 13 meses y los eventos
   a 25, y borrar el perfil por `profileId` cuando llega el evento
   `AccountDeleted`.
 - **Purga de cuentas gratuitas inactivas** (p. ej. 24 meses sin acceso, con

@@ -18,7 +18,7 @@ already uses for posting) and switches Autopilot on. From then on:
    schedules the best clips on their connected accounts, one a day.
 
 Why this exists: most subscribers used the product on one day and never came
-back (6 of 33 retained subscribers had used it on 3+ distinct days, sep-2026).
+back (few retained subscribers had used it on 3+ distinct days).
 Value that arrives every week without the user doing anything is the lever.
 
 Guard rails, each one a cost that would otherwise scale with the channel:
@@ -39,6 +39,7 @@ tick, and instead of the first ``max_minutes`` of a stream (usually the
 ids are stored as ``twitch:<id>`` so they can never collide with YouTube ids.
 """
 import asyncio
+import hashlib
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -46,7 +47,7 @@ from typing import Iterable, List, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -150,22 +151,29 @@ def pick_new_videos(media: Iterable[dict], baseline: Optional[datetime],
     return out
 
 
-def rank_clips(clips: List[dict], n: int) -> List[int]:
+def rank_clips(clips: List[dict], n: int, min_score: Optional[int] = None) -> List[int]:
     """Indices of the ``n`` clips worth publishing, best first.
 
     ``predicted_score`` is the second-pass virality score the selector already
-    computes; clips without one keep their pipeline order after the scored ones.
+    computes. A configured minimum keeps unscored clips in the project for
+    manual review. With no minimum they rank after the scored clips.
     """
     if n <= 0 or not clips:
         return []
 
-    def score(i):
-        try:
-            return float(clips[i].get("predicted_score"))
-        except (TypeError, ValueError):
+    def score(clip):
+        raw = clip.get("predicted_score")
+        if isinstance(raw, bool):
             return float("-inf")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return float("-inf")
+        return value if 0 <= value <= 100 else float("-inf")
 
-    order = sorted(range(len(clips)), key=lambda i: (-score(i), i))
+    scores = [score(clip) for clip in clips]
+    eligible_indices = (i for i, value in enumerate(scores) if min_score is None or value >= min_score)
+    order = sorted(eligible_indices, key=lambda i: (-scores[i], i))
     return order[:n]
 
 
@@ -242,6 +250,8 @@ REASON_MESSAGES = {
     "timeout": "The job did not finish. Try again.",
     "processing_failed": "Processing failed. Try again.",
     "publish_partial": "The clips are ready, but some could not be scheduled.",
+    "publish_score_not_met": "The clips are ready for review, but none met your minimum publishing score.",
+    "pinterest_board_unavailable": "Pinterest could not be scheduled. Choose an available board in Autopilot settings.",
 }
 ONLY_SHORTS_MESSAGE = (
     "The videos tried on this channel so far are all Shorts, and a Short has nothing left "
@@ -408,9 +418,9 @@ async def is_youtube_short(video_id: str) -> bool:
     """True when YouTube serves this id as a Short.
 
     ``/shorts/<id>`` answers 200 for a Short and redirects to ``/watch`` for a
-    regular video. From the prod servers (EU) YouTube first redirects every
-    request to consent.youtube.com, which read as "not a Short" and let a Short
-    through (22-sep-2026); the SOCS/CONSENT cookies skip that page. Any other
+    regular video. From some regions YouTube first redirects every request to
+    consent.youtube.com, which read as "not a Short" and let a Short through;
+    the SOCS/CONSENT cookies skip that page. Any other
     answer (a bot check) still reads as "not a Short" and the normal
     pipeline's own too-short gate applies.
     """
@@ -441,6 +451,7 @@ async def _upload_clip(profile: str, file_path: str, clip: dict, platforms: List
     }
     data.update(social_platforms.upload_fields(
         platforms, title=title, description=description,
+        pinterest_board_id=clip.get("pinterest_board_id"), source_credit_url=clip.get("source_credit_url"),
         tiktok_post_mode=os.environ.get("TIKTOK_POST_MODE", "MEDIA_UPLOAD").strip()))
     files = {"video": (os.path.basename(file_path), content, "video/mp4")}
     async with httpx.AsyncClient(timeout=300) as client:
@@ -547,6 +558,19 @@ async def _drop_run(run_id):
 # --------------------------------------------------------------------------- #
 # Submitting a job through the normal pipeline
 # --------------------------------------------------------------------------- #
+def _synthetic_client(user_id) -> str:
+    """The client address an Autopilot submission arrives from: one per user.
+
+    Without it every in-process submission came from httpx's default
+    127.0.0.1, so all users shared one per-IP rate-limit bucket and one
+    first-video grant (E-16). A unique-local IPv6 (fd00::/8, never global, so
+    geo lookups see no country, as before) derived from the account id keeps
+    each user's submissions in their own bucket and is stable across runs."""
+    digest = hashlib.sha256(f"autopilot:{user_id}".encode()).hexdigest()
+    groups = [digest[i:i + 4] for i in range(0, 28, 4)]
+    return "fd00:" + ":".join(groups)
+
+
 async def _submit(user_id, email, run_id, video_url: str, max_minutes: int,
                   source_range=None) -> dict:
     """``POST /api/process`` in-process, as the user, and record the outcome."""
@@ -568,8 +592,8 @@ async def _submit(user_id, email, run_id, video_url: str, max_minutes: int,
         body.pop("max_minutes", None)
         body["source_start"], body["source_end"] = source_range
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app),
-                                     base_url=base, timeout=600) as client:
+        transport = httpx.ASGITransport(app=_app, client=(_synthetic_client(user_id), 0))
+        async with httpx.AsyncClient(transport=transport, base_url=base, timeout=600) as client:
             resp = await client.post(
                 "/api/process", json=body,
                 headers={"Authorization": f"Bearer {token}",
@@ -633,7 +657,9 @@ async def twitch_stretch(video: dict, max_minutes: int):
     try:
         clips = await asyncio.to_thread(twitch_signals.fetch_viewer_clips,
                                         str(video.get("source_id") or ""))
-    except Exception:
+    except Exception as e:
+        print(f"⚠️  Autopilot: viewer clips unavailable, clipping from the start: "
+              f"{type(e).__name__}: {e}")
         return None
     stretch = twitch_signals.best_stretch(clips, total, length)
     if stretch:
@@ -769,7 +795,9 @@ async def on_job_finished(job_id: str, job: dict, failure_reason: Optional[str] 
     to_post = []
     if prefs and prefs.autopublish and platforms:
         n = max(0, min(MAX_CLIPS_TO_PUBLISH, prefs.clips_to_publish or DEFAULT_CLIPS_TO_PUBLISH))
-        to_post = rank_clips(clips, n)
+        to_post = rank_clips(clips, n, prefs.min_publish_score)
+        if prefs.min_publish_score is not None and not to_post:
+            await _update_run(run_id, reason="publish_score_not_met")
 
     # Our own email replaces the generic "clips ready" one for this job.
     job["email_sent"] = True
@@ -802,18 +830,31 @@ async def on_job_finished(job_id: str, job: dict, failure_reason: Optional[str] 
 async def _publish(run_id, profile, items, platforms, prefs):
     """Schedule the chosen clips, one a day. Runs in the background so the
     job slot is not held while the files upload."""
+    board_id = getattr(prefs, "pinterest_board_id", None)
+    reason = None
+    if "pinterest" in platforms:
+        try:
+            await social_platforms.validate_pinterest_board(settings.managed_upload_post_key, profile, board_id)
+        except social_platforms.PinterestBoardError:
+            platforms = [platform for platform in platforms if platform != "pinterest"]
+            reason = "pinterest_board_unavailable"
+            if not platforms:
+                await _update_run(run_id, posted_count=0, reason=reason)
+                return
     slots = schedule_slots(datetime.now(timezone.utc), len(items),
                            prefs.publish_hour if prefs.publish_hour is not None else DEFAULT_PUBLISH_HOUR,
                            prefs.timezone)
     posted = 0
     for (clip, path), when in zip(items, slots):
         try:
-            if await _upload_clip(profile, path, clip, platforms, when, prefs.timezone or "UTC"):
+            post_clip = {**clip, "source_credit_url": getattr(prefs, "source_credit_url", None),
+                         "pinterest_board_id": board_id}
+            if await _upload_clip(profile, path, post_clip, platforms, when, prefs.timezone or "UTC"):
                 posted += 1
         except Exception as e:
             print(f"⚠️  Autopilot publish error: {e}")
     await _update_run(run_id, posted_count=posted,
-                      reason=None if posted == len(items) else "publish_partial")
+                      reason=reason or (None if posted == len(items) else "publish_partial"))
 
 
 # --------------------------------------------------------------------------- #
@@ -825,6 +866,9 @@ class AutopilotUpdate(BaseModel):
     autopublish: Optional[bool] = None
     publish_platforms: Optional[List[str]] = None
     clips_to_publish: Optional[int] = None
+    min_publish_score: Optional[int] = Field(default=None, ge=0, le=100, strict=True)
+    source_credit_url: Optional[str] = Field(default=None, max_length=2083)
+    pinterest_board_id: Optional[str] = Field(default=None, pattern=social_platforms.PINTEREST_BOARD_ID)
     max_minutes: Optional[int] = None
     publish_hour: Optional[int] = None
     timezone: Optional[str] = None
@@ -842,6 +886,9 @@ def _settings_view(prefs: Optional[AutopilotSettings]) -> dict:
         "autopublish": bool(prefs and prefs.autopublish),
         "publish_platforms": clean_platforms(prefs.publish_platforms) if prefs else [],
         "clips_to_publish": (prefs.clips_to_publish if prefs else None) or DEFAULT_CLIPS_TO_PUBLISH,
+        "min_publish_score": prefs.min_publish_score if prefs else None,
+        "source_credit_url": prefs.source_credit_url if prefs else None,
+        "pinterest_board_id": prefs.pinterest_board_id if prefs else None,
         "max_minutes": (prefs.max_minutes if prefs else None) or DEFAULT_MAX_MINUTES,
         "publish_hour": prefs.publish_hour if prefs and prefs.publish_hour is not None
         else DEFAULT_PUBLISH_HOUR,
@@ -920,6 +967,13 @@ async def put_autopilot(payload: AutopilotUpdate, request: Request):
             "error": "plan_required",
             "message": "Autopilot is included in the Starter, Creator and Pro plans."})
 
+    if payload.pinterest_board_id is not None:
+        try:
+            await social_platforms.validate_pinterest_board(
+                settings.managed_upload_post_key, await _profile_for(user.id), payload.pinterest_board_id)
+        except social_platforms.PinterestBoardError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     async with database.session() as s:
         async with s.begin():
             prefs = await s.get(AutopilotSettings, user.id)
@@ -947,8 +1001,21 @@ async def put_autopilot(payload: AutopilotUpdate, request: Request):
                 prefs.autopublish = bool(payload.autopublish)
             if payload.publish_platforms is not None:
                 prefs.publish_platforms = clean_platforms(payload.publish_platforms)
+            if "pinterest_board_id" in payload.model_fields_set:
+                prefs.pinterest_board_id = payload.pinterest_board_id
+            if ({"publish_platforms", "pinterest_board_id"} & payload.model_fields_set
+                    and "pinterest" in (prefs.publish_platforms or []) and not prefs.pinterest_board_id):
+                raise HTTPException(status_code=400, detail="Choose a Pinterest board for automatic posts.")
             if payload.clips_to_publish is not None:
                 prefs.clips_to_publish = max(1, min(MAX_CLIPS_TO_PUBLISH, int(payload.clips_to_publish)))
+            if "min_publish_score" in payload.model_fields_set:
+                prefs.min_publish_score = payload.min_publish_score
+            if "source_credit_url" in payload.model_fields_set:
+                from pydantic import HttpUrl, TypeAdapter, ValidationError
+                try:
+                    prefs.source_credit_url = str(TypeAdapter(HttpUrl).validate_python(payload.source_credit_url)) if payload.source_credit_url else None
+                except ValidationError:
+                    raise HTTPException(status_code=400, detail="Enter a full HTTP or HTTPS source credit URL.")
             if payload.max_minutes is not None:
                 if int(payload.max_minutes) not in MAX_MINUTES_CHOICES:
                     raise HTTPException(status_code=400, detail="Unsupported max_minutes value.")

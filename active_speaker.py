@@ -19,6 +19,7 @@ which needs ffmpeg.
 """
 import os
 import subprocess
+from threading import Event, Timer
 
 import numpy as np
 
@@ -70,7 +71,7 @@ def mouth_region(box, frame_w, frame_h, scale=1.0):
     return x0, y0, x1, y1
 
 
-def audio_envelope(video_path, start_s, duration_s, window_s=WINDOW_SECONDS):
+def audio_envelope(video_path, start_s, duration_s, window_s=WINDOW_SECONDS, *, timeout=300):
     """Per-window RMS of the clip's audio, normalised to its own peak.
 
     Returns [] when the source has no audio track, which makes every window
@@ -79,11 +80,11 @@ def audio_envelope(video_path, start_s, duration_s, window_s=WINDOW_SECONDS):
     """
     try:
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", f"{start_s:.4f}",
+            ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start_s:.4f}",
              "-t", f"{duration_s:.4f}", "-i", video_path,
              "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=300).stdout
+            timeout=timeout).stdout
     except (subprocess.SubprocessError, OSError):
         return []
     if not raw:
@@ -231,7 +232,7 @@ def verdicts_for_scene(video_path, start_f, end_f, fps, centres):
 
 
 def decode_activity(video_path, start_s, duration_s, boxes, fps,
-                    window_s=WINDOW_SECONDS):
+                    window_s=WINDOW_SECONDS, *, sample_fps=None, timeout=None):
     """Mouth-movement score per speaker per window over one scene.
 
     Decodes the scene once at ANALYSIS_WIDTH and measures mean absolute
@@ -251,19 +252,30 @@ def decode_activity(video_path, start_s, duration_s, boxes, fps,
     small_h = max(int(orig_h * small_w / orig_w), 2)
     small_h += small_h % 2
     scale = orig_w / float(small_w)
-    frame_bytes = small_w * small_h * 3
 
     regions = [mouth_region(b, small_w, small_h, scale) for b in boxes]
 
+    filters = f"scale={small_w}:{small_h}"
+    if sample_fps:
+        filters = f"fps={sample_fps},{filters}"
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start_s:.4f}",
+               "-t", f"{duration_s:.4f}", "-i", video_path,
+               "-vf", filters, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-ss", f"{start_s:.4f}",
-         "-t", f"{duration_s:.4f}", "-i", video_path,
-         "-vf", f"scale={small_w}:{small_h}", "-f", "rawvideo",
-         "-pix_fmt", "gray", "-"],
+        command,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         bufsize=small_w * small_h * 4)
 
-    per_window = max(1, int(round(fps * window_s)))
+    expired = Event()
+
+    def stop_decode():
+        expired.set()
+        proc.kill()
+
+    watchdog = Timer(timeout, stop_decode) if timeout is not None else None
+    if watchdog:
+        watchdog.start()
+    per_window = max(1, int(round((sample_fps or fps) * window_s)))
     activity, bucket, prev = [], [], None
     try:
         while True:
@@ -284,6 +296,12 @@ def decode_activity(video_path, start_s, duration_s, boxes, fps,
     finally:
         proc.stdout.close()
         proc.wait()
+        if watchdog:
+            watchdog.cancel()
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(command, timeout)
+    if timeout is not None and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, command)
 
     if bucket:
         activity.append(np.mean(bucket, axis=0).tolist())

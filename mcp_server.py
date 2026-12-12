@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse, Response
 
 import mcp_ui
 import social_platforms
+from framing import FRAMING_METHODS
 from subtitles import CAPTION_PRESETS, line_budget
 
 router = APIRouter()
@@ -117,12 +118,46 @@ TOOLS = [
                     "enum": ["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow"],
                     "description": "Look of the hook text (with auto_hook). Default pill.",
                 },
+                "auto_hook_design": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["design"],
+                    "description": "Reusable opening title design. Applied to newly generated clips.",
+                    "properties": {
+                        "design": {
+                            "type": "object", "additionalProperties": False,
+                            "properties": {
+                                "shape": {"enum": ["pill", "box", "none"]},
+                                "text_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "background_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "outline_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "outline_width": {"type": "integer", "minimum": 0, "maximum": 20},
+                                "corner_radius": {"type": "integer", "minimum": 0, "maximum": 120},
+                                "text_case": {"enum": ["as_written", "uppercase"]},
+                            },
+                        },
+                        "font": {"enum": ["montserrat", "anton", "serif", None]},
+                        "size": {"enum": ["S", "M", "L"]},
+                        "position": {"enum": ["auto", "top", "center", "bottom"]},
+                        "style": {"enum": ["pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow"]},
+                    },
+                },
                 "captions": {
                     "type": "boolean",
                     "description": "Default true: burn word-level captions on every clip. Set false "
                                    "when the source already has subtitles burned in (they would "
                                    "stack) or the user wants clean clips; add_subtitles can still "
                                    "caption a clip later.",
+                },
+                "endcard_settings": {
+                    "type": "object", "additionalProperties": False,
+                    "description": "Optional end card appended after each finished clip. Artwork IDs are available on self-hosted installations.",
+                    "properties": {
+                        "text": {"type": "string", "maxLength": 96},
+                        "handle": {"type": "string", "maxLength": 40},
+                        "duration": {"type": "integer", "enum": [1, 2, 3]},
+                        "sound": {"type": "string", "enum": ["silent", "chime"]},
+                        "asset_id": {"type": "string", "pattern": "^[a-f0-9]{32}$", "description": "Self-hosted reusable artwork library ID."}
+                    }
                 },
                 "confirm_rights": {
                     "type": "boolean",
@@ -134,10 +169,26 @@ TOOLS = [
                               "enum": ["auto", "split", "screencast", "speaker_cut", "punch_in"]},
                     "description": "Optional extra reframe layouts. 'auto' lets AI pick per video.",
                 },
+                "framing_method": {
+                    "type": "string",
+                    "enum": list(FRAMING_METHODS),
+                    "description": "Framing for vertical or square clips. Auto uses motion and detail "
+                                   "without face detection. Legacy enables speaker-based layouts.",
+                },
+                "framing_focus": {
+                    "type": "string",
+                    "enum": ["auto", "streamer", "balanced", "gameplay"],
+                    "description": "Stream and game clips: how large the streamer's facecam is. "
+                                   "auto follows the moment (the streamer's reaction or the play).",
+                },
                 "output_format": {
                     "type": "string",
                     "enum": ["auto", "vertical", "horizontal", "square"],
                     "description": "Clip aspect. Default auto (vertical).",
+                },
+                "source_audio_language": {
+                    "type": "string",
+                    "description": "Audio track language offered by the source YouTube video, such as en or pt-BR.",
                 },
                 "webhook_url": {
                     "type": "string",
@@ -152,21 +203,44 @@ TOOLS = [
                     "description": "Set true to proceed after a needs_confirmation low-resolution warning.",
                 },
                 "target_clips": {
-                    "type": "integer", "minimum": 1, "maximum": 15,
+                    "type": "integer", "minimum": 1, "maximum": 60,
                     "description": "How many clips to aim for. A target, not a guarantee: "
                                    "fewer come back when the material doesn't hold them. "
-                                   "Default: the AI decides (usually 2-6).",
+                                   "Managed hosting allows up to 15. Default: the AI decides (usually 2-6).",
+                },
+                "exact_range": {
+                    "type": "boolean",
+                    "description": "Export the entire source or selected interval as one clip with no highlight selection or automatic cuts.",
+                },
+                "source_start": {
+                    "type": "number", "minimum": 0,
+                    "description": "Start time in the original source, in seconds. Omit to start at the beginning.",
+                },
+                "source_end": {
+                    "type": "number", "minimum": 0,
+                    "description": "End time in the original source, in seconds. Omit to use the end of the source.",
                 },
                 "clip_min_seconds": {
-                    "type": "number", "minimum": 5, "maximum": 175,
+                    "type": "number", "minimum": 5, "maximum": 595,
                     "description": "Minimum clip length in seconds (default 15).",
                 },
                 "clip_max_seconds": {
-                    "type": "number", "minimum": 10, "maximum": 180,
+                    "type": "number", "minimum": 10, "maximum": 600,
                     "description": "Maximum clip length in seconds (default 60). Must be ≥ 5s above the minimum.",
                 },
             },
             "required": ["confirm_rights"],
+        },
+    },
+    {
+        "name": "list_source_audio_tracks",
+        "title": "List YouTube audio languages",
+        "description": ("Look up audio language codes for a YouTube video. Pass a returned code as "
+                        "source_audio_language when creating clips."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"source_url": {"type": "string"}},
+            "required": ["source_url"],
         },
     },
     {
@@ -233,6 +307,22 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "list_jobs",
+        "title": "List your recent jobs",
+        "description": (
+            "Your most recent clip jobs and their status, newest first. Use it "
+            "to recover a job_id you lost or to see what is still processing, "
+            "then call get_job_status / list_clips with an id from here."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer",
+                          "description": "How many to return, newest first (default 50, max 200)."},
+            },
+        },
+    },
+    {
         "name": "add_subtitles",
         "title": "Burn styled captions onto a clip",
         "description": (
@@ -266,6 +356,7 @@ TOOLS = [
                            "description": "Karaoke active-word effect; 'highlight' = solid box behind it."},
                 "reveal": {"type": "boolean", "description": "Karaoke: words appear as they are spoken."},
                 "one_word": {"type": "boolean", "description": "Show one word at a time."},
+                "max_words": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Maximum words in each caption block."},
                 "shadow": {"type": "integer", "description": "Drop shadow depth 0-6."},
                 "border_width": {"type": "integer", "description": "Outline 0-10 (0 needs a shadow to stay readable)."},
                 "uppercase": {"type": "boolean"},
@@ -303,7 +394,8 @@ TOOLS = [
                         "required": ["start", "end"],
                     },
                     "minItems": 1,
-                    "description": "Ordered source segments the new clip is made of.",
+                    "maxItems": 12,
+                    "description": "Ordered source segments for a clip of up to 600 seconds total.",
                 },
                 "snap_to_words": {
                     "type": "boolean",
@@ -326,12 +418,23 @@ TOOLS = [
         },
     },
     {
+        "name": "list_pinterest_boards",
+        "title": "List Pinterest publishing boards",
+        "description": "List the connected Pinterest account's boards and their publishing IDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "profile": {"type": "string", "description": "The Upload-Post profile on a self-hosted instance."},
+            },
+        },
+    },
+    {
         "name": "publish_clip",
         "title": "Publish a clip to social platforms",
         "description": (
             "Post one clip to the user's connected accounts: TikTok (lands as a "
-            "draft in the app), Instagram, YouTube, Facebook, LinkedIn, Threads "
-            "or Bluesky, which publish directly. Requires "
+            "draft in the app), Instagram, YouTube, Facebook, LinkedIn, Threads, "
+            "Bluesky, X and Pinterest. Requires "
             "a connected social profile (cloud) or an Upload-Post key (self-host). "
             "Optionally schedule with an ISO-8601 scheduled_date."
         ),
@@ -348,6 +451,9 @@ TOOLS = [
                 "description": {"type": "string"},
                 "scheduled_date": {"type": "string", "description": "ISO-8601; omit to post now."},
                 "timezone": {"type": "string"},
+                "profile": {"type": "string", "description": "The Upload-Post profile on a self-hosted instance."},
+                "pinterest_board_id": {"type": "string", "pattern": social_platforms.PINTEREST_BOARD_ID,
+                                       "description": "Required for Pinterest. Use list_pinterest_boards."},
             },
             "required": ["job_id", "clip_index", "platforms"],
         },
@@ -407,13 +513,16 @@ TOOLS = [
 _READ = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True}
 _ANNOTATIONS = {
     "process_video": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+    "list_source_audio_tracks": {**_READ, "openWorldHint": True},
     "create_upload": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     "get_job_status": _READ,
     "list_clips": _READ,
     "get_quota": _READ,
+    "list_jobs": _READ,
     "add_subtitles": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     # Replaces the clip's current render with the new cut.
     "recut_clip": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+    "list_pinterest_boards": {**_READ, "openWorldHint": True},
     "publish_clip": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
     # Writes a report for the OpenShorts team; nothing of the user's changes.
     "send_feedback": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
@@ -427,8 +536,24 @@ for _tool in TOOLS:
 # --------------------------------------------------------------------------- #
 def _client(request: Request) -> httpx.AsyncClient:
     headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD_HEADERS}
+    # The inner request is the agent's own request: it keeps the caller's
+    # address (already resolved from the proxy headers) and the proxy's country
+    # header. With the transport's default 127.0.0.1 every MCP user shared one
+    # rate-limit bucket and one first-video grant, and skipped the free slow
+    # lane and its brake.
+    try:
+        from cloud.queue_mode import country_header
+        country = country_header()
+    except Exception:
+        country = ""
+    if country and request.headers.get(country):
+        headers[country] = request.headers[country]
+    # Optional: a caller may hand in any object with .app and .headers
+    # (mcp_stdio's contract); without an address the in-process default stands.
+    client = getattr(request, "client", None)
+    peer = (client.host, client.port or 0) if client else ("127.0.0.1", 123)
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False),
+        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False, client=peer),
         base_url="http://openshorts.internal",
         headers=headers,
         timeout=300.0,
@@ -462,16 +587,17 @@ async def _tool_process_video(client, args):
         "webhook_url": args.get("webhook_url"),
         "webhook_secret": args.get("webhook_secret"),
     }
-    for k in ("target_clips", "clip_min_seconds", "clip_max_seconds", "captions"):
+    for k in ("target_clips", "clip_min_seconds", "clip_max_seconds", "captions", "framing_method",
+              "framing_focus", "source_audio_language", "exact_range", "source_start", "source_end",
+              "endcard_settings", "auto_hook_design"):
         if args.get(k) is not None:
             body[k] = args[k]
     # Same default as the dashboard: hook on unless the caller opts out. The
     # REST endpoint keeps "absent = off" for older integrations; the MCP
     # tool is newer than the hook and its users expect the dashboard output.
-    if args.get("auto_hook", True):
-        body["auto_hook"] = True
-        if args.get("hook_style"):
-            body["auto_hook_style"] = args["hook_style"]
+    body["auto_hook"] = args.get("auto_hook", not args.get("exact_range"))
+    if body["auto_hook"] and args.get("hook_style"):
+        body["auto_hook_style"] = args["hook_style"]
     resp = await client.post("/api/process", json=body)
     if resp.status_code >= 400:
         return _api_error(resp), True
@@ -483,6 +609,13 @@ async def _tool_process_video(client, args):
     data["hint"] = ("Processing takes minutes. Poll get_job_status every 30-60s"
                     + ("" if body["webhook_url"] else " (or re-run with webhook_url for a callback)") + ".")
     return data, False
+
+
+async def _tool_list_source_audio_tracks(client, args):
+    resp = await client.post("/api/process/audio-tracks", json={"url": args.get("source_url")})
+    if resp.status_code >= 400:
+        return _api_error(resp), True
+    return resp.json(), False
 
 
 async def _tool_create_upload(client, args):
@@ -563,8 +696,9 @@ def _clip_summaries(job_id, result):
     out = []
     for i, clip in enumerate(result.get("clips") or []):
         rel = clip.get("video_url") or ""
+        index = clip.get("clip_index")
         out.append({
-            "index": i,
+            "index": index if type(index) is int else i,
             "title": clip.get("title") or clip.get("video_title_for_youtube_short"),
             "duration_seconds": (round(clip["end"] - clip["start"], 1)
                                  if isinstance(clip.get("start"), (int, float))
@@ -610,11 +744,21 @@ async def _tool_get_quota(client, args):
     return out, False
 
 
+async def _tool_list_jobs(client, args):
+    params = {}
+    if args.get("limit") is not None:
+        params["limit"] = args["limit"]
+    resp = await client.get("/api/jobs", params=params)
+    if resp.status_code >= 400:
+        return _api_error(resp), True
+    return resp.json(), False
+
+
 async def _tool_add_subtitles(client, args):
     body = {"job_id": args["job_id"], "clip_index": args["clip_index"]}
     for k in ("preset", "style", "position", "font_size", "font_name", "font_color",
               "highlight_color", "effect", "reveal", "shadow", "border_width",
-              "uppercase"):
+              "uppercase", "max_words"):
         if args.get(k) is not None:
             body[k] = args[k]
     if args.get("one_word"):
@@ -645,12 +789,22 @@ async def _tool_recut_clip(client, args):
     return _with_download_url(resp.json()), False
 
 
+async def _tool_list_pinterest_boards(client, args):
+    params = {"user": args["profile"]} if args.get("profile") else {}
+    response = await client.get("/api/social/pinterest-boards", params=params)
+    if response.status_code >= 400:
+        return _api_error(response), True
+    return response.json(), False
+
+
 async def _tool_publish_clip(client, args):
     body = {"job_id": args["job_id"], "clip_index": args["clip_index"],
             "platforms": args["platforms"]}
-    for k in ("title", "description", "scheduled_date", "timezone"):
+    for k in ("title", "description", "scheduled_date", "timezone", "pinterest_board_id"):
         if args.get(k) is not None:
             body[k] = args[k]
+    if args.get("profile"):
+        body["user_id"] = args["profile"]
     resp = await _job_call(client, "POST", "/api/social/post", args["job_id"], json=body)
     if resp.status_code >= 400:
         return _api_error(resp), True
@@ -680,12 +834,15 @@ async def _tool_send_feedback(client, args):
 
 _TOOL_IMPLS = {
     "process_video": _tool_process_video,
+    "list_source_audio_tracks": _tool_list_source_audio_tracks,
     "create_upload": _tool_create_upload,
     "get_job_status": _tool_get_job_status,
     "list_clips": _tool_list_clips,
     "get_quota": _tool_get_quota,
+    "list_jobs": _tool_list_jobs,
     "add_subtitles": _tool_add_subtitles,
     "recut_clip": _tool_recut_clip,
+    "list_pinterest_boards": _tool_list_pinterest_boards,
     "publish_clip": _tool_publish_clip,
     "send_feedback": _tool_send_feedback,
 }

@@ -62,6 +62,8 @@ def _endpoint(status):
 def tracked(monkeypatch):
     box = []
     monkeypatch.setenv("OPENPANEL_CLIENT_ID", "cid")
+    # No built-in default host any more (E-06): the endpoint comes from env.
+    monkeypatch.setenv("OPENPANEL_API_URL", "https://analytics.example")
 
     async def fake_user(request):
         return SimpleNamespace(id="u1", plan="starter")

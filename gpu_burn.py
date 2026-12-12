@@ -61,7 +61,8 @@ def parse_mark(make_filter, video_w, video_h):
     scale/format/colorchannelmixer chain + overlay this module reproduces."""
     try:
         graph = make_filter(video_w, video_h, video="[v]", logo="[l]", out="[o]")
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ gpu_burn: the mark filter could not be built ({type(e).__name__}: {e}); burning with ffmpeg")
         return None
     m = _MARK.match(graph or "")
     if not m:

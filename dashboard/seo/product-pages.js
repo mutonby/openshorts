@@ -479,7 +479,7 @@ const ugcGenerator = () => ({
   },
   tldr: [
     `OpenShorts' AI Shorts turns a product URL or a short description into a vertical UGC-style ad: Gemini researches the product and writes 20 to 25 second scripts (hook, problem, solution, demo, call to action), an AI actor says it with lip-synced voice, two b-roll inserts cover the problem and the product, and the captions are burned in. Output is a 1080x1920 MP4 for TikTok, Reels and Shorts.`,
-    `The video generation runs on your own fal.ai and ElevenLabs keys: about ${UGC.lowCost} a video in Low Cost mode and about ${UGC.premium} in Premium, billed by those providers. On OpenShorts Cloud the scripts come out of your plan's minutes, the free plan included; self-hosted, OpenShorts is free under MIT and you add a Gemini key.`,
+    `The video generation runs on your own fal.ai and ElevenLabs keys: about ${UGC.lowCost} a video in Low Cost mode and about ${UGC.premium} in Premium, billed by those providers. On OpenShorts Cloud the scripts come out of your plan's minutes, the free plan included, with paid plans from $${CLOUD.lowPrice}/month; self-hosted, OpenShorts is free under MIT and you add a Gemini key.`,
   ],
   body: `
 <h2>What AI UGC is, and what this generator makes</h2>
@@ -700,7 +700,7 @@ const ARCADS_PATH = '/alternatives/arcads'
 const arcadsFaq = [
   { q: 'What is a cheaper alternative to Arcads?', a: `OpenShorts AI Shorts, if you would rather pay per video than per month: about ${UGC.lowCost} a video in Low Cost mode (about ${UGC.premium} in Premium), billed by fal.ai and ElevenLabs on your own keys, with no avatar quota. OpenShorts itself is free to self-host under MIT, or from $${STARTER.monthly.price}/month hosted.` },
   { q: 'How much does Arcads cost?', a: `Arcads does not publish its prices on its website (checked ${longDate(ARCADS.checked)}). Its help centre names the plans: ${ARCADS.plans}. The free trial is ${ARCADS.trial}.` },
-  { q: 'Is there a free Arcads alternative?', a: `Not for the video itself: lip-synced AI actors cost compute on every tool. With OpenShorts the scripts and product research run on the free plan, and the video is billed per piece by fal.ai and ElevenLabs on your keys, about ${UGC.lowCost} in Low Cost mode. Self-hosted, OpenShorts is free under MIT and you add a Gemini key.` },
+  { q: 'Is there a free Arcads alternative?', a: `Not for the video itself: lip-synced AI actors cost compute on every tool. With OpenShorts the scripts and product research run on the free plan, and the video is billed per piece by fal.ai and ElevenLabs on your keys, about ${UGC.lowCost} in Low Cost mode. Self-hosted, OpenShorts is free under MIT and you add a Gemini key; hosted plans run from $${CLOUD.lowPrice}/month.` },
   { q: 'What does OpenShorts AI Shorts make?', a: 'A 20 to 25 second vertical UGC-style ad from a product URL or description: hook, problem, solution, demo and call to action, said by a lip-synced AI actor, with two b-roll inserts and burned-in captions, as a 1080x1920 MP4. English and Spanish.' },
   { q: 'Where is Arcads better?', a: 'It is a dedicated UGC ad product with one subscription and no API keys to manage, a larger actor library, and more ad formats and workflows than a single 20-second structure. OpenShorts AI Shorts is narrower: one ad format, your own provider keys, open source code.' },
 ]

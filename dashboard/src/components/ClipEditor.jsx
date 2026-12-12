@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useReducer, useRef, useCallback, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useReducer, useRef, useCallback, useMemo, useDeferredValue, useId } from 'react';
 import {
     X, Loader2, Plus, Trash2, ChevronUp, ChevronDown, Scissors,
     AlertCircle, Undo2, Redo2, ChevronsRight, ChevronsLeft,
@@ -7,6 +7,17 @@ import {
 import { getApiUrl, withParam } from '../config';
 import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
+import { controlOwnsKey, useFocusTrap } from '../lib/focusTrap';
+import BrollEditor from './BrollEditor';
+import MusicEditor from './MusicEditor';
+import CueEffectsEditor from './CueEffectsEditor';
+import EndCardEditor from './EndCardEditor';
+import IntroLibraryEditor from './IntroLibraryEditor';
+import MediaLibraryPicker from './MediaLibraryPicker';
+import SpeechCleanup from './SpeechCleanup';
+import ContextualGraphics from './ContextualGraphics';
+import { brollSpans } from '../lib/brollTimeline';
+import { plainError } from '../lib/errors';
 
 // Full-screen clip editor: shows WHICH source segments a clip was cut from,
 // lets the user trim/extend/split/reorder them (word-snapped), and re-renders
@@ -14,12 +25,14 @@ import { useAuth } from '../contexts/AuthContext';
 
 const MIN_SEGMENT_SECONDS = 0.5;
 const SNAP_WINDOW_SECONDS = 0.35;
+const round3 = (t) => Math.round(t * 1000) / 1000;
 
 // Hiding the source is a working preference, not a per-clip one, so it sticks.
 const HIDE_SOURCE_KEY = 'openshorts_editor_hide_source';
 
 // Words per memoised transcript slice. See TranscriptChunk for why this exists.
 const CHUNK_WORDS = 50;
+const INITIAL_CAPTION_EXPORT = { pending: false, message: '', error: '' };
 
 // Segment edges round-trip through 3 decimals, so coverage arithmetic needs a
 // hair of tolerance before it calls a millisecond sliver "not rendered".
@@ -45,22 +58,36 @@ function totalOf(segments) {
     return segments.reduce((acc, s) => acc + (s.end - s.start), 0);
 }
 
+function editorSnapshot({ segments, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects }) {
+    return { segments, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects };
+}
+
 function editorReducer(state, action) {
     switch (action.type) {
         case 'init':
-            return { segments: action.segments, selected: 0, past: [], future: [], pendingBase: null };
+            return { segments: action.segments, broll: action.broll || [], colorFilter: action.colorFilter || 'original', music: action.music || null,
+                bottomVideoAssetId: action.bottomVideoAssetId || null, introId: action.introId || null, endcard: action.endcard || null,
+                cueEffects: action.cueEffects || [], selected: 0, past: [], future: [], pendingBase: null };
         case 'select':
             return { ...state, selected: action.index };
         // Live drag feedback: replaces segments without touching history; the
         // pre-drag snapshot is kept so the whole drag undoes as ONE step.
         case 'preview':
-            return { ...state, segments: action.segments, pendingBase: state.pendingBase || state.segments };
+            return { ...state, segments: action.segments, pendingBase: state.pendingBase || editorSnapshot(state) };
         case 'commit': {
-            const base = state.pendingBase || state.segments;
+            const base = state.pendingBase || editorSnapshot(state);
+            const next = action.segments || state.segments;
             return {
                 ...state,
-                segments: action.segments,
-                selected: Math.min(action.select ?? state.selected, action.segments.length - 1),
+                segments: next,
+                broll: action.broll ?? state.broll,
+                colorFilter: action.colorFilter ?? state.colorFilter,
+                music: 'music' in action ? action.music : state.music,
+                bottomVideoAssetId: 'bottomVideoAssetId' in action ? action.bottomVideoAssetId : state.bottomVideoAssetId,
+                introId: 'introId' in action ? action.introId : state.introId,
+                endcard: 'endcard' in action ? action.endcard : state.endcard,
+                cueEffects: action.cueEffects ?? state.cueEffects,
+                selected: Math.min(action.select ?? state.selected, next.length - 1),
                 past: [...state.past, base],
                 future: [],
                 pendingBase: null,
@@ -71,10 +98,10 @@ function editorReducer(state, action) {
             const prev = state.past[state.past.length - 1];
             return {
                 ...state,
-                segments: prev,
-                selected: Math.min(state.selected, prev.length - 1),
+                ...prev,
+                selected: Math.min(state.selected, prev.segments.length - 1),
                 past: state.past.slice(0, -1),
-                future: [state.segments, ...state.future],
+                future: [editorSnapshot(state), ...state.future],
                 pendingBase: null,
             };
         }
@@ -83,9 +110,9 @@ function editorReducer(state, action) {
             const next = state.future[0];
             return {
                 ...state,
-                segments: next,
-                selected: Math.min(state.selected, next.length - 1),
-                past: [...state.past, state.segments],
+                ...next,
+                selected: Math.min(state.selected, next.segments.length - 1),
+                past: [...state.past, editorSnapshot(state)],
                 future: state.future.slice(1),
                 pendingBase: null,
             };
@@ -99,20 +126,44 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const { refreshMe } = useAuth();
     const [edl, setEdl] = useState(null);
     const [loadError, setLoadError] = useState(null);
-    const [state, dispatch] = useReducer(editorReducer, { segments: [], selected: 0, past: [], future: [], pendingBase: null });
-    const { segments, selected } = state;
+    // The editor covers the page: it is a modal dialog for keyboard and
+    // screen-reader users too (focus moves in, stays in, and goes back).
+    const rootRef = useRef(null);
+    const titleId = useId();
+    useFocusTrap(rootRef, Boolean(edl || loadError));
+    const [state, dispatch] = useReducer(editorReducer, { segments: [], broll: [], colorFilter: 'original', music: null,
+        bottomVideoAssetId: null, introId: null, endcard: null, cueEffects: [], selected: 0, past: [], future: [], pendingBase: null });
+    const { segments, selected, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects } = state;
+    const [brollAssets, setBrollAssets] = useState([]);
+    const [renderedBroll, setRenderedBroll] = useState([]);
+    const [renderedFilter, setRenderedFilter] = useState('original');
+    const [musicAssets, setMusicAssets] = useState([]);
+    const [renderedMusic, setRenderedMusic] = useState(null);
+    const [renderedBottomVideo, setRenderedBottomVideo] = useState(null);
+    const [renderedIntro, setRenderedIntro] = useState({ id: null, duration: 0 });
+    const introOffset = renderedIntro.duration;
+    const [endcardAssets, setEndcardAssets] = useState([]);
+    const [renderedEndcard, setRenderedEndcard] = useState(null);
+    const [renderedCueEffects, setRenderedCueEffects] = useState([]);
+    const [savedGraphics, setSavedGraphics] = useState([]);
 
     const [snapToWords, setSnapToWords] = useState(true);
     const [reapplyCaptions, setReapplyCaptions] = useState(true);
+    const [renderedCaptions, setRenderedCaptions] = useState(true);
     // Framing override: 'auto' (classifier) | 'full' (whole frame) | 'track'.
     const [framing, setFraming] = useState('auto');
     const [renderedFraming, setRenderedFraming] = useState('auto');
     // The recipe of the currently RENDERED preview (playhead maps onto it).
     const [renderedSegments, setRenderedSegments] = useState(null);
     const [previewUrl, setPreviewUrl] = useState(null);
+    const [currentFile, setCurrentFile] = useState('');
+    const [canUndoCleanup, setCanUndoCleanup] = useState(false);
+    const [canUndoBroll, setCanUndoBroll] = useState(false);
+    const [canUndoGraphics, setCanUndoGraphics] = useState(false);
     const [rendering, setRendering] = useState(false);
     const [renderSeconds, setRenderSeconds] = useState(0);
     const [renderError, setRenderError] = useState(null);
+    const [captionExport, setCaptionExport] = useState(INITIAL_CAPTION_EXPORT);
     const [confirmClose, setConfirmClose] = useState(false);
     const [selectedWord, setSelectedWord] = useState(null);
     const [playhead, setPlayhead] = useState(0);
@@ -128,6 +179,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const [markOut, setMarkOut] = useState(null);
 
     const videoRef = useRef(null);
+    const endcardPreviewRef = useRef(false);
     const sourceRef = useRef(null);
     const clipTrackRef = useRef(null);
     const sourceTrackRef = useRef(null);
@@ -185,15 +237,42 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             try {
                 const data = await apiJson(`/api/clip/${jobId}/${clipIndex}/edl`);
                 if (cancelled) return;
+                // A recipe without segments cannot be edited: say so instead of
+                // failing on it below.
+                if (!Array.isArray(data?.segments) || data.segments.length === 0
+                    || !data.segments.every((s) => Number.isFinite(s?.start) && Number.isFinite(s?.end))) {
+                    throw new Error('This clip has no recipe that can be edited.');
+                }
                 setEdl(data);
-                dispatch({ type: 'init', segments: data.segments.map((s) => ({ ...s })) });
+                dispatch({ type: 'init', segments: data.segments.map((s) => ({ ...s })), broll: data.broll,
+                    colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
+                    introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
+                setBrollAssets(data.broll_assets || []);
+                setMusicAssets(data.music_assets || []);
+                setRenderedMusic(data.music || null);
+                setRenderedBottomVideo(data.bottom_video_asset_id || null);
+                setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
+                setRenderedEndcard(data.endcard || null);
+                setRenderedCueEffects(data.cue_effects || []);
+                setSavedGraphics(data.graphics || []);
+                setEndcardAssets(data.endcard_assets || []);
+                setRenderedBroll(data.broll || []);
+                setRenderedFilter(data.color_filter || 'original');
                 setRenderedSegments(data.segments.map((s) => ({ ...s })));
                 setFraming(data.framing || 'auto');
                 setRenderedFraming(data.framing || 'auto');
-                setReapplyCaptions(true);
+                setReapplyCaptions(data.has_captions ?? true);
+                setRenderedCaptions(data.has_captions ?? true);
+                setCurrentFile(data.current_file);
+                setCanUndoCleanup(data.can_undo_speech_cleanup === true);
+                setCanUndoBroll(data.can_undo_contextual_broll === true);
+                setCanUndoGraphics(data.can_undo_contextual_graphics === true);
                 setPreviewUrl(getApiUrl(`/videos/${jobId}/${data.current_file}`));
             } catch (e) {
-                if (!cancelled) setLoadError(e.detail || e.message || 'could not load the clip recipe');
+                if (!cancelled) {
+                    console.error(`Clip editor: loading the recipe of clip ${clipIndex + 1} failed`, e);
+                    setLoadError(plainError(e, 'could not load the clip recipe'));
+                }
             }
         })();
         return () => { cancelled = true; };
@@ -201,9 +280,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
     const words = useMemo(() => (edl?.words || []), [edl]);
     const sourceAvailable = !!edl?.source?.available;
+    const retainedRange = edl?.source?.retained_range;
+    const canReframe = sourceAvailable || !!retainedRange;
     const sourceDuration = edl?.source?.duration || 0;
     const canonical = useMemo(() => edl?.canonical_range || { start: 0, end: 0 }, [edl]);
-    const limits = edl?.limits || { max_segments: 12, min_segment_seconds: MIN_SEGMENT_SECONDS, max_total_seconds: 180 };
+    const limits = edl?.limits || { max_segments: 12, min_segment_seconds: MIN_SEGMENT_SECONDS, max_total_seconds: 600 };
     const minSeg = limits.min_segment_seconds || MIN_SEGMENT_SECONDS;
 
     // The source panel is on screen only when there IS a source and the user
@@ -212,29 +293,42 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const sourceOpen = sourceAvailable && showSource;
 
     const total = totalOf(segments);
+    const brollTimeline = useMemo(() => brollSpans(broll, segments, total), [broll, segments, total]);
     const dirty = useMemo(() => {
         if (!renderedSegments) return false;
         return JSON.stringify(segments) !== JSON.stringify(renderedSegments)
-            || framing !== renderedFraming;
-    }, [segments, renderedSegments, framing, renderedFraming]);
+            || framing !== renderedFraming || colorFilter !== renderedFilter
+            || reapplyCaptions !== renderedCaptions
+            || bottomVideoAssetId !== renderedBottomVideo
+            || introId !== renderedIntro.id
+            || JSON.stringify(endcard) !== JSON.stringify(renderedEndcard)
+            || JSON.stringify(cueEffects) !== JSON.stringify(renderedCueEffects)
+            || JSON.stringify(music) !== JSON.stringify(renderedMusic)
+            || JSON.stringify(broll) !== JSON.stringify(renderedBroll);
+    }, [segments, renderedSegments, framing, renderedFraming, reapplyCaptions, renderedCaptions,
+        broll, renderedBroll, colorFilter, renderedFilter,
+        music, renderedMusic, bottomVideoAssetId, renderedBottomVideo, introId, renderedIntro.id,
+        endcard, renderedEndcard, cueEffects, renderedCueEffects]);
 
     // Trim bounds: with the source gone, cuts must stay inside the range the
     // canonical file was rendered from.
     const bounds = sourceAvailable
         ? { lo: 0, hi: sourceDuration || Infinity }
-        : { lo: canonical.start, hi: canonical.end };
+        : { lo: retainedRange?.start ?? canonical.start, hi: retainedRange?.end ?? canonical.end };
 
     const outOfRange = useCallback(
-        (seg) => !sourceAvailable && (seg.start < canonical.start - 0.05 || seg.end > canonical.end + 0.05),
-        [sourceAvailable, canonical],
+        (seg) => !sourceAvailable && (seg.start < bounds.lo - 0.05 || seg.end > bounds.hi + 0.05),
+        [sourceAvailable, bounds.lo, bounds.hi],
     );
     const needsSourcePath = framing !== 'auto'
         || segments.some((s) => s.start < canonical.start - 0.05 || s.end > canonical.end + 0.05);
     const invalidSegments = segments.some(outOfRange);
     const overCaps = segments.length > limits.max_segments || total > limits.max_total_seconds;
     const canRender = !rendering && segments.length > 0 && !invalidSegments && !overCaps
-        && segments.every((s) => s.end - s.start >= minSeg)
-        && (framing === 'auto' || sourceAvailable);
+        && segments.every((s) => round3(s.end - s.start) >= minSeg
+            || (s.end > s.start && renderedSegments?.some((saved) =>
+                round3(saved.start) === round3(s.start) && round3(saved.end) === round3(s.end))))
+        && (framing === 'auto' || canReframe);
 
     // ---- helpers ------------------------------------------------------------
     const snapEdge = useCallback((t, kind) => {
@@ -468,7 +562,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             // Where this segment overlaps the rendered ones, and at what offset
             // into the file each overlap lands.
             const pieces = [];
-            let renAcc = 0;
+            let renAcc = introOffset;
             for (const r of renderedSegments) {
                 const lo = Math.max(seg.start, r.start);
                 const hi = Math.min(seg.end, r.end);
@@ -509,7 +603,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             clipAcc += segLen;
         }
         return spans;
-    }, [segments, renderedSegments, framing, renderedFraming]);
+    }, [segments, renderedSegments, framing, renderedFraming, introOffset]);
 
     const missingSeconds = useMemo(() => coverage.reduce(
         (acc, sp) => (sp.rendered === null ? acc + (sp.end - sp.start) : acc), 0), [coverage]);
@@ -615,6 +709,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         return last ? last.end : 0;
     }, [segments]);
 
+    const sourceToClip = useCallback((time) => {
+        let offset = 0;
+        for (const segment of segments) {
+            if (time >= segment.start && time < segment.end) return offset + time - segment.start;
+            offset += segment.end - segment.start;
+        }
+        return null;
+    }, [segments]);
+
     // Which coverage span the rendered file is playing through.
     const playSpanRef = useRef(0);
 
@@ -622,9 +725,28 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // pending) short-circuits to the old behaviour: no jumps, no bookkeeping.
     // Reaching a boundary the file cannot cross snaps currentTime BACK onto it:
     // the frame left on screen is the endpoint itself, not the overshoot.
+    // The play loop runs every frame so a trimmed endpoint is enforced to the
+    // frame, but moving the playhead state that often re-rendered the whole
+    // editor 60 times a second. While playing, the visible playhead moves at
+    // most ~15 times a second; a paused video and every jump stay exact.
+    const lastPlayheadRef = useRef(0);
+    const followPlayhead = useCallback((v, t) => {
+        if (!v.paused && Math.abs(t - lastPlayheadRef.current) < 1 / 15) return;
+        lastPlayheadRef.current = t;
+        setPlayhead(t);
+    }, []);
+
     const stepPlayback = useCallback((v) => {
         if (dragRef.current?.kind === 'scrub') return;   // seeks report a frame late
-        if (!dirty) { setPlayhead(v.currentTime); return; }
+        if (v.currentTime < introOffset) { setPlayhead(0); return; }
+        if (endcardPreviewRef.current) {
+            if (v.currentTime >= introOffset + totalOf(renderedSegments || segments) - COVERAGE_EPSILON) {
+                setPlayhead(totalOf(segments));
+                return;
+            }
+            endcardPreviewRef.current = false;
+        }
+        if (!dirty) { followPlayhead(v, Math.min(v.currentTime - introOffset, totalOf(segments))); return; }
 
         let i = playSpanRef.current;
         let sp = coverage[i];
@@ -632,7 +754,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
         const spEnd = sp.rendered !== null ? sp.rendered + (sp.end - sp.start) : null;
         if (spEnd !== null && v.currentTime < spEnd - COVERAGE_EPSILON) {
-            setPlayhead(sp.start + (v.currentTime - sp.rendered));
+            followPlayhead(v, sp.start + (v.currentTime - sp.rendered));
             return;
         }
 
@@ -651,7 +773,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         playSpanRef.current = i;
         setPlayhead(next.start);
         try { v.currentTime = next.rendered; } catch { /* not seekable yet */ }
-    }, [coverage, dirty, segments]);
+    }, [coverage, dirty, followPlayhead, introOffset, renderedSegments, segments]);
 
     const onClipTimeUpdate = useCallback((e) => stepPlayback(e.target), [stepPlayback]);
 
@@ -675,6 +797,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         playRafRef.current = requestAnimationFrame(tick);
     }, [stepPlayback, stopPlayLoop]);
     useEffect(() => stopPlayLoop, [stopPlayLoop]);
+    // Paused: the throttled playhead lands exactly where playback stopped.
+    const onClipPause = useCallback((e) => {
+        stopPlayLoop();
+        stepPlayback(e.target);
+    }, [stepPlayback, stopPlayLoop]);
 
     // The native controls scrub the FILE; bring that back onto the clip.
     const onClipSeeked = useCallback((e) => {
@@ -687,7 +814,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
     // Refuse to roll from a span the file cannot show — same reason as above.
     const onClipPlay = useCallback((e) => {
-        if (dirty) {
+        if (dirty && !endcardPreviewRef.current) {
             const sp = coverage[playSpanRef.current];
             if (sp && sp.rendered === null) { e.target.pause(); return; }
         }
@@ -746,7 +873,6 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     };
 
     // ---- three-point editing: mark in/out, then send to the clip ------------
-    const round3 = (t) => Math.round(t * 1000) / 1000;
 
     // The marks come off the monitor's own playhead, so "what I am looking at"
     // and "where the cut lands" are the same instant by construction.
@@ -786,8 +912,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     };
 
     // ---- keyboard -----------------------------------------------------------
+    // The handler reads this render's state through a ref, so the listener is
+    // added once instead of removed and added again on every render.
+    const onKeyRef = useRef(null);
     useEffect(() => {
-        const onKey = (e) => {
+        onKeyRef.current = (e) => {
+            if (e.defaultPrevented || e.target?.closest?.('dialog[open]')) return;
             const tag = (e.target?.tagName || '').toLowerCase();
             const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
             if (e.key === 'Escape') {
@@ -803,7 +933,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
                 e.preventDefault();
                 dispatch({ type: e.shiftKey ? 'redo' : 'undo' });
-            } else if (e.key === ' ') {
+            } else if (e.key === ' ' && !controlOwnsKey(e.target)) {
+                // Space on a focused button presses that button.
                 e.preventDefault();
                 const v = videoRef.current;
                 if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); }
@@ -827,9 +958,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 sendToClip('replace');
             }
         };
+    });
+    useEffect(() => {
+        const onKey = (e) => onKeyRef.current?.(e);
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    });
+    }, []);
 
     // ---- re-render ----------------------------------------------------------
     useEffect(() => {
@@ -838,6 +972,32 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
         const t = setInterval(() => setRenderSeconds((s) => s + 1), 1000);
         return () => clearInterval(t);
     }, [rendering]);
+
+    function acceptRender(data) {
+        const savedSegments = data.recipe.segments.map((s) => ({ ...s }));
+        setRenderedSegments(savedSegments);
+        setRenderedFraming(data.framing || 'auto');
+        setFraming(data.framing || 'auto');
+        setReapplyCaptions(data.has_captions ?? reapplyCaptions);
+        setRenderedCaptions(data.has_captions ?? reapplyCaptions);
+        dispatch({ type: 'init', segments: savedSegments, broll: data.broll,
+            colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
+            introId: data.intro_id, endcard: data.endcard, cueEffects: data.cue_effects });
+        setRenderedMusic(data.music || null);
+        setRenderedBottomVideo(data.bottom_video_asset_id || null);
+        setRenderedIntro({ id: data.intro_id || null, duration: data.intro_duration || 0 });
+        setRenderedEndcard(data.endcard || null);
+        setRenderedCueEffects(data.cue_effects || []);
+        setSavedGraphics(data.graphics || []);
+        setRenderedBroll(data.broll || []);
+        setRenderedFilter(data.color_filter || 'original');
+        setCurrentFile(data.new_video_url.split('?')[0].split('/').pop());
+        setCanUndoCleanup(data.can_undo_speech_cleanup === true);
+        setCanUndoBroll(data.can_undo_contextual_broll === true);
+        setCanUndoGraphics(data.can_undo_contextual_graphics === true);
+        setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
+        onRerendered?.(clipIndex, data);
+    }
 
     const doRender = async () => {
         if (!canRender) return;
@@ -854,6 +1014,14 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     snap_to_words: false, // boundaries are already word-snapped client-side
                     reapply_captions: reapplyCaptions,
                     framing,
+                    broll,
+                    bottom_video_asset_id: bottomVideoAssetId,
+                    color_filter: colorFilter,
+                    music,
+                    intro_id: introId,
+                    // A campaign's watermark and ending are put back by the server.
+                    ...(endcard?.campaign ? {} : { endcard }),
+                    cue_effects: cueEffects,
                 }),
             });
             if (!res.ok) {
@@ -861,13 +1029,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 try { detail = (await res.json()).detail || detail; } catch { /* keep fallback */ }
                 throw new Error(detail);
             }
-            const data = await res.json();
-            setRenderedSegments(data.recipe.segments.map((s) => ({ ...s })));
-            setRenderedFraming(data.framing || 'auto');
-            setFraming(data.framing || 'auto');
-            dispatch({ type: 'init', segments: data.recipe.segments.map((s) => ({ ...s })) });
-            setPreviewUrl(withParam(getApiUrl(data.new_video_url), 't', Date.now()));
-            onRerendered?.(clipIndex, data);
+            acceptRender(await res.json());
             refreshMe();
         } catch (e) {
             if (e instanceof QuotaError) {
@@ -875,12 +1037,76 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setRenderError(`not enough minutes left (needs ${e.minutesRequired ?? '?'}, ${e.minutesRemaining ?? 0} remaining)`);
                 openQuotaWall(e, 'clip_editor');
             } else {
-                setRenderError(e.message || 're-render failed');
+                setRenderError(plainError(e, 're-render failed'));
             }
         } finally {
             setRendering(false);
         }
     };
+
+    async function exportCaptions(format) {
+        if (dirty || rendering || captionExport.pending) return;
+        setCaptionExport({ ...INITIAL_CAPTION_EXPORT, pending: true });
+        try {
+            const response = await apiFetch(`/api/clip/${jobId}/${clipIndex}/captions?format=${format}`);
+            if (!response.ok) {
+                const body = await response.json().catch(() => ({}));
+                const detail = typeof body.detail === 'string' ? body.detail : 'Could not export captions.';
+                throw new Error(detail);
+            }
+            if (format === 'txt') {
+                if (!navigator.clipboard) throw new Error('Clipboard access is unavailable. You can download the SRT.');
+                await navigator.clipboard.writeText(await response.text());
+                setCaptionExport({ ...INITIAL_CAPTION_EXPORT, message: 'Captions copied.' });
+                return;
+            }
+            const url = URL.createObjectURL(await response.blob());
+            const download = document.createElement('a');
+            download.href = url;
+            download.download = `clip-${clipIndex + 1}.srt`;
+            document.body.appendChild(download);
+            download.click();
+            download.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setCaptionExport({ ...INITIAL_CAPTION_EXPORT, message: 'SRT download started.' });
+        } catch (error) {
+            setCaptionExport({ ...INITIAL_CAPTION_EXPORT, error: error?.message || 'Could not export captions.' });
+        }
+    }
+
+    // The saved cut as a Premiere / Final Cut / DaVinci Resolve project (+ EDL,
+    // SRT) in one zip: the editor rebuilds it from the source (nle_export.py).
+    async function exportProject() {
+        if (dirty || rendering || captionExport.pending) return;
+        setCaptionExport({ ...INITIAL_CAPTION_EXPORT, pending: true });
+        try {
+            const response = await apiFetch(`/api/clip/${jobId}/${clipIndex}/project-export`);
+            if (!response.ok) {
+                const body = await response.json().catch(() => ({}));
+                const detail = typeof body.detail === 'string' ? body.detail : 'Could not export the project.';
+                throw new Error(detail);
+            }
+            const url = URL.createObjectURL(await response.blob());
+            const download = document.createElement('a');
+            download.href = url;
+            download.download = `clip-${clipIndex + 1}-project.zip`;
+            document.body.appendChild(download);
+            download.click();
+            download.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setCaptionExport({
+                ...INITIAL_CAPTION_EXPORT,
+                message: 'Project download started: open the .xml in Premiere, the .fcpxml in Final Cut or Resolve.',
+            });
+        } catch (error) {
+            if (error instanceof QuotaError) {
+                setCaptionExport(INITIAL_CAPTION_EXPORT);
+                openQuotaWall(error, 'project_export');
+                return;
+            }
+            setCaptionExport({ ...INITIAL_CAPTION_EXPORT, error: error?.message || 'Could not export the project.' });
+        }
+    }
 
     // ---- transcript panel data ---------------------------------------------
     // The panel holds the WHOLE source transcript, not a window around the
@@ -946,13 +1172,23 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // Stable identity keeps every untouched chunk out of the re-render.
     const pickWord = useCallback((w) => {
         setSelectedWord((prev) => (prev && prev.s === w.s && prev.e === w.e ? null : w));
-        seekSource(w.s);
-    }, [seekSource]);
+        if (sourceOpen) {
+            seekSource(w.s);
+        } else {
+            const time = sourceToClip(w.s);
+            if (time !== null) {
+                setPlayhead(time);
+                const rendered = clipToRendered(time);
+                if (rendered !== null && videoRef.current) videoRef.current.currentTime = rendered;
+            }
+        }
+    }, [sourceOpen, seekSource, sourceToClip, clipToRendered]);
 
     // ---- render -------------------------------------------------------------
     if (loadError) {
         return (
-            <div className="fixed inset-0 z-[110] bg-black/70 flex items-center justify-center p-4 animate-fade" onMouseDown={onClose}>
+            <div ref={rootRef} role="alertdialog" aria-modal="true" aria-label={`Clip ${clipIndex + 1} editor could not open`}
+                className="fixed inset-0 z-[110] bg-black/70 flex items-center justify-center p-4 animate-fade" onMouseDown={onClose}>
                 <div className="card p-6 max-w-md" onMouseDown={(e) => e.stopPropagation()}>
                     <p className="eyebrow mb-2">EDITOR · CLIP {clipIndex + 1}</p>
                     <div className="flex items-center gap-2 text-danger text-sm"><AlertCircle size={16} /> {loadError}</div>
@@ -964,8 +1200,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
     if (!edl) {
         return (
-            <div className="fixed inset-0 z-[110] bg-paper/90 flex items-center justify-center animate-fade">
-                <div className="flex items-center gap-3 text-muted text-sm lowercase">
+            <div ref={rootRef} role="dialog" aria-modal="true" aria-busy="true" aria-label={`Clip ${clipIndex + 1} editor`}
+                className="fixed inset-0 z-[110] bg-paper/90 flex items-center justify-center animate-fade">
+                <div className="flex items-center gap-3 text-muted text-sm lowercase" role="status">
                     <Loader2 size={18} className="animate-spin text-brass" /> loading clip recipe…
                 </div>
             </div>
@@ -994,7 +1231,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             <div className="flex items-center justify-between mb-1.5 gap-3">
                 <p className="readout">
                     SOURCE · {fmt(sourceDuration)}{edl.source.duration_estimated ? ' (EST.)' : ''}
-                    {!sourceAvailable && ' · EXPIRED — TRIMS LIMITED TO THE ORIGINAL RANGE'}
+                    {!sourceAvailable && (retainedRange ? ' · RETAINED SOURCE RANGE' : ' · EXPIRED — TRIMS LIMITED TO THE ORIGINAL RANGE')}
                 </p>
                 {sourceAvailable && (
                     <p className="readout hidden xl:block truncate">
@@ -1092,12 +1329,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     );
 
     return (
-        <div className="fixed inset-0 z-[110] bg-paper flex flex-col animate-fade">
+        <div ref={rootRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
+            className="fixed inset-0 z-[110] bg-paper flex flex-col animate-fade">
             {/* header */}
             <div className="px-4 sm:px-6 pt-4 pb-3 border-b border-rule flex items-start justify-between gap-4 shrink-0">
                 <div className="min-w-0">
                     <p className="eyebrow mb-1">EDITOR · CLIP {clipIndex + 1}</p>
-                    <h2 className="font-display lowercase text-xl sm:text-2xl text-ink truncate">edit clip</h2>
+                    <h2 id={titleId} className="font-display lowercase text-xl sm:text-2xl text-ink truncate">
+                        edit clip<span className="sr-only"> {clipIndex + 1}</span>
+                    </h2>
                     {clipTitle && <p className="text-xs text-muted truncate mt-0.5">{clipTitle}</p>}
                     {/* Phone: the readouts move under the title — as a third
                         column they squeezed the title to two characters. */}
@@ -1150,8 +1390,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             <div className="flex-1 min-h-0 flex flex-col xl:flex-row gap-4 px-4 sm:px-6 py-4 overflow-y-auto xl:overflow-hidden select-none">
 
                 {/* ---- column 1 · source ---- */}
-                {sourceOpen && (
+                {(sourceOpen || words.length > 0) && (
                     <div className="flex-1 min-w-0 flex flex-col min-h-0 gap-2">
+                        {sourceOpen && (<>
                         <p className="eyebrow shrink-0">Source</p>
                         {/* The black hugs the picture instead of the column: a wide
                             box around a short 16:9 frame is exactly the dead space
@@ -1174,16 +1415,21 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                         {/* Two steps, shown as two: pick a range on the source, then
                             put it in the clip. Six controls in one undifferentiated
                             row read as six unrelated buttons. */}
-                        <div className="shrink-0 rounded-input border border-rule bg-paper2 p-2 flex items-stretch gap-3">
-                            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                        {/* Wraps instead of overlapping: in a narrow source column
+                            (1280-1400 px windows) the SEND step sat on top of the
+                            in/out buttons and swallowed their clicks. */}
+                        <div className="shrink-0 rounded-input border border-rule bg-paper2 p-2 flex flex-wrap items-stretch gap-x-3 gap-y-2">
+                            <div className="flex flex-wrap items-center gap-1.5 grow basis-64 min-w-0">
                                 <span className="readout shrink-0 text-muted">1 · MARK</span>
-                                <button onClick={() => markHere('in')} className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
-                                    <ChevronsRight size={12} /> in <span className="text-muted">i</span>
+                                <button onClick={() => markHere('in')} aria-keyshortcuts="i" aria-label="mark in at the source playhead"
+                                    className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
+                                    <ChevronsRight size={12} aria-hidden="true" /> in <span className="text-muted" aria-hidden="true">i</span>
                                 </button>
-                                <button onClick={() => markHere('out')} className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
-                                    <ChevronsLeft size={12} /> out <span className="text-muted">o</span>
+                                <button onClick={() => markHere('out')} aria-keyshortcuts="o" aria-label="mark out at the source playhead"
+                                    className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
+                                    <ChevronsLeft size={12} aria-hidden="true" /> out <span className="text-muted" aria-hidden="true">o</span>
                                 </button>
-                                <p className={`readout px-1 truncate ${markRange ? 'text-ink' : ''}`}>
+                                <p className={`readout px-1 truncate min-w-0 max-w-full ${markRange ? 'text-ink' : ''}`}>
                                     {markIn === null ? '—:——' : fmt(markIn)}
                                     {' → '}{markOut === null ? '—:——' : fmt(markOut)}
                                     {markRange && ` · ${fmt(markRange.end - markRange.start)}`}
@@ -1200,9 +1446,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 </button>
                             </div>
 
-                            <div className="w-px bg-[color:var(--color-rule-2)] shrink-0" />
-
-                            <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0 border-l border-[color:var(--color-rule-2)] pl-3">
                                 <span className="readout text-muted">2 · SEND</span>
                                 <button
                                     onClick={() => sendToClip('replace')}
@@ -1223,8 +1467,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             </div>
                         </div>
 
+                        </>)}
+
                         {/* transcript of the whole source */}
-                        <div className="shrink-0 h-[30%] min-h-[9rem] flex flex-col">
+                        <div className={`min-h-[9rem] flex flex-col ${sourceOpen ? 'shrink-0 h-[30%]' : 'flex-1'}`}>
                             <div className="flex items-center justify-between mb-1.5 gap-2 shrink-0">
                                 <p className="eyebrow">Transcript · full source</p>
                                 {/* Boundary actions live HERE, above the words they
@@ -1291,6 +1537,79 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     </div>
                 )}
 
+                <div className="xl:w-64 xl:shrink-0 overflow-y-auto space-y-4">
+                    <label className="block text-sm text-ink2">
+                        <span className="eyebrow block mb-2">Visual look</span>
+                        <select className="input-field" value={colorFilter} disabled={rendering}
+                            onChange={(e) => dispatch({ type: 'commit', colorFilter: e.target.value })}>
+                            {(edl.color_filters || [{ id: 'original', label: 'Original' }]).map((look) => (
+                                <option key={look.id} value={look.id}>{look.label}</option>
+                            ))}
+                        </select>
+                    </label>
+                    <BrollEditor jobId={jobId} clipIndex={clipIndex} assets={brollAssets} setAssets={setBrollAssets}
+                        layers={broll} setLayers={(layers) => dispatch({ type: 'commit', broll: layers })}
+                        bottomVideoAssetId={bottomVideoAssetId || renderedBottomVideo}
+                        contextual={edl.contextual_broll ? { previewUrl, currentFile, canUndo: canUndoBroll, hasDraft: dirty,
+                            onReview: () => { videoRef.current?.pause(); sourceRef.current?.pause(); }, onEdited: acceptRender } : null}
+                        spans={brollTimeline} segments={segments} total={total} maxLayers={edl.broll_max_layers || 12}
+                        playhead={playhead} selectedWord={selectedWord} seek={(time) => {
+                            setPlayhead(time);
+                            playSpanRef.current = spanIndexAt(time);
+                            const rendered = clipToRendered(time);
+                            if (videoRef.current && rendered !== null) videoRef.current.currentTime = rendered;
+                        }} disabled={rendering} />
+                    {edl.contextual_graphics && <ContextualGraphics jobId={jobId} clipIndex={clipIndex}
+                        previewUrl={previewUrl} currentFile={currentFile} graphics={savedGraphics} canUndo={canUndoGraphics}
+                        disabled={rendering} hasDraft={dirty}
+                        onReview={() => { videoRef.current?.pause(); sourceRef.current?.pause(); }} onEdited={acceptRender} />}
+                    <label className="block space-y-2 border-t border-rule pt-3 text-xs text-ink2">
+                        <span className="eyebrow block">Looping bottom video</span>
+                        <select className="input-field" value={bottomVideoAssetId || ''} disabled={rendering}
+                            onChange={(event) => dispatch({ type: 'commit', bottomVideoAssetId: event.target.value || null })}>
+                            <option value="">Off</option>
+                            {bottomVideoAssetId && !brollAssets.some((asset) => asset.id === bottomVideoAssetId) && (
+                                <option value={bottomVideoAssetId}>Unavailable video</option>
+                            )}
+                            {brollAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+                        </select>
+                        <span className="block text-muted">{brollAssets.length
+                            ? 'The selected video loops silently below the clip. Re-render to preview the layout.'
+                            : 'Upload a video in B-roll to use it in the bottom panel.'}</span>
+                    </label>
+                    <MediaLibraryPicker kind="loop" label="Browse original loops" action="Use as bottom video"
+                        jobId={jobId} clipIndex={clipIndex} disabled={rendering} onSelect={(asset) => {
+                            setBrollAssets((previous) => previous.some((item) => item.id === asset.id) ? previous : [...previous, asset]);
+                            dispatch({ type: 'commit', bottomVideoAssetId: asset.id });
+                        }} />
+                    <MusicEditor jobId={jobId} clipIndex={clipIndex} assets={musicAssets} setAssets={setMusicAssets}
+                        value={music} onChange={(config) => dispatch({ type: 'commit', music: config })} disabled={rendering} />
+                    <CueEffectsEditor jobId={jobId} clipIndex={clipIndex} cues={cueEffects} setCues={(cues) => dispatch({ type: 'commit', cueEffects: cues })}
+                        catalog={edl.cue_effects_catalog} maxCues={edl.cue_max_effects}
+                        audioAssets={musicAssets} setAudioAssets={setMusicAssets}
+                        segments={segments} playhead={playhead} selectedWord={selectedWord} videoUrl={previewUrl}
+                        getPreviewTime={clipToRendered} seek={(time) => {
+                            setPlayhead(time);
+                            playSpanRef.current = spanIndexAt(time);
+                            const rendered = clipToRendered(time);
+                            if (videoRef.current && rendered !== null) videoRef.current.currentTime = rendered;
+                            if (sourceOpen) seekSource(clipToSource(time));
+                        }} disabled={rendering} />
+                    <IntroLibraryEditor value={introId} onChange={(id) => dispatch({ type: 'commit', introId: id })} disabled={rendering} />
+                    {endcard?.campaign
+                        ? <p className="text-xs text-muted">The {endcard.campaign.name} watermark and ending are added again after every edit.</p>
+                        : <EndCardEditor jobId={jobId} clipIndex={clipIndex} assets={endcardAssets} setAssets={setEndcardAssets}
+                        value={endcard} onChange={(config) => dispatch({ type: 'commit', endcard: config })} disabled={rendering}
+                        hasSavedCard={!!renderedEndcard}
+                        preview={() => {
+                            if (videoRef.current && renderedEndcard) {
+                                endcardPreviewRef.current = true;
+                                videoRef.current.currentTime = introOffset + totalOf(renderedSegments || segments);
+                                videoRef.current.play().catch(() => {});
+                            }
+                        }} />}
+                </div>
+
                 {/* ---- column 2 · program ---- */}
                 {/* Sized to the 9:16 preview plus enough track to aim with, rather
                     than an equal share: a wider column here is just black beside a
@@ -1298,8 +1617,23 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     With the source away it takes everything, which is what gives
                     the clip track its full precision back. */}
                 <div className={`flex flex-col min-h-0 gap-2 ${sourceOpen ? 'xl:w-[26rem] 2xl:w-[30rem] xl:shrink-0' : 'flex-1'}`}>
-                    <div className="flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                         <p className="eyebrow">Program</p>
+                        <div className="flex items-center gap-1.5">
+                            <button type="button" className="btn-quiet text-[11px] px-2 py-1 disabled:opacity-45"
+                                onClick={() => exportCaptions('srt')} disabled={dirty || rendering || captionExport.pending}>
+                                Download SRT
+                            </button>
+                            <button type="button" className="btn-quiet text-[11px] px-2 py-1 disabled:opacity-45"
+                                onClick={() => exportCaptions('txt')} disabled={dirty || rendering || captionExport.pending}>
+                                Copy captions
+                            </button>
+                            <button type="button" className="btn-quiet text-[11px] px-2 py-1 disabled:opacity-45"
+                                title="Premiere Pro XML, Final Cut / DaVinci Resolve FCPXML, EDL and SRT of this cut"
+                                onClick={exportProject} disabled={dirty || rendering || captionExport.pending}>
+                                Export to editor
+                            </button>
+                        </div>
                         {dirty && (
                             <span className="badge-warn">
                                 {missingSeconds > COVERAGE_EPSILON
@@ -1308,6 +1642,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             </span>
                         )}
                     </div>
+                    {captionExport.error && <p role="alert" className="text-xs text-danger">{captionExport.error}</p>}
+                    {captionExport.message && <p role="status" className="text-xs text-muted">{captionExport.message}</p>}
                     <div className="flex-1 min-h-0 flex items-center justify-center">
                         <div className="h-full max-h-full aspect-[9/16] bg-black rounded-card border border-rule overflow-hidden">
                             <video
@@ -1319,7 +1655,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 onTimeUpdate={onClipTimeUpdate}
                                 onSeeked={onClipSeeked}
                                 onPlay={onClipPlay}
-                                onPause={stopPlayLoop}
+                                onPause={onClipPause}
                             />
                         </div>
                     </div>
@@ -1399,6 +1735,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 {/* ---- column 3 · controls ---- */}
                 <div className="w-full xl:w-[21rem] shrink-0 flex flex-col min-h-0">
                     <div className="flex-1 xl:overflow-y-auto custom-scrollbar pr-1 space-y-5">
+                        {edl.speech_cleanup && <SpeechCleanup jobId={jobId} clipIndex={clipIndex} currentFile={currentFile}
+                            previewUrl={previewUrl} canUndo={canUndoCleanup} disabled={rendering} hasDraft={dirty}
+                            onReview={() => { videoRef.current?.pause(); sourceRef.current?.pause(); }} onEdited={acceptRender} />}
                         {/* segments */}
                         <div>
                             <div className="flex items-center justify-between mb-2">
@@ -1463,9 +1802,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             </button>
                             {!sourceAvailable && (
                                 <p className="text-[11px] text-muted mt-2 leading-relaxed">
-                                    the source video is no longer on the server, so cuts are
-                                    limited to the original clip range (extending or reframing
-                                    needs it; newly processed videos keep theirs)
+                                    {retainedRange
+                                        ? 'Cuts and reframing use the downloaded portion of the source.'
+                                        : 'Cuts are limited to the original clip range. Reframing needs the source video.'}
                                 </p>
                             )}
                         </div>
@@ -1473,9 +1812,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                         {/* framing override */}
                         <div>
                             <p className="eyebrow mb-2">Framing</p>
-                            <div className="grid grid-cols-3 gap-1.5">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                                 {[
                                     { value: 'auto', label: 'auto', hint: 'AI decides per scene' },
+                                    { value: 'gameplay', label: 'gameplay', hint: 'whole game and original facecam' },
+                                    { value: 'sports', label: 'sports action', hint: 'follow the ball or clear motion' },
                                     { value: 'full', label: 'full frame', hint: 'whole shot, no side-crop' },
                                     { value: 'track', label: 'track subject', hint: 'crop follows the person' },
                                 ].map((f) => (
@@ -1483,7 +1824,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                         key={f.value}
                                         type="button"
                                         title={f.hint}
-                                        disabled={f.value !== 'auto' && !sourceAvailable}
+                                        disabled={f.value !== 'auto' && !canReframe}
                                         onClick={() => setFraming(f.value)}
                                         className={`py-1.5 px-2 rounded-input border text-xs lowercase transition-colors
                                             ${framing === f.value
@@ -1495,7 +1836,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                     </button>
                                 ))}
                             </div>
-                            {!sourceAvailable && (
+                            {!canReframe && (
                                 <p className="text-[11px] text-muted mt-1.5 leading-relaxed">
                                     framing changes need the source video, which is no longer on the server
                                 </p>

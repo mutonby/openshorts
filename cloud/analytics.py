@@ -8,17 +8,21 @@ trusted for:
   interesting moment — a render finishing minutes later — often happens after
   the tab is gone. Server-side is the only place these are complete.
 * **Repeat usage.** The one number that decides whether the product retains:
-  on 26-jul-2026, 491 of 564 users who ever processed a video did it exactly
-  once. Every clip-quality fix shipped that day (1080p, captions, loudness) was
-  aimed at that 87%, and nothing in the stack could measure whether it moved.
+  how many users who processed a video came back for a second one.
   ``job_index`` on each event answers it directly: count distinct users at
-  index 1 versus index >= 2, before and after.
+  index 1 versus index >= 2, before and after a change.
 
 Fire-and-forget by design. Analytics must never slow down or break a job, so
-every failure is swallowed and every send runs in the background.
+no failure is raised and every send runs in the background; a failed send is
+logged (without the payload) so a broken setup is visible.
+
+Events carry the account uuid, never personal data: ``track`` drops any
+property named like an email address, IP or phone (``_PERSONAL_PROPS``) and any
+value that looks like an address, so a caller cannot leak one by mistake.
 """
 import asyncio
 import os
+import re
 
 import httpx
 
@@ -34,9 +38,52 @@ def _config():
     client_id = os.environ.get("OPENPANEL_CLIENT_ID", "").strip()
     if not client_id:
         return None
-    api = (os.environ.get("OPENPANEL_API_URL", "").strip()
-           or "https://api.openpanel.fotoexamen.com").rstrip("/")
+    # No built-in default host: the endpoint is the operator's own setting.
+    api = os.environ.get("OPENPANEL_API_URL", "").strip().rstrip("/")
+    if not api:
+        _warn_once("OPENPANEL_CLIENT_ID is set but OPENPANEL_API_URL is not: "
+                   "server-side analytics are off")
+        return None
     return api, client_id, os.environ.get("OPENPANEL_CLIENT_SECRET", "").strip()
+
+
+_warned = set()
+
+
+def _warn_once(msg):
+    if msg in _warned:
+        return
+    _warned.add(msg)
+    print(f"⚠️ analytics: {msg}")
+
+
+# Property names that would carry personal data to a third party. Compared
+# case-insensitively after dropping ``_``/``-`` so ``buyer_email`` and
+# ``customerEmail`` match too.
+_PERSONAL_PROPS = frozenset({
+    "email", "mail", "emailaddress", "ip", "ipaddress", "clientip", "remoteip",
+    "phone", "phonenumber", "fullname",
+})
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _is_personal(key, value):
+    norm = re.sub(r"[_\-\s]", "", str(key)).lower()
+    if norm in _PERSONAL_PROPS or norm.endswith("email"):
+        return True
+    return isinstance(value, str) and bool(_EMAIL_RE.search(value))
+
+
+def _safe_props(props):
+    out = {}
+    for k, v in props.items():
+        if v is None:
+            continue
+        if _is_personal(k, v):
+            _warn_once(f"dropped a personal property ({str(k)[:40]}) from an event")
+            continue
+        out[k] = v
+    return out
 
 
 # One client for every event, kept open. A client per event built a new TLS
@@ -67,9 +114,16 @@ async def _post(payload):
     if secret:
         headers["openpanel-client-secret"] = secret
     try:
-        await _shared_client().post(f"{api}/track", json=payload, headers=headers)
-    except Exception:
-        pass  # analytics must never surface into a job
+        resp = await _shared_client().post(f"{api}/track", json=payload, headers=headers)
+    except Exception as e:
+        # Analytics must never surface into a job: logged, not raised. The
+        # payload and the headers (client secret) stay out of the line.
+        name = (payload.get("payload") or {}).get("name")
+        print(f"⚠️ analytics: sending event {name!r} failed: {type(e).__name__}")
+        return
+    if getattr(resp, "status_code", 200) >= 400:
+        name = (payload.get("payload") or {}).get("name")
+        print(f"⚠️ analytics: event {name!r} refused with HTTP {resp.status_code}")
 
 
 def track(name: str, user_id=None, **props):
@@ -84,7 +138,7 @@ def track(name: str, user_id=None, **props):
         "type": "track",
         "payload": {
             "name": name,
-            "properties": {k: v for k, v in props.items() if v is not None},
+            "properties": _safe_props(props),
         },
     }
     if user_id is not None:

@@ -1,0 +1,4 @@
+# Optional neural speech for self-hosted generated templates. The core runtime
+# already provides onnxruntime; use requirements-cpu.lock as a constraint.
+piper-tts==1.8.0
+pathvalidate==3.3.1

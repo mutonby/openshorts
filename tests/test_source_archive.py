@@ -83,7 +83,9 @@ class FakeR2:
         doomed = [k for k in self.objects if k.startswith(prefix)]
         return self.delete_keys(doomed)
 
-    def presigned_get(self, key, expires=3600, download_name=None):
+    def presigned_get(self, key, expires=3600, download_name=None, *, use_public_base=True):
+        # The source is never handed out on the public domain (E-03).
+        assert use_public_base is False
         return f"https://r2.test/{key}?expires={expires}"
 
     def source_keys(self):
@@ -402,7 +404,7 @@ class TestRestoreSkipsTheSource:
         finally:
             app.jobs.pop(JOB, None)
         assert _src_key() not in r2.downloads
-        assert sorted(os.listdir(tmp_path / JOB)) == [".owner", "x_clip_1.mp4", "x_metadata.json"]
+        assert sorted(os.listdir(tmp_path / JOB)) == [".owner", ".restored-metadata.json", "x_clip_1.mp4", "x_metadata.json"]
 
 
 class TestOnDemand:

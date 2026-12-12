@@ -11,16 +11,19 @@ import { readPendingPlan } from './lib/pendingPlan'
 import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
 import CookieBanner from './components/CookieBanner'
+import { BRAND, LOGO, isUpstreamHost } from './lib/brand'
 
 const App = lazy(() => import('./App.jsx'))
 const Legal = lazy(() => import('./Legal.jsx'))
 const OAuthConsent = lazy(() => import('./components/OAuthConsent'))
+const CreatorMarketplacePortal = lazy(() => import('./components/CreatorMarketplacePortal'))
+const publicMarketplaceOnly = document.querySelector('meta[name="openshorts-public-marketplace"]')?.content === 'true';
 
 function PageShell({ title, children }) {
   return (
     <div className="min-h-screen bg-paper text-ink2">
       <header className="h-14 sm:h-16 border-b border-rule bg-paper flex items-center justify-between gap-3 px-4 sm:px-6 sticky top-0 z-20">
-        <a href="#app" className="font-display lowercase text-lg text-ink truncate">OpenShorts</a>
+        <a href="#app" className="font-display lowercase text-lg text-ink truncate">{BRAND}</a>
         <a href="#app" className="text-sm lowercase text-muted hover:text-ink transition-colors shrink-0">← <span className="hidden sm:inline">Back to app</span><span className="sm:hidden">back</span></a>
       </header>
       <main className="p-4 sm:p-6 md:p-8 pb-[max(2rem,env(safe-area-inset-bottom))]">
@@ -103,8 +106,11 @@ function DeletedView() {
 }
 
 function Root() {
+  const { billingEnabled, loading: authLoading, user } = useAuth();
   const resolveView = () => {
+    if (publicMarketplaceOnly) return 'marketplace';
     const hash = window.location.hash || '';
+    if (hash.startsWith('#marketplace') || hash.startsWith('#/marketplace')) return 'marketplace';
     if (hash.startsWith('#/auth/')) return 'auth';       // AuthContext consumes then redirects
     if (hash.startsWith('#/oauth/authorize')) return 'oauth';
     if (hash.startsWith('#/account')) return 'account';
@@ -130,11 +136,24 @@ function Root() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  // On a self-host install the address without a hash is the app: the landing
+  // page sells the hosted edition. Any host but the upstream domain counts
+  // (localhost, a LAN name or IP opened from a phone, the owner's domain);
+  // billing off is what makes it a self-host.
+  const local = !isUpstreamHost(window.location.hostname);
+  const shown = view === 'landing' && local && !window.location.hash && !authLoading && !billingEnabled ? 'app' : view;
+  useEffect(() => {
+    if (shown !== 'app') return;
+    document.title = BRAND;
+    document.querySelectorAll('link[rel="icon"]').forEach((icon) => { icon.type = 'image/svg+xml'; icon.href = LOGO; });
+  }, [shown]);
+
   const handleLaunchApp = () => {
     window.location.hash = '#app';
     setView('app');
   };
 
+  if (view === 'marketplace') return <CreatorMarketplacePortal />;
   if (view === 'legal') return <Legal />;
   if (view === 'pricing') return <PricingView />;
   if (view === 'login') return <LoginView />;
@@ -144,25 +163,30 @@ function Root() {
   if (view === 'auth') {
     return <div className="min-h-screen flex items-center justify-center bg-background text-zinc-400">Signing you in…</div>;
   }
-  if (view === 'app') return <App />;
+  if (shown === 'app') {
+    if (authLoading) return <div className="min-h-screen flex items-center justify-center text-muted">Loading your workspace…</div>;
+    return <App key={billingEnabled ? user?.id || 'signed-out' : 'local'} />;
+  }
   return <Landing onLaunchApp={handleLaunchApp} />;
 }
 
 // Before React mounts: AuthContext rewrites the URL on auth redirects, which
 // would destroy the referrer and any UTM params we still need to read.
-captureAttribution();
+if (!publicMarketplaceOnly) captureAttribution();
 
 // Start whatever the visitor previously agreed to. Nothing at all on a first
 // visit: index.html only publishes the analytics initialiser, it never runs it.
-applyConsent();
+if (!publicMarketplaceOnly) applyConsent();
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <AuthProvider>
+    {publicMarketplaceOnly ? <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm">Loading creator campaigns…</div>}>
+      <CreatorMarketplacePortal />
+    </Suspense> : <AuthProvider>
       <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm lowercase">loading…</div>}>
         <Root />
       </Suspense>
       <CookieBanner />
-    </AuthProvider>
+    </AuthProvider>}
   </StrictMode>,
 )

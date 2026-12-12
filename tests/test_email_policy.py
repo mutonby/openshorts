@@ -24,7 +24,7 @@ class TestDisposable:
         assert ep.is_disposable("X@MailInator.CoM") is True
 
     def test_list_loaded(self):
-        assert ep.disposable_count() > 50
+        assert len(ep._DISPOSABLE) > 50
 
 
 class TestNormalize:

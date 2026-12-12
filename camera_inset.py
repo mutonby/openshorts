@@ -203,7 +203,6 @@ def detect(video_path, samples=10):
     layout" rather than as an error.
     """
     import cv2
-    import numpy as np
     import main as m
     import screencast_layout
 

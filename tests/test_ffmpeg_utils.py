@@ -13,7 +13,6 @@ from ffmpeg_utils import (
     QUALITY_FAST,
     blurred_backdrop,
     mark_ai_generated,
-    reset_encoder_cache,
     video_encode_args,
 )
 
@@ -22,10 +21,11 @@ from ffmpeg_utils import (
 def _clean_encoder_state(monkeypatch):
     monkeypatch.delenv("FFMPEG_ENCODER", raising=False)
     monkeypatch.delenv("X264_PRESET", raising=False)
+    monkeypatch.delenv("CLIP_EXPORT_DETAIL", raising=False)
     monkeypatch.setattr(ffmpeg_utils, "_gpu_cut_sources", {})
-    reset_encoder_cache()
-    yield
-    reset_encoder_cache()
+    monkeypatch.setattr(ffmpeg_utils, "_nvenc_ok", None)
+    monkeypatch.setattr(ffmpeg_utils, "_nvenc_reprobe_at", None)
+    monkeypatch.setattr(ffmpeg_utils, "_announced", False)
 
 
 def test_default_args_pin_historical_x264_settings():
@@ -56,6 +56,16 @@ def test_a_deployment_can_pick_a_faster_x264_preset(monkeypatch):
 def test_unknown_tier_raises():
     with pytest.raises(ValueError):
         video_encode_args("ultra")
+
+
+def test_higher_detail_applies_to_delivery_on_both_encoders(monkeypatch):
+    monkeypatch.setenv("CLIP_EXPORT_DETAIL", "1")
+    assert video_encode_args(DELIVERY)[-2:] == ["-crf", "16"]
+    assert video_encode_args(INTERMEDIATE)[-2:] == ["-crf", "18"]
+    monkeypatch.setenv("FFMPEG_ENCODER", "nvenc")
+    monkeypatch.setattr(ffmpeg_utils, "_probe_nvenc", lambda: True)
+    args = video_encode_args(DELIVERY)
+    assert args[args.index("-cq") + 1] == "23"
 
 
 def test_nvenc_mode_uses_nvenc_when_probe_passes(monkeypatch):

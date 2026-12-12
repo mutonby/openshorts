@@ -171,8 +171,8 @@ async def archive_source(user_id, job_id, local_path, duration_probe=None):
     finally:
         try:
             fileobj.close()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️  Source archive: closing {job_id}'s source failed: {type(e).__name__}: {e}")
 
     # An erasure that ran while the upload was in flight purged the prefix
     # before this object existed: delete it now rather than wait for the sweep.
@@ -239,7 +239,13 @@ async def find(user_id, job_id):
 
 
 def signed_url(info) -> str:
-    return storage.presigned_get(info["key"], expires=LINK_SECONDS)
+    """A link to the archived source that expires after LINK_SECONDS.
+
+    Always a signed S3 URL, never the public custom domain: a link on that
+    domain never expires, and whoever held it (a 6 h ``/api/source`` capability
+    is enough to get the redirect) would keep the user's original video past
+    every later owner check, until the sweep deletes it (E-03)."""
+    return storage.presigned_get(info["key"], expires=LINK_SECONDS, use_public_base=False)
 
 
 async def fetch(user_id, job_id, job_dir):

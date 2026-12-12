@@ -107,8 +107,8 @@ def _forget_here(uid) -> None:
     for hook in list(_forget_hooks):
         try:
             hook(uid)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️ owner_cache: a forget hook failed: {type(e).__name__}: {e}")
 
 
 def forget_user(user_id) -> None:
@@ -139,6 +139,12 @@ def bump() -> None:
     path = _epoch_file()
     if not path:
         return
+    # Another process's forget that this one has not synced yet must not be
+    # absorbed by the "seen" stamp below: clear everything first if the file
+    # changed since we last looked (a ban there kept passing here for the
+    # whole entry TTL).
+    if _epoch["file"] == path and _stamp(path) != _epoch["seen"]:
+        _forget_here(None)
     try:
         with open(path, "a"):
             pass

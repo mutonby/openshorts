@@ -214,7 +214,7 @@ def test_no_deleted_tomorrow_email_while_the_grace_holds(monkeypatch):
     day is not when its owner's plan ended yesterday."""
     sent = []
 
-    async def _mail(email, count):
+    async def _mail(email, count, user_id=None):
         sent.append((email, count))
 
     from cloud import emails

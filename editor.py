@@ -53,18 +53,23 @@ class VideoEditor:
         # Wait for processing
         print("⏳ Waiting for video processing by Gemini...")
         deadline = time.time() + 120
-        while True:
-            file_info = self.client.files.get(name=file_upload.name)
-            state = getattr(file_info, "state", file_info)
-            state_name = str(getattr(state, "name", state)).upper()
-            if state_name == "ACTIVE":
-                print("✅ Video processed and ready.")
-                return file_upload
-            if state_name == "FAILED":
-                raise Exception("Video processing failed by Gemini.")
-            if time.time() > deadline:
-                raise TimeoutError("Gemini file processing timed out after 120s.")
-            time.sleep(2)
+        try:
+            while True:
+                file_info = self.client.files.get(name=file_upload.name)
+                state = getattr(file_info, "state", file_info)
+                state_name = str(getattr(state, "name", state)).upper()
+                if state_name == "ACTIVE":
+                    print("✅ Video processed and ready.")
+                    return file_upload
+                if state_name == "FAILED":
+                    raise Exception("Video processing failed by Gemini.")
+                if time.time() > deadline:
+                    raise TimeoutError("Gemini file processing timed out after 120s.")
+                time.sleep(2)
+        except BaseException:
+            # The caller never gets the upload to delete: drop it here.
+            self.delete_uploaded(file_upload)
+            raise
 
     def delete_uploaded(self, video_file_obj):
         """Remove an uploaded clip from the Gemini Files API.
@@ -284,8 +289,8 @@ class VideoEditor:
         if parsed is not None:
             try:
                 return [edit.model_dump() for edit in parsed.edits]
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"⚠️ Gemini edit schema unreadable, trying the raw JSON: {type(e).__name__}: {e}")
 
         text = (getattr(response, "text", None) or "").strip()
         print(f"🔍 DEBUG: Gemini Raw Response:\n{text}")
@@ -378,7 +383,17 @@ class VideoEditor:
             name = part.strip().split("=", 1)[0].strip()
             if name not in cls._ALLOWED_FILTERS:
                 return True
+            # FFmpeg >= 7.1 reads an option's value from a file when its key
+            # starts with '/' (``eq=/contrast=/path``). ffmpeg strips quotes
+            # before it splits the options, so look past them: no key or value
+            # of an allowed filter ever starts with '/'.
+            if cls._OPTION_FROM_FILE.search(part.replace("'", "").replace('"', "")):
+                return True
         return False
+
+    # '/' at the start of an option (after the filter's '=', an option's
+    # '=' or the ':' between options), spaces allowed before it.
+    _OPTION_FROM_FILE = re.compile(r"[=:]\s*/")
 
     @staticmethod
     def _ffmpeg_env():
@@ -463,10 +478,18 @@ class VideoEditor:
         if not filter_data or not filter_data.get("filter_string"):
             print("⚠️ No filter string found. Copying original.")
             try:
-                subprocess.run(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
-                                *METADATA_SCRUB, output_path], timeout=1800)
+                result = subprocess.run(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
+                                         *METADATA_SCRUB, output_path],
+                                        timeout=1800, capture_output=True, text=True, errors="replace")
             except subprocess.TimeoutExpired:
-                raise RuntimeError("FFmpeg copy timed out after 1800s.")
+                result = None
+            if result is None or result.returncode != 0:
+                # A copy that died part-way leaves a truncated file the caller
+                # would take for the edit (it only checks the size).
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+                reason = "timed out after 1800s" if result is None else f"exit {result.returncode}"
+                raise RuntimeError(f"FFmpeg copy failed ({reason}).")
             return
 
         filter_string = filter_data["filter_string"]
