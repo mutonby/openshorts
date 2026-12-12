@@ -552,6 +552,24 @@ def _positioned_image(video_path, text, image_path, width, height, *, position,
     return (width - box_w) // 2, y, box_h, placed
 
 
+def plan_overlay(text, width, height, *, position="auto", font_scale=1.0, style="pill", font=None,
+                 duration=None, layout_ranges=None, has_captions=True, design=None):
+    """The hook image and where it goes on a ``width`` x ``height`` clip that
+    is not rendered yet: (image path, x, y, placement or None). The same
+    drawing and the same placement add_hook_to_video makes with
+    ``face_aware=False``, which reads nothing from the video (the layout
+    ranges say where the captions and the picture are). The caller deletes
+    the image."""
+    if layout_ranges is None:
+        raise ValueError("planning a hook without a video needs its layout ranges")
+    image = os.path.join(tempfile.gettempdir(), f"temp_hook_{uuid.uuid4().hex[:8]}_plan.png")
+    x, y, _box_h, placed = _positioned_image(
+        None, text, image, width, height, position=position, font_scale=font_scale, style=style,
+        font=font, duration=duration, layout_ranges=layout_ranges, has_captions=has_captions,
+        face_aware=False, design=design)
+    return image, x, y, placed
+
+
 def add_hook_and_cta_to_video(video_path, text, output_path, *, cta, position="auto",
                               font_scale=1.0, duration=None, style="pill", font=None,
                               layout_ranges=None, has_captions=True, face_aware=True,

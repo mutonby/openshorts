@@ -73,6 +73,12 @@ PLATFORM_UI_TOP = 0.80
 # Gameplay Priority without a usable facecam: zoom the full-width picture by
 # this much (crop the sides), so the game is not a 32% strip in a sea of blur.
 GAMEPLAY_ZOOM = 1.25
+# By kind of footage (content_types, CLIP_CONTENT_TYPE), when one should differ
+# from GAMEPLAY_ZOOM. Empty: 1.4 for gaming was tried and left out. On stills
+# of a stream it gave the game 44% of the height instead of 40% and cut 29%
+# of the width instead of 20%, which took name tags and HUD text at the edges.
+CONTENT_ZOOM = {}
+ZOOM_STEP = 0.05
 # Voice excitement (z-score against the streamer's own normal) from which
 # an automatic focus treats the clip as a reaction clip.
 STREAMER_EXCITEMENT = 3.0
@@ -331,23 +337,31 @@ def gameplay_zoom(orig_w, orig_h, out_w, out_h, *, cam_box=None, action=None, zo
     readable; it never crops into an embedded facecam (the crop must hold the
     whole overlay) and slides toward the action."""
     if zoom is None:
-        zoom = _env_float("GAMEPLAY_ZOOM", GAMEPLAY_ZOOM, 1.0, 1.6)
+        zoom = default_zoom()
     full_h = out_w * orig_h / float(orig_w)
     zoom = min(zoom, out_h / full_h)
     if zoom <= 1.01 or orig_w / float(orig_h) < 1.2:
         return None
-    w = orig_w / zoom
-    lo, hi = 0.0, orig_w - w
-    if cam_box:
-        bx, _, bw, _ = cam_box
-        if bw > w:
-            return None
-        lo, hi = max(lo, bx + bw - w), min(hi, bx)
-        if lo > hi:
-            return None
-    want = (action if action is not None else 0.5) * orig_w - w / 2.0
-    x = min(max(want, lo), hi)
-    return _even_at(x), _even(w)
+    # The largest zoom that keeps an embedded facecam whole: a webcam too wide
+    # for the wanted crop used to drop the zoom entirely (the 32% strip).
+    while zoom > 1.01:
+        w = orig_w / zoom
+        lo, hi = 0.0, orig_w - w
+        if cam_box:
+            bx, _, bw, _ = cam_box
+            lo, hi = max(lo, bx + bw - w), min(hi, bx)
+        if not cam_box or (bw <= w and lo <= hi):
+            want = (action if action is not None else 0.5) * orig_w - w / 2.0
+            x = min(max(want, lo), hi)
+            return _even_at(x), _even(w)
+        zoom -= ZOOM_STEP
+    return None
+
+
+def default_zoom():
+    """GAMEPLAY_ZOOM when set, else the zoom for the job's kind of footage."""
+    content = os.environ.get("CLIP_CONTENT_TYPE", "").strip().lower()
+    return _env_float("GAMEPLAY_ZOOM", CONTENT_ZOOM.get(content, GAMEPLAY_ZOOM), 1.0, 1.6)
 
 
 def action_centre(profile_cols, frac, mask=None):

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from typing import Optional
 
 # "stack" is the streamer stack: half of it is the game, and a title written
@@ -123,6 +124,11 @@ def frames_at(video_path, times, width=None):
     return out
 
 
+# The cost and model of this thread's last _ask_gemini call (ai_cache keeps
+# what an answer cost, to report it as saved when it is reused).
+last = threading.local()
+
+
 def _ask_gemini(frames, prompt, api_key, schema=None):
     """One vision call; returns the parsed dict. Split out so tests can stub it."""
     from google import genai
@@ -140,6 +146,8 @@ def _ask_gemini(frames, prompt, api_key, schema=None):
             response_schema=schema or gemini_worker.GroundedHook,
         ))
     gemini_worker.raise_if_blocked(response)
+    last.cost = gemini_worker._calculate_cost_analysis(response, model_name)
+    last.model = model_name
     return json.loads(response.text) or {}
 
 

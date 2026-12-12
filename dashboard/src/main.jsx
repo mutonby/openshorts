@@ -11,6 +11,7 @@ import { readPendingPlan } from './lib/pendingPlan'
 import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
 import CookieBanner from './components/CookieBanner'
+import { BRAND, LOGO } from './lib/brand'
 
 const App = lazy(() => import('./App.jsx'))
 const Legal = lazy(() => import('./Legal.jsx'))
@@ -22,7 +23,7 @@ function PageShell({ title, children }) {
   return (
     <div className="min-h-screen bg-paper text-ink2">
       <header className="h-14 sm:h-16 border-b border-rule bg-paper flex items-center justify-between gap-3 px-4 sm:px-6 sticky top-0 z-20">
-        <a href="#app" className="font-display lowercase text-lg text-ink truncate">OpenShorts</a>
+        <a href="#app" className="font-display lowercase text-lg text-ink truncate">{BRAND}</a>
         <a href="#app" className="text-sm lowercase text-muted hover:text-ink transition-colors shrink-0">← <span className="hidden sm:inline">Back to app</span><span className="sm:hidden">back</span></a>
       </header>
       <main className="p-4 sm:p-6 md:p-8 pb-[max(2rem,env(safe-area-inset-bottom))]">
@@ -135,6 +136,16 @@ function Root() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  // On its owner's computer the address without a hash is the app: the landing
+  // page sells the hosted edition.
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  const shown = view === 'landing' && local && !window.location.hash && !authLoading && !billingEnabled ? 'app' : view;
+  useEffect(() => {
+    if (shown !== 'app') return;
+    document.title = BRAND;
+    document.querySelectorAll('link[rel="icon"]').forEach((icon) => { icon.type = 'image/svg+xml'; icon.href = LOGO; });
+  }, [shown]);
+
   const handleLaunchApp = () => {
     window.location.hash = '#app';
     setView('app');
@@ -150,7 +161,7 @@ function Root() {
   if (view === 'auth') {
     return <div className="min-h-screen flex items-center justify-center bg-background text-zinc-400">Signing you in…</div>;
   }
-  if (view === 'app') {
+  if (shown === 'app') {
     if (authLoading) return <div className="min-h-screen flex items-center justify-center text-muted">Loading your workspace…</div>;
     return <App key={billingEnabled ? user?.id || 'signed-out' : 'local'} />;
   }

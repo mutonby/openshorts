@@ -1002,7 +1002,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                     color_filter: colorFilter,
                     music,
                     intro_id: introId,
-                    endcard,
+                    // A campaign's watermark and ending are put back by the server.
+                    ...(endcard?.campaign ? {} : { endcard }),
                     cue_effects: cueEffects,
                 }),
             });
@@ -1570,7 +1571,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                             if (sourceOpen) seekSource(clipToSource(time));
                         }} disabled={rendering} />
                     <IntroLibraryEditor value={introId} onChange={(id) => dispatch({ type: 'commit', introId: id })} disabled={rendering} />
-                    <EndCardEditor jobId={jobId} clipIndex={clipIndex} assets={endcardAssets} setAssets={setEndcardAssets}
+                    {endcard?.campaign
+                        ? <p className="text-xs text-muted">The {endcard.campaign.name} watermark and ending are added again after every edit.</p>
+                        : <EndCardEditor jobId={jobId} clipIndex={clipIndex} assets={endcardAssets} setAssets={setEndcardAssets}
                         value={endcard} onChange={(config) => dispatch({ type: 'commit', endcard: config })} disabled={rendering}
                         hasSavedCard={!!renderedEndcard}
                         preview={() => {
@@ -1579,7 +1582,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 videoRef.current.currentTime = introOffset + totalOf(renderedSegments || segments);
                                 videoRef.current.play().catch(() => {});
                             }
-                        }} />
+                        }} />}
                 </div>
 
                 {/* ---- column 2 · program ---- */}

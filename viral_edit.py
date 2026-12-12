@@ -62,11 +62,55 @@ def _flag(name, default=True):
     return raw not in ("0", "false", "no", "off")
 
 
-def options():
-    """Which parts of the edit run for this job."""
+PARTS = ("cold_open", "punch", "dead_air", "emoji", "sfx")
+# What suits each kind of game footage (content_types.GAMING), unless the job
+# or the deployment sets the part itself. No cold open: it plays the outcome
+# before the story. No dead-air cuts: in a game nobody speaks while the crash
+# happens, and "tightening" a GTA clip once removed the crash and kept the
+# parking before it.
+STYLES = {
+    "gaming": {"punch", "sfx"},
+    "gamingfunny": {"punch", "sfx", "emoji"},
+    "streamer": {"punch", "emoji"},
+    "cinematic": set(),
+}
+# What one moment allows (gaming_moments.KINDS), inside its job's style: a
+# scenic shot is spoiled by a zoom punch, a boom or a sticker, whatever the
+# rest of the video is.
+KIND_STYLES = {
+    "cinematic": set(),
+}
+
+
+def options(kind=None):
+    """Which parts of the edit run for this job, or for one of its moments
+    (``kind``). A part the job or deployment sets itself is never overridden."""
     on = _flag("CLIP_VIRAL_EDIT")
-    return {name: on and _flag(f"CLIP_{name.upper()}")
-            for name in ("cold_open", "punch", "dead_air", "emoji", "sfx")}
+    style = STYLES.get(os.environ.get("CLIP_CONTENT_TYPE", ""))
+    moment = KIND_STYLES.get(kind or "")
+
+    def default(name):
+        return (style is None or name in style) and (moment is None or name in moment)
+    return {name: on and _flag(f"CLIP_{name.upper()}", default(name)) for name in PARTS}
+
+
+def filter_threads():
+    """Slice threads of the render's filter graph (VIRAL_EDIT_FILTER_THREADS, 1-16; default 1)."""
+    try:
+        value = int(os.environ.get("VIRAL_EDIT_FILTER_THREADS", "1"))
+    except ValueError:
+        value = 1
+    return str(min(16, max(1, value)))
+
+
+def length_limits():
+    """(shortest, longest) edited clip the user asked for; None where unset."""
+    def read(name):
+        try:
+            return float(os.environ.get(name, ""))
+        except ValueError:
+            return None
+    return read("CLIP_MIN_SECONDS"), read("CLIP_MAX_SECONDS")
 
 
 # --------------------------------------------------------------------------
@@ -95,7 +139,7 @@ def find_peak(source, start, end, origin=0.0, hint=None):
     return start + int(excitement.argmax()) + 0.5
 
 
-def dead_air(words, start, end, peak=None):
+def dead_air(words, start, end, peak=None, shortest=None):
     """Cuts [(a, b)] that tighten long speech gaps inside [start, end].
     ``words``: [{"s", "e"}] source seconds. No words: no cuts (silence may be
     action). Never within PEAK_GUARD of the peak, never past
@@ -117,6 +161,8 @@ def dead_air(words, start, end, peak=None):
         if b - a >= 0.3:
             gaps.append((a, b))
     budget = DEAD_AIR_MAX_SHARE * (end - start)
+    if shortest is not None:
+        budget = min(budget, max(0.0, end - start - shortest))
     cuts = []
     for a, b in sorted(gaps, key=lambda g: g[0] - g[1]):
         if b - a <= budget:
@@ -125,10 +171,21 @@ def dead_air(words, start, end, peak=None):
     return sorted(cuts)
 
 
-def plan(start, end, *, peak=None, words=(), cold_open=True, dead_air_cuts=True):
+def plan(start, end, *, peak=None, words=(), cold_open=True, dead_air_cuts=True, limits=(None, None), jumps=()):
     """The edited clip as source segments in play order, plus where its
-    moments land on the output timeline."""
-    cuts = dead_air(words, start, end, peak) if dead_air_cuts else []
+    moments land on the output timeline. ``limits``: the length the user
+    asked for, which neither a cut nor a teaser may leave. ``jumps``: spans
+    (source seconds) left out of a long moment (moment_bounds.condense),
+    cut like dead air whatever the settings."""
+    jumps = sorted((max(start, float(a)), min(end, float(b))) for a, b in jumps or ()
+                   if float(b) - float(a) > 0 and float(a) < end and float(b) > start)
+    shortest = limits[0]
+    if shortest is not None and jumps:
+        shortest = shortest + sum(b - a for a, b in jumps)  # the dead-air budget counts the jumps too
+    cuts = dead_air(words, start, end, peak, shortest) if dead_air_cuts else []
+    if jumps:
+        cuts = [c for c in cuts if not any(c[0] < b and c[1] > a for a, b in jumps)]
+        cuts = sorted([*cuts, *((round(a, 3), round(b, 3)) for a, b in jumps)])
     body, cursor = [], start
     for a, b in cuts:
         if a > cursor:
@@ -140,6 +197,8 @@ def plan(start, end, *, peak=None, words=(), cold_open=True, dead_air_cuts=True)
     teaser = None
     if cold_open and peak is not None and peak - start >= MIN_SETUP and end - peak >= 1.0:
         teaser = (max(start, peak - TEASER_BEFORE), min(end, peak + TEASER_AFTER))
+        if limits[1] is not None and sum(b - a for a, b in [teaser, *body]) > limits[1]:
+            teaser = None
     segments = ([teaser] if teaser else []) + body
     teaser_len = (teaser[1] - teaser[0]) if teaser else 0.0
 
@@ -347,6 +406,16 @@ def build(*, source, base, span, segments_rel, layout_graph, zoom_filter, emoji_
     return inputs, ";".join(parts)
 
 
+def _is_stream(layout):
+    """A stream's clip: the streamer layout or the Streamer content type."""
+    import content_types
+    try:
+        kind = content_types.normalize(os.environ.get(content_types.OPTION))
+    except ValueError:
+        kind = ""
+    return layout == "streamer" or kind == "streamer"
+
+
 def choose_layout(source, *, start, end, origin, orig_w, orig_h, out_w, out_h, layout,
                   focus=None, signals=None, ratings=None):
     """The composition for one clip (composition.py), decided once and used
@@ -394,10 +463,25 @@ def choose_layout(source, *, start, end, origin, orig_w, orig_h, out_w, out_h, l
         out["notes"].append("webcam overlay uncertain")
     elif wants_stack:
         out["notes"].append("no webcam overlay")
+    # The streamer's camera is the whole picture (no game to show): crop it
+    # to the output's shape around the people, not a face between blur. Only
+    # on a stream: in a game a cutscene close-up is a face too, and the game
+    # is the picture.
+    if not (cam and cam.get("confident")) and _is_stream(layout):
+        try:
+            import facecam
+            shot = facecam.camera_shot(source, max(0.0, start - origin), end - origin, out_w, out_h)
+        except Exception as e:
+            shot = None
+            out["notes"].append(f"camera check failed ({type(e).__name__})")
+        if shot:
+            out.update(crop=shot, focus="camera")
+            out["notes"].append("the streamer's camera fills the picture")
+            return out
     # One picture: the game with its own facecam, zoomed when that keeps the
     # whole facecam in frame.
     action = None
-    frac = 1.0 / composition._env_float("GAMEPLAY_ZOOM", composition.GAMEPLAY_ZOOM, 1.0, 1.6)
+    frac = 1.0 / composition.default_zoom()
     if cam and cam.get("motion"):
         src_w = float(cam["source_size"][0])
         bx, _, bw, _ = cam.get("avoid", cam["box"])
@@ -411,13 +495,21 @@ def choose_layout(source, *, start, end, origin, orig_w, orig_h, out_w, out_h, l
 
 def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, peak_hint=None,
            layout="gameplay", laughing=False, workdir=None, settings=None, focus=None,
-           signals=None, ratings=None, output_size=None):
+           signals=None, ratings=None, output_size=None, layers=None, jumps=()):
     """Render [start, end] (source seconds; ``source``'s first frame is at
     ``origin``) as the edited clip. Returns what it did:
     {"segments": [{"start", "end"}], "duration", "layout", "teaser", "peak",
      "peak_out", "cuts", "emoji", "sfx", "composition"}. Raises on an FFmpeg
     failure. ``focus`` / ``signals`` / ``ratings`` choose how large the
-    streamer is (composition.resolve_focus)."""
+    streamer is (composition.resolve_focus).
+
+    ``layers`` (single_pass.py): called once the edit is planned with
+    {"width", "height", "fps", "duration", "segments", "ranges", "audio"};
+    returns None (render the clip alone) or a plan whose ``graph(first_input,
+    video, audio)`` gives the inputs, filters and outputs that the same
+    ffmpeg writes next to the clip from the same decode: hook, captions,
+    campaign mark and ending in one pass instead of one encode each. The
+    result then carries "layers": the plan's ``finish`` of the written files."""
     import reframe_v2
     import screencast_layout
     from ffmpeg_utils import video_encode_args, cut_rate_filter, METADATA_SCRUB, QUALITY_FAST
@@ -432,8 +524,10 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
     words = [w for w in transcript_words(transcript or {}) if w["e"] > start and w["s"] < end]
     wants_peak = opts["cold_open"] or opts["punch"] or opts["sfx"]
     peak = find_peak(source, start, end, origin, peak_hint) if wants_peak else None
+    if peak is not None and any(a <= peak <= b for a, b in jumps or ()):
+        peak = None  # a peak measured inside a left-out span is not in the clip
     p = plan(start, end, peak=peak, words=words, cold_open=opts["cold_open"],
-             dead_air_cuts=opts["dead_air"])
+             dead_air_cuts=opts["dead_air"], limits=length_limits(), jumps=jumps)
 
     chosen = {"kind": "gameplay", "geometry": None, "crop": None, "cam": None, "focus": None, "notes": []}
     if aspect < 1.0:
@@ -448,7 +542,8 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
     else:
         why = "; ".join(chosen["notes"])
         print("   🎮 Gameplay layout" + (f" ({why})" if why else "") +
-              (f": zoomed to {chosen['crop'][1]}px of the width, facecam kept whole." if chosen["crop"]
+              (f": cropped to {chosen['crop'][1]}px of the width around the streamer." if chosen.get("focus") == "camera"
+               else f": zoomed to {chosen['crop'][1]}px of the width, facecam kept whole." if chosen["crop"]
                else ": the whole width."))
 
     rate = cut_rate_filter(source)
@@ -486,9 +581,10 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
         for seg in recut.virtual_transcript(transcript, [{"start": a, "end": b} for a, b in p["segments"]])["segments"]:
             vwords.extend(seg.get("words") or [])
         cues = emoji_cues(vwords, p["peak_out"], laughing, p["duration"])
-        # Emoji pop on the facecam band, beside the face, or above the game.
-        y = int(out_h * (min(0.30, geometry["cam_h"] / out_h * 0.7) if geometry
-                         and geometry.get("cam_position") == "top" else 0.62))
+        # Emoji pop on the facecam band, beside the face, or over the top of the
+        # game: lower down they covered the captions, ours or the source's own.
+        y = int(out_h * min(0.30, geometry["cam_h"] / out_h * 0.7) if geometry
+                and geometry.get("cam_position") == "top" else (out_h - fg_h) / 2 + 24 if not geometry else out_h * 0.62)
         for n, (t, emoji) in enumerate(cues):
             png = emoji_png(emoji, os.path.join(workdir, f".{stem}.emoji{n}.png"))
             if png:
@@ -508,45 +604,81 @@ def render(source, output, *, aspect, start, end, origin=0.0, transcript=None, p
     base = max(0.0, min(a for a, _ in p["segments"]) - origin - 1.0)
     span = max(b for _, b in p["segments"]) - origin - base + 0.5
     rel = [(a - origin - base, b - origin - base) for a, b in p["segments"]]
-    audio_args = ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"] if audio else ["-an"]
+    ranges = [(0, p["duration"], strategy, band, extra)]
+    plan_layers = None
+    if layers is not None:
+        plan_layers = layers({"width": out_w, "height": out_h, "fps": out_fps, "duration": p["duration"],
+                              "segments": [{"start": a, "end": b} for a, b in p["segments"]],
+                              "ranges": layout_ranges.normalise(layout_ranges.entries(ranges)),
+                              "audio": audio})
 
-    def encode(path, zoom):
+    def encode(path, zoom, temp):
         layout_chain = (facecam.stack_filtergraph(geometry, out_w, out_h, cam_zoom_filter=zoom, scale_flags="lanczos")
                         if geometry and zoom else layout_graph)
         inputs, graph = build(source=source, base=base, span=span, segments_rel=rel, layout_graph=layout_chain,
                               zoom_filter=None if geometry else zoom, emoji_inputs=emoji_inputs,
                               sfx_inputs=sfx_inputs, audio=audio, rate_filter=rate_filter,
                               output_fps=out_fps, normalize_frames=bool(zoom))
-        command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-filter_complex_threads", "1",
-                   *inputs, "-filter_complex", graph, "-map", "[vout]", *video_encode_args(QUALITY_FAST),
-                   *audio_args, *METADATA_SCRUB, "-movflags", "+faststart", path]
-        return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+        video_out, audio_out, written = "[vout]", "[aout]", []
+        tail = []
+        if plan_layers is not None:
+            extra_inputs, parts, outputs = plan_layers.graph(inputs.count("-i"), "[lv]", "[la]" if audio else None)
+            inputs = inputs + extra_inputs
+            graph += ";[vout]split=2[cv][lv]" + (";[aout]asplit=2[ca][la]" if audio else "")
+            graph += "".join(";" + part for part in parts)
+            video_out, audio_out = "[cv]", "[ca]"
+            for n, (vlabel, alabel, args, final) in enumerate(outputs):
+                part = os.path.join(temp, f"layer{n}.mp4")
+                tail += ["-map", vlabel, *(["-map", alabel] if alabel else ["-an"]), *args, part]
+                written.append((part, final))
+        audio_args = ["-map", audio_out, "-c:a", "aac", "-b:a", "192k"] if audio else ["-an"]
+        command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-filter_complex_threads", filter_threads(),
+                   *inputs, "-filter_complex", graph, "-map", video_out, *video_encode_args(QUALITY_FAST),
+                   *(plan_layers.threads if plan_layers is not None else ()),
+                   *audio_args, *METADATA_SCRUB, "-movflags", "+faststart", path, *tail]
+        return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800), written
 
+    placed = False
     try:
         output_dir = os.path.dirname(os.path.abspath(output))
         with tempfile.TemporaryDirectory(prefix=".gameplay-render-", dir=output_dir) as temp:
             path = os.path.join(temp, "clip.mp4")
-            result = encode(path, zoom_filter)
+            result, written = encode(path, zoom_filter, temp)
             if result.returncode and zoom_filter:
                 print(f"   ⚠️ Gameplay zoom render failed (exit {result.returncode}). Retrying this edit with steady framing.",
                       flush=True)
-                result = encode(path, None)
+                result, written = encode(path, None, temp)
             if result.returncode != 0:
                 detail = result.stderr.decode(errors="replace").strip()[-400:]
                 raise RuntimeError(f"viral edit encode failed (exit {result.returncode}): {detail or 'no stderr'}")
+            # The derived files first: the clean clip appearing is what tells
+            # a reader the clip is there, and its layers must be whole by then.
+            for part, final in written:
+                os.replace(part, final)
             os.replace(path, output)
+            placed = True
     finally:
         for path, *_ in emoji_inputs:
             if path and os.path.exists(path):
                 os.remove(path)
-    layout_ranges.write(output, [(0, p["duration"], strategy, band, extra)])
-    import composition_check
-    return {"segments": [{"start": a, "end": b} for a, b in p["segments"]],
-            "duration": p["duration"], "layout": "stack" if geometry else "gameplay",
-            "teaser": p["teaser"], "peak": p["peak"], "peak_out": p["peak_out"],
-            "cuts": [{"start": a, "end": b} for a, b in p["cuts"]],
-            "emoji": emoji_used, "sfx": sfx_used,
-            "composition": composition_check.describe(chosen, orig_w, orig_h, out_w, out_h)}
+        if plan_layers is not None and not placed:
+            plan_layers.discard()
+    try:
+        layout_ranges.write(output, ranges)
+        import composition_check
+        rendered = {"segments": [{"start": a, "end": b} for a, b in p["segments"]],
+                    "duration": p["duration"], "layout": "stack" if geometry else "gameplay",
+                    "teaser": p["teaser"], "peak": p["peak"], "peak_out": p["peak_out"],
+                    "cuts": [{"start": a, "end": b} for a, b in p["cuts"]],
+                    "emoji": emoji_used, "sfx": sfx_used,
+                    "composition": composition_check.describe(chosen, orig_w, orig_h, out_w, out_h)}
+    except BaseException:
+        if plan_layers is not None:
+            plan_layers.discard()
+        raise
+    if plan_layers is not None:
+        rendered["layers"] = plan_layers.finish(output)
+    return rendered
 
 
 def layout_still(source, output, *, aspect, start, end, origin=0.0, layout="streamer", focus=None,

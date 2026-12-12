@@ -79,6 +79,18 @@ def _frame_at(source, seconds, width):
     return np.frombuffer(data[:width * height * 3], dtype=np.uint8).reshape(height, width, 3)
 
 
+def _frames_at(source, times, width):
+    """``_frame_at`` for each time, in order, a few at a time: each is its own
+    seek and decode from a keyframe, so they do not wait on each other. Same
+    frames as one by one (measured 2.1x faster with 4 on an 8-thread CPU)."""
+    workers = max(1, min(len(times), int(os.environ.get("FACECAM_FRAME_WORKERS", "4") or 4)))
+    if workers == 1:
+        return [_frame_at(source, t, width) for t in times]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(lambda t: _frame_at(source, t, width), times))
+
+
 def _faces(detector, frame):
     detector.setInputSize((frame.shape[1], frame.shape[0]))
     _, found = detector.detect(frame)
@@ -375,20 +387,17 @@ def detect(source, start, end, *, samples=SAMPLES, with_motion=False, context=CO
     hi = min(duration, end + context) if duration else end
     if hi <= lo:
         lo, hi = start, end
-    frames = []
-    for i in range(samples):
-        frame = _frame_at(source, lo + (hi - lo) * (i + 0.5) / samples, ANALYSIS_WIDTH)
-        if frame is not None:
-            frames.append(frame)
+    frames = [frame for frame in _frames_at(source, [lo + (hi - lo) * (i + 0.5) / samples for i in range(samples)],
+                                            ANALYSIS_WIDTH) if frame is not None]
     if len(frames) < max(4, samples // 2):
         return None
     height, width = frames[0].shape[:2]
     frames = [f for f in frames if f.shape[:2] == (height, width)]
     clip_frames, pairs = [], []
     if with_motion:
-        for i in range(MOTION_SAMPLES):
-            at = start + (end - start) * (i + 0.5) / MOTION_SAMPLES
-            a, b = _frame_at(source, at, ANALYSIS_WIDTH), _frame_at(source, at + 0.1, ANALYSIS_WIDTH)
+        moments = [start + (end - start) * (i + 0.5) / MOTION_SAMPLES for i in range(MOTION_SAMPLES)]
+        grabbed = _frames_at(source, [t for at in moments for t in (at, at + 0.1)], ANALYSIS_WIDTH)
+        for a, b in zip(grabbed[0::2], grabbed[1::2]):
             if a is not None and b is not None and a.shape[:2] == (height, width):
                 clip_frames.append(a)
                 pairs.append(b)
@@ -445,6 +454,94 @@ def detect(source, start, end, *, samples=SAMPLES, with_motion=False, context=CO
     return found
 
 
+# A stretch where the streamer's camera IS the picture (just chatting, a
+# full-screen reaction): no overlay to stack and no game to show, so the
+# full-picture layout letterboxed a face between two bands of blur. It is
+# cropped to the output's shape around the people instead.
+CAMERA_SAMPLES = 8
+CAMERA_MIN_FACE = 0.08          # face width / frame width: a camera shot, not an overlay or a crowd
+CAMERA_CENTRE = (0.2, 0.8)      # where the people's centre may be (share of the width): overlays sit in corners
+CAMERA_INSIDE = 0.75            # share of the samples whose people the fixed crop must show...
+CAMERA_VISIBLE = 0.75           # ...with at least this share of their width in it
+
+
+def _crop_width(width, height, out_w, out_h):
+    """Even columns of a full-height crop with the output's shape, rounded
+    down so the scaled picture reaches the full height (no blur band)."""
+    w = int(height * out_w / float(out_h))
+    return w - w % 2
+
+
+def camera_crop(per_frame, width, height, out_w, out_h):
+    """(x, w): the columns of a full-height crop around the people, or None
+    when this is not one camera shot. ``per_frame``: the faces (x, y, w, h,
+    ...) found in each sample of a ``width`` x ``height`` picture. Pure.
+
+    Every sample must show a large face (a clip that cuts to the game keeps
+    the full picture). The crop is centred on where the people usually are,
+    and must show CAMERA_VISIBLE of their width in CAMERA_INSIDE of the
+    samples: a streamer who leans out for a moment is cut for that moment, one
+    who moves around the room is not cropped at all. A centre in a corner is an overlay the
+    detector was unsure of, not a camera shot."""
+    w = _crop_width(width, height, out_w, out_h)
+    if not per_frame or w < 2 or w >= 0.9 * width:
+        return None
+    people = []
+    for faces in per_frame:
+        large = [f for f in faces or () if f[2] >= CAMERA_MIN_FACE * width]
+        if not large:
+            return None
+        people.append((min(f[0] for f in large), max(f[0] + f[2] for f in large)))
+    centres = sorted((a + b) / 2.0 for a, b in people)
+    best = None
+    # Where they usually are, and the middle of where they go: the second
+    # holds a streamer who sways from side to side.
+    for centre in (centres[len(centres) // 2], (centres[0] + centres[-1]) / 2.0):
+        if not CAMERA_CENTRE[0] * width <= centre <= CAMERA_CENTRE[1] * width:
+            continue
+        x = min(max(centre - w / 2.0, 0.0), width - w)
+        shown = sum(min(b, x + w) - max(a, x) >= CAMERA_VISIBLE * (b - a) for a, b in people)
+        if best is None or shown > best[0]:
+            best = (shown, x)
+    if best is None or best[0] < CAMERA_INSIDE * len(people):
+        return None
+    return best[1], w
+
+
+def camera_shot(source, start, end, out_w, out_h, *, samples=CAMERA_SAMPLES):
+    """``camera_crop`` for [start, end] (file seconds) of ``source``, in
+    source pixels: (x, w) for reframe_v2.gameplay_filtergraph, or None."""
+    import cv2
+
+    if not model_available() or end <= start:
+        return None
+    frames = [f for f in _frames_at(source, [start + (end - start) * (i + 0.5) / samples for i in range(samples)],
+                                    ANALYSIS_WIDTH) if f is not None]
+    if len(frames) < samples:
+        return None  # a sample that cannot be read could be the one without a face
+    height, width = frames[0].shape[:2]
+    if any(f.shape[:2] != (height, width) for f in frames):
+        return None
+    detector = cv2.FaceDetectorYN.create(MODEL, "", (width, height), 0.7, 0.3, 50)
+    found = camera_crop([_faces(detector, f) for f in frames], width, height, out_w, out_h)
+    if found is None:
+        return None
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height", "-of", "csv=p=0", str(source)],
+                           capture_output=True, text=True, timeout=30)
+    try:
+        src_w, src_h = (int(v) for v in probe.stdout.strip().split(",")[:2])
+    except ValueError:
+        return None
+    import composition
+    if out_h / float(src_h) > composition.profile()["max_upscale"]:
+        return None  # the same enlargement cap as a facecam: a 720p camera would be soft at 1920
+    w = _crop_width(src_w, src_h, out_w, out_h)
+    x = int(found[0] * src_w / float(width))
+    x = min(max(0, x - x % 2), src_w - w)
+    return x - x % 2, w
+
+
 def present(source, cam, start, end, samples=3):
     """Whether the overlay's face is in its place during [start, end]: a
     scene where the streamer went full screen, or a cut away from the stream
@@ -456,8 +553,7 @@ def present(source, cam, start, end, samples=3):
     src_w = cam["source_size"][0]
     fx, fy, fw, fh = (v * ANALYSIS_WIDTH / float(src_w) for v in cam["face"])
     hits = seen = 0
-    for i in range(samples):
-        frame = _frame_at(source, start + (end - start) * (i + 0.5) / samples, ANALYSIS_WIDTH)
+    for frame in _frames_at(source, [start + (end - start) * (i + 0.5) / samples for i in range(samples)], ANALYSIS_WIDTH):
         if frame is None:
             continue
         seen += 1

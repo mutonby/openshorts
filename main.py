@@ -11,6 +11,8 @@ import subprocess
 import signal
 import shutil
 import argparse
+import hashlib
+import ai_cache
 import re
 import sys
 import contextlib
@@ -2252,6 +2254,49 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
         return None
 
 
+def hook_settings(clip, *, has_captions, layout_ranges=None):
+    """(text, style, seconds, config, place) of a clip's automatic hook: the
+    look, how long it shows, the config kept in ``clip["auto_hook"]`` and the
+    placement arguments of hooks.add_hook_to_video. One place, so the hook
+    burned on its own and the hook laid in the single-pass render
+    (single_pass.py) are the same hook. ``layout_ranges`` defaults to the
+    clip's own."""
+    from hook_design import generation_config
+    from hooks import HOOK_SIZE_SCALE, HOOK_STYLES
+    text = (clip.get('viral_hook_text') or '').strip()
+    ranges = clip.get('layout_ranges') if layout_ranges is None else layout_ranges
+    style = os.environ.get("AUTO_HOOK_STYLE", "pill")
+    try:
+        seconds = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
+    except ValueError:
+        seconds = 5.0
+    profile = generation_config(os.environ.get("AUTO_HOOK_DESIGN_JSON"))
+    if profile:
+        style = profile["style"]
+    if style not in HOOK_STYLES:
+        style = "pill"
+    # "auto": off the speaker's face and off the captions (hook_placement);
+    # the layout ranges say where the captions sit (the seam on SPLIT).
+    config = {"text": text, "style": style, "position": "auto",
+              "duration_seconds": seconds}
+    if profile:
+        config.update(profile)
+    place = {"position": "auto", "layout_ranges": ranges, "has_captions": has_captions}
+    if profile:
+        place.update(position=profile["position"], font=profile["font"],
+                     font_scale=HOOK_SIZE_SCALE[profile["size"]], design=profile["design"])
+    if framing.resolve(clip.get('framing_method')) != "legacy" or any(
+        span.get("layout") in ("gameplay", "stack") for span in ranges or []
+    ):
+        place["face_aware"] = False
+    if place["position"] == "auto" and any(
+            span.get("layout") == "stack" for span in ranges or []):
+        # Streamer stack: the title bar sits on the seam between the
+        # facecam and the gameplay, over neither the face nor the action.
+        place["position"] = "seam"
+    return text, style, seconds, config, place
+
+
 def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     """Burn the clip's Gemini hook text as a DERIVED file (AUTO_HOOK=1).
 
@@ -2277,42 +2322,12 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     text = (clip.get('viral_hook_text') or '').strip()
     if not text:
         return None
-    style = os.environ.get("AUTO_HOOK_STYLE", "pill")
     try:
-        seconds = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
-    except ValueError:
-        seconds = 5.0
-    try:
-        from hook_design import generation_config
-        from hooks import add_hook_to_video, HOOK_SIZE_SCALE, HOOK_STYLES
-        profile = generation_config(os.environ.get("AUTO_HOOK_DESIGN_JSON"))
-        if profile:
-            style = profile["style"]
-        if style not in HOOK_STYLES:
-            style = "pill"
+        from hooks import add_hook_to_video
+        text, style, seconds, config, place = hook_settings(clip, has_captions=bool(captions))
         output_dir = os.path.dirname(clip_path)
         out_path = os.path.join(
             output_dir, f"hooked_{int(time.time())}_{os.path.basename(clip_path)}")
-        # "auto": off the speaker's face and off the captions (hook_placement);
-        # the layout ranges say where the captions sit (the seam on SPLIT).
-        config = {"text": text, "style": style, "position": "auto",
-                  "duration_seconds": seconds}
-        if profile:
-            config.update(profile)
-        place = {"position": "auto", "layout_ranges": clip.get('layout_ranges'),
-                 "has_captions": bool(captions)}
-        if profile:
-            place.update(position=profile["position"], font=profile["font"],
-                         font_scale=HOOK_SIZE_SCALE[profile["size"]], design=profile["design"])
-        if framing.resolve(clip.get('framing_method')) != "legacy" or any(
-            span.get("layout") in ("gameplay", "stack") for span in clip.get("layout_ranges") or []
-        ):
-            place["face_aware"] = False
-        if place["position"] == "auto" and any(
-                span.get("layout") == "stack" for span in clip.get("layout_ranges") or []):
-            # Streamer stack: the title bar sits on the seam between the
-            # facecam and the gameplay, over neither the face nor the action.
-            place["position"] = "seam"
 
         def note(result):
             if isinstance(result, dict) and result.get("y") is not None:
@@ -3053,6 +3068,17 @@ def _free_gpu_cache():
         pass
 
 
+def _asr_identity():
+    """Everything that decides a transcript besides the audio: the backend,
+    its model and precision, the language probe and the decoding parameters."""
+    from subtitles import DEFAULT_WHISPER_MODEL, WHISPER_TRANSCRIBE_PARAMS
+    import transcribe_backends
+    names = ("TRANSCRIBE_BACKEND", "WHISPER_MODEL", "WHISPER_DEVICE", "WHISPER_COMPUTE", "WHISPER_CPU_FALLBACK_MODEL",
+             "WHISPER_CHUNK_SECONDS", "ASR_LANGUAGE_PROBE", "ASR_LANGUAGE_PROBE_MIN", "ASR_LANGUAGE_PROBE_MODEL")
+    return {"env": {name: os.environ.get(name, "") for name in names}, "default_model": DEFAULT_WHISPER_MODEL,
+            "params": WHISPER_TRANSCRIBE_PARAMS, "parakeet": transcribe_backends.PARAKEET_MODEL_ID}
+
+
 def transcribe_video(video_path, slot_timeout=None):
     """``slot_timeout``: seconds to wait for a host transcription slot before
     giving up with TimeoutError (None waits for as long as it takes)."""
@@ -3060,6 +3086,17 @@ def transcribe_video(video_path, slot_timeout=None):
     from contextlib import nullcontext
     from transcribe_backends import (transcribe_media, release_models, host_asr_slot,
                                      media_seconds, uses_gpu_for_transcription)
+
+    # The same bytes through the same recogniser with the same settings were
+    # transcribed before (another job on this file): reuse it.
+    shared = None
+    source_digest = ai_cache.digest(video_path) if ai_cache.enabled() else None
+    if source_digest:
+        shared = ai_cache.key("transcript", source_digest, _asr_identity())
+        kept = ai_cache.get("transcript", shared)
+        if isinstance(kept, dict) and isinstance(kept.get("segments"), list) and kept.get("language") is not None:
+            print(f"   ♻️ Transcript reused from the AI cache ({len(kept['segments'])} segments).")
+            return kept
 
     # At most ASR_HOST_SLOTS jobs transcribe on the GPU at once, host-wide.
     # Inside the slot, the model's VRAM is handed back before the long render
@@ -3082,6 +3119,8 @@ def transcribe_video(video_path, slot_timeout=None):
             except Exception as e:
                 print(f"⚠️ [ASR] could not release models ({type(e).__name__}: {e})")
 
+    if shared:
+        ai_cache.put("transcript", shared, transcript)
     print(f"   Detected language '{transcript['language']}', "
           f"{len(transcript['segments'])} segments")
     for segment in transcript['segments']:
@@ -3155,6 +3194,26 @@ def _is_transient_model_error(code, msg):
     return bool(_TRANSIENT_WORDS.search(msg or ""))
 
 
+def _schema_identity(schema):
+    """What a cached answer was asked for: the schema's JSON form."""
+    try:
+        return json.dumps(schema.model_json_schema(), sort_keys=True)
+    except Exception:
+        return repr(schema)
+
+
+def ai_cache_cost(model_name):
+    """The cost_analysis of an answer taken from ai_cache: nothing charged."""
+    return {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+            "input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0, "model": model_name,
+            "provider": "gemini", "price_estimated": False, "from_cache": True}
+
+
+def ai_usage_refusal():
+    import ai_usage
+    return ai_usage.BudgetExceeded
+
+
 def _run_gemini_stage(client, model_name, prompt, schema, checkpoint=None):
     """One schema-enforced model call with transient-error backoff.
     Returns (parsed_dict, cost_analysis).
@@ -3183,6 +3242,19 @@ def _model_stage_call(client, model_name, prompt, schema, checkpoint=None):
         response_mime_type="application/json",
         response_schema=schema,
     )
+    cache_key = None
+    if not use_local:
+        # The same prompt to the same model on the same schema was answered
+        # before (another job on this footage): its answer, not a new charge.
+        import ai_cache
+        cache_key = ai_cache.key("stage", model_name, prompt, _schema_identity(schema))
+        kept = ai_cache.get("stage", cache_key)
+        if kept is not None:
+            try:
+                checked = schema.model_validate(kept).model_dump()
+                return (checked if checkpoint else kept), ai_cache_cost(model_name)
+            except Exception:
+                pass
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         if checkpoint:
@@ -3207,9 +3279,15 @@ def _model_stage_call(client, model_name, prompt, schema, checkpoint=None):
                     gemini_worker._get_response_text(response))
             if checkpoint:
                 parsed = schema.model_validate(parsed).model_dump()
-            return parsed, gemini_worker._calculate_cost_analysis(response, model_name)
+            cost = gemini_worker._calculate_cost_analysis(response, model_name)
+            if cache_key:
+                import ai_cache
+                ai_cache.put("stage", cache_key, parsed, cost_usd=ai_cache.cost_of(cost), model=model_name)
+            return parsed, cost
         except gemini_worker.GeminiBlockedError:
             raise  # deterministic policy block — never retry
+        except ai_usage_refusal():
+            raise  # a spending limit: nothing was sent, and nothing will be
         except Exception as e:
             msg = str(e)
             code = getattr(e, "status_code", None) or getattr(e, "code", None)
@@ -3299,7 +3377,7 @@ def score_batch_size():
 
 
 def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editorial=False,
-                    checkpoint_dir=None, signals=None, avoid_segments=None):
+                    checkpoint_dir=None, signals=None, avoid_segments=None, pool=None):
     """Two-pass clip selection: score transcript windows, then detail the best.
 
     Windowing gives even coverage on long videos (a single call over the whole
@@ -3316,6 +3394,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
     scored, the rest carry their marked stretches, and a clip still on one is
     trimmed or dropped before the ``min_clips`` floor. A community highlight
     in there is guaranteed a shortlist slot.
+
+    ``pool``: hand back up to this many clips for a later check to choose from
+    (an automatic gaming job). Cutting to the requested count before a check
+    that drops some is how "5 clips" used to come back as two.
     """
     language = str(transcript_result.get('language') or 'unknown')
     brief = os.environ.get("CLIP_MOMENT_BRIEF", "")
@@ -3478,6 +3560,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         if len(groups) > 1:
             print(f"   A long source: {len(groups)} detail calls, "
                   f"{min_clips}-{max_clips} clips in all.")
+        if pool:
+            max_clips = max(max_clips, pool)
+            bands = [(lo, max(hi, min(pool, 2 * len(group)))) for group, (lo, hi) in zip(groups, bands)]
         if editorial or brief:
             min_clips = 0
             bands = [(0, hi) for _lo, hi in bands]
@@ -3743,11 +3828,10 @@ def _viewer_hint(viewer_clips, offset, duration):
             "but still judge what you see and keep the time contract.\n")
 
 
-def _visual_pass(client, model_name, video_path, duration, language,
-                 min_clips, max_clips, min_secs, max_secs, hint=""):
-    """One vision call over one file. Returns ``(shorts, cost)``; ``shorts``
-    are clamped to ``[0, duration]`` of THAT file. Returns ``(None, None)``
-    when Gemini could not take the file; raises GeminiBlockedError."""
+def _watch_file(client, model_name, video_path, prompt, schema):
+    """Upload one small video and ask about it. Returns ``(parsed, cost)``, or
+    ``(None, None)`` when Gemini could not take the file. A busy model is asked
+    again; a used-up daily quota and a policy block are raised at once."""
     file_upload = None
     try:
         file_upload = gemini_worker.upload_media(client, video_path)
@@ -3764,26 +3848,29 @@ def _visual_pass(client, model_name, video_path, duration, language,
                 print("❌ Gemini video processing timed out.")
                 return None, None
             time.sleep(2)
-
-        prompt = gemini_worker.VISUAL_PROMPT_TEMPLATE.format(
-            video_duration=duration, language=language,
-            min_clips=min_clips, max_clips=max_clips,
-            min_secs=min_secs, max_secs=max_secs) + (hint or "")
         config = genai_types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=gemini_worker.VisualResponse,
+            response_schema=schema,
         )
-        response = client.models.generate_content(
-            model=model_name, contents=[file_upload, prompt], config=config)
-        gemini_worker.raise_if_blocked(response)
-        parsed = json.loads(response.text)
-        clean = []
-        for s in parsed.get("shorts") or []:
-            s["start"] = max(0.0, float(s.get("start", 0)))
-            s["end"] = min(float(duration), float(s.get("end", 0)))
-            if s["end"] - s["start"] >= 1.0:
-                clean.append(s)
-        return clean, gemini_worker._calculate_cost_analysis(response, model_name)
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name, contents=[file_upload, prompt], config=config)
+                gemini_worker.raise_if_blocked(response)
+                return json.loads(response.text), gemini_worker._calculate_cost_analysis(response, model_name)
+            except gemini_worker.GeminiBlockedError:
+                raise
+            except ai_usage_refusal():
+                raise
+            except Exception as e:
+                code = getattr(e, "status_code", None) or getattr(e, "code", None)
+                if attempt == 3 or not _is_transient_model_error(code, str(e)):
+                    raise
+                import hype_judge
+                wait = hype_judge._quota(e)  # raises when today's quota is gone
+                wait = wait + 1 if wait is not None else 5 * attempt
+                print(f"⚠️ Gemini is busy (attempt {attempt}/3), asking again in {wait:.0f}s.")
+                time.sleep(wait)
     finally:
         if file_upload is not None:
             try:
@@ -3792,7 +3879,207 @@ def _visual_pass(client, model_name, video_path, duration, language,
                 pass
 
 
-def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None, editorial=False):
+def _visual_pass(client, model_name, video_path, duration, language,
+                 min_clips, max_clips, min_secs, max_secs, hint=""):
+    """One vision call over one file. Returns ``(shorts, cost)``; ``shorts``
+    are clamped to ``[0, duration]`` of THAT file. Returns ``(None, None)``
+    when Gemini could not take the file; raises GeminiBlockedError."""
+    prompt = gemini_worker.VISUAL_PROMPT_TEMPLATE.format(
+        video_duration=duration, language=language,
+        min_clips=min_clips, max_clips=max_clips,
+        min_secs=min_secs, max_secs=max_secs) + (hint or "")
+    parsed, cost = _watch_file(client, model_name, video_path, prompt, gemini_worker.VisualResponse)
+    if parsed is None:
+        return None, None
+    clean = []
+    for s in parsed.get("shorts") or []:
+        s["start"] = max(0.0, float(s.get("start", 0)))
+        s["end"] = min(float(duration), float(s.get("end", 0)))
+        if s["end"] - s["start"] >= 1.0:
+            clean.append(s)
+    return clean, cost
+
+
+def _replacement(index, output_dir, input_video):
+    """(clips_data, video_title, source duration) of the finished job in
+    ``output_dir`` with clip ``index`` swapped for the next moment of its
+    reserve that holds up (regenerate.py). When none does, the clips are left
+    as they were and ``clips_data["replacement"]`` says why."""
+    import glob as _glob
+    import candidate_review
+    import regenerate
+
+    found = sorted(_glob.glob(os.path.join(output_dir, "*_metadata.json")))
+    if len(found) != 1:
+        raise RuntimeError("The job's clips could not be found.")
+    with open(found[0]) as f:
+        data = json.load(f)
+    title = os.path.basename(found[0])[:-len("_metadata.json")]
+    shorts = data.get("shorts") if isinstance(data.get("shorts"), list) else []
+    if not 0 <= index < len(shorts):
+        raise RuntimeError("That clip is not in this job.")
+    if data.get("source_video") != os.path.basename(input_video):
+        raise RuntimeError("This is not the source the job was made from.")
+    cap = cv2.VideoCapture(input_video)
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    duration = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) / fps if fps > 0 else 0
+    cap.release()
+    if duration <= 0:
+        raise RuntimeError("Could not determine the source video duration.")
+    transcript = data.get("transcript") if isinstance(data.get("transcript"), dict) else {}
+    key = os.environ.get("GEMINI_API_KEY")
+    pool = list(data.get("reserve") or []) if isinstance(data.get("reserve"), list) else []
+
+    def check(entry):
+        entry = regenerate.clean(entry, duration)
+        if entry is None:
+            return None
+        print(f"   Checking the next moment ({entry['start']:.1f}s-{entry['end']:.1f}s)…", flush=True)
+        return candidate_review.assess_clip(input_video, entry, transcript, key, gameplay=True)
+
+    clip, refused = regenerate.next_candidate(pool, check, candidate_review.holds)
+    data["reserve"] = pool
+    number = index + 1
+    if clip is None:
+        data["replacement"] = {
+            "clip": number, "status": "none", "checked": refused,
+            "message": (f"Clip {number} was kept: " + (f"{refused} other moment{'s' if refused != 1 else ''} "
+                        "did not hold up when checked" if refused else "this video has no other moment left")
+                        + ". Nothing weaker was used instead.")}
+        return data, title, duration, None
+    previous = shorts[index]
+    clip["replaced"] = regenerate.replaced(previous, "requested")
+    shorts[index] = clip
+    verified = bool((clip.get("assessment") or {}).get("checked"))
+    data["replacement"] = {"clip": number, "status": "replaced", "checked": refused + 1,
+                           "message": (f"Clip {number} was replaced with the next moment that held up." if verified else
+                                       f"Clip {number} was replaced with the next moment. It could not be checked "
+                                       "by a model: watch it before posting.")}
+    print(f"🔁 Clip {number}: {clip.get('video_title_for_youtube_short') or 'next moment'}", flush=True)
+    return data, title, duration, previous
+
+
+def _gameplay_clips(client, model_name, video_path, duration, *, transcript, language, limit,
+                    viewer_clips, guidance, cache_dir):
+    """The vision pass for a game (gaming_moments.py): watch every stretch
+    with its sound, then fit the best moments between the source's cuts.
+    None when no stretch could be watched, so the caller can read instead."""
+    import gaming_moments
+    import highlight_signals as loudness
+
+    min_secs, max_secs = clip_duration_bounds()
+    try:
+        peaks = loudness.audio_peaks(video_path, duration)
+    except (OSError, ValueError):
+        peaks = []
+    parts = gaming_moments.stretches(duration)
+    per_stretch = max(4, min(10, math.ceil(2 * limit / len(parts)) + 2))
+    print(f"🎮  Watching the gameplay with {model_name}: {len(parts)} stretch(es), "
+          f"{len(peaks)} loud moment(s) as leads.")
+    found, costs, watched = [], [], 0
+    tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)), f".vision_{uuid.uuid4().hex[:8]}")
+    os.makedirs(tmp_dir, exist_ok=True)
+
+    def cut(i):
+        path = os.path.join(tmp_dir, f"part{i}.mp4")
+        _vision_proxy(video_path, *parts[i], path)
+        return path
+
+    # On a CPU the small copy of a stretch takes as long as the model's answer:
+    # the next one is made while this one is being watched.
+    ahead = ThreadPoolExecutor(max_workers=1)
+    copies = {}
+    try:
+        jobs = []
+        for i, (s0, s1) in enumerate(parts):
+            length = round(s1 - s0, 3)
+            prompt = (gemini_worker.GAMEPLAY_PROMPT_TEMPLATE.format(
+                          max_clips=per_stretch, clock=gaming_moments.clock(length), language=language,
+                          min_secs=min_secs, max_secs=max_secs)
+                      + (guidance or "") + _viewer_hint(viewer_clips, s0, length)
+                      + gaming_moments.leads(transcript, peaks, s0, s1))
+            saved, moments, shared = None, None, None
+            if cache_dir:
+                key = hashlib.sha256(json.dumps([model_name, prompt, s0, s1, os.path.getsize(video_path)]).encode()).hexdigest()
+                saved = os.path.join(cache_dir, f"gameplay-{key[:24]}.json")
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    with open(saved) as f:
+                        moments = list(json.load(f)["moments"])
+            # Another job on the same footage (same bytes, model, prompt and
+            # stretch) watched this already: ai_cache, not a new charge.
+            source_digest = ai_cache.digest(video_path) if ai_cache.enabled() else None
+            if source_digest:
+                shared = ai_cache.key("gameplay-watch", model_name, prompt, s0, s1, source_digest,
+                                      _schema_identity(gemini_worker.GameplayMoments))
+                if moments is None:
+                    kept = ai_cache.get("gameplay-watch", shared)
+                    with contextlib.suppress(Exception):
+                        moments = list(gemini_worker.GameplayMoments.model_validate(kept).model_dump()["moments"])
+            jobs.append((i, s0, length, prompt, saved, moments, shared))
+        to_watch = [job[0] for job in jobs if job[5] is None]
+        for i, s0, length, prompt, saved, moments, shared in jobs:
+            cost, label = None, f"{i + 1}/{len(parts)}"
+            if moments is not None:
+                print(f"   stretch {label}: answer already paid for (this job's earlier run or the AI cache)")
+            else:
+                for j in to_watch[to_watch.index(i):][:2]:
+                    if j not in copies:
+                        copies[j] = ahead.submit(cut, j)
+                proxy = None
+                try:
+                    proxy = copies[i].result()
+                    answer, cost = _watch_file(client, model_name, proxy, prompt, gemini_worker.GameplayMoments)
+                except gemini_worker.GeminiBlockedError as e:
+                    # One stretch the policy refuses must not hide the others.
+                    print(f"⚠️ Stretch {label} was refused: {e}")
+                    continue
+                except ai_usage_refusal() as e:
+                    print(f"⚠️ {e}")
+                    break
+                except Exception as e:
+                    print(f"⚠️ Stretch {label} could not be watched ({type(e).__name__}).")
+                    continue
+                finally:
+                    if proxy and os.path.exists(proxy):
+                        os.remove(proxy)
+                if answer is None:
+                    continue
+                moments = answer.get("moments") or []
+                if saved:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    write_json_atomic(saved, {"moments": moments})
+                if shared:
+                    ai_cache.put("gameplay-watch", shared, {"moments": moments}, cost_usd=ai_cache.cost_of(cost),
+                                 model=model_name)
+            watched += 1
+            costs.append(cost)
+            clips = gaming_moments.proposals(moments, s0, length, peaks)
+            found.extend(clips)
+            print(f"   stretch {label} ({gaming_moments.clock(s0)}-{gaming_moments.clock(s0 + length)}): "
+                  f"{len(clips)} moment(s)", flush=True)
+    finally:
+        ahead.shutdown(wait=True, cancel_futures=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if not watched:
+        return None
+    words = sorted(({"s": float(w["start"]), "e": float(w["end"])}
+                    for segment in (transcript or {}).get("segments") or [] for w in segment.get("words") or []),
+                   key=lambda w: w["s"])
+    import moment_bounds
+    dropped = {}
+    print(f"   {len(found)} moment(s) found. Fitting the best ones between the source's cuts…", flush=True)
+    shorts = gaming_moments.choose(
+        found, limit=limit, words=words, duration=duration, min_seconds=min_secs, max_seconds=max_secs,
+        cuts=lambda a, b: moment_bounds.hard_cuts(video_path, a, min(b, duration)), dropped=dropped)
+    cost = _sum_costs(costs, model_name)
+    if cost:
+        print(f"💰 Vision cost ({model_name}): ${cost.get('total_cost', 0):.6f}")
+    return {"shorts": shorts, "considered": len(found), "dropped": dropped, "watched_stretches": [watched, len(parts)],
+            **({"cost_analysis": cost} if cost else {})}
+
+
+def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None, editorial=False,
+                     transcript=None, pool=None, cache_dir=None):
     """Clip a SILENT video by vision: Gemini watches the footage and picks the
     most engaging visual moments (no transcript). Returns the same
     {"shorts", "cost_analysis"} shape as get_viral_clips, or None.
@@ -3818,6 +4105,12 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
         return None
     client = genai.Client(api_key=api_key)
     model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+
+    if content_types.is_gaming(os.environ.get(content_types.OPTION)):
+        return _gameplay_clips(
+            client, model_name, video_path, float(video_duration), transcript=transcript, language=language,
+            limit=pool or candidate_review.MAX_CANDIDATES, viewer_clips=viewer_clips, guidance=guidance,
+            cache_dir=cache_dir)
 
     # The vision path has no scoring windows to derive a count from, so the
     # env targets (user request) apply directly over the classic 3-15.
@@ -3935,6 +4228,9 @@ if __name__ == '__main__':
                              help="Save a candidate review and stop before rendering.")
     review_args.add_argument('--render-candidates', nargs='+', type=int, metavar="ID",
                              help="Render only these IDs from the saved review in the output directory.")
+    review_args.add_argument('--replace-clip', type=int, metavar="N",
+                             help="Replace clip N of the finished job in the output directory with the next "
+                                  "moment it kept in reserve (regenerate.py).")
     review_args.add_argument('--index-review-transcript', action='store_true',
                              help="Transcribe gaps in a saved audio-first review, using its retained audio.")
 
@@ -3942,6 +4238,10 @@ if __name__ == '__main__':
                         help='Fetch full-quality windows requested by a remote worker, then exit.')
 
     args = parser.parse_args()
+    # Every Gemini call of this job is counted and held to its limits
+    # (ai_usage.py); the API passes the job id and the shared ledger.
+    import ai_usage
+    ai_usage.install()
     if args.fetch_windows:
         sys.exit(fetch_windows_for_worker(args.url, args.output))
     if args.index_review_transcript:
@@ -3955,6 +4255,9 @@ if __name__ == '__main__':
     if args.review_candidates or args.render_candidates:
         if args.skip_analysis or args.prepare_only or not args.output:
             parser.error("Candidate review needs an output directory and a clip-generation run.")
+    if args.replace_clip is not None and (args.replace_clip < 1 or not args.input or not args.output
+                                          or args.skip_analysis or args.prepare_only):
+        parser.error("Replacing a clip needs its job's source (-i), its output directory and a clip number.")
     if (args.audio_first or args.highlight_discovery) and not args.review_candidates:
         parser.error("Highlight discovery requires candidate review.")
     if args.audio_first and not args.url:
@@ -3989,6 +4292,10 @@ if __name__ == '__main__':
     import endcard
     import media_library
     generation_endcard = endcard.generation_config(os.environ.get("CLIP_ENDCARD_JSON"), allow_asset=True)
+    import campaigns
+    generation_campaign = campaigns.parse(os.environ.get(campaigns.OPTION))
+    if generation_campaign:
+        generation_endcard = campaigns.layer(generation_campaign)
     generation_intro = os.environ.get("CLIP_INTRO_ID") or None
     import video_looks
     generation_look = os.environ.get("CLIP_COLOR_LOOK", "original")
@@ -4001,7 +4308,26 @@ if __name__ == '__main__':
         intro_seconds = media_library.intro_duration(generation_intro)
     except (ValueError, media_library.MediaLibraryError) as exc:
         parser.error(str(exc))
-    editorial = not exact_range and (args.review_candidates or framing.gameplay_like(framing_method))
+    # A game is watched, not read (gaming_moments.py): the crash is on the
+    # screen and nobody narrates it. Without Gemini the transcript still works.
+    import candidate_review
+    import content_types
+    import viral_edit
+    gaming = not exact_range and content_types.is_gaming(os.environ.get(content_types.OPTION))
+    if gaming and not args.audio_first and os.environ.get("GEMINI_API_KEY"):
+        visual_scan = True
+    if gaming:
+        # Half the frame is game instead of 40%, with its facecam kept whole.
+        os.environ.setdefault("GAMEPLAY_ZOOM", "1.6")
+    editorial = not exact_range and (args.review_candidates or gaming or framing.gameplay_like(framing_method))
+    # An automatic job picks its clips here: more are proposed than asked for,
+    # and the checks choose among them.
+    wanted_clips = None
+    if os.environ.get("CLIP_TARGET_MAX", "").isdigit():
+        wanted_clips = int(os.environ["CLIP_TARGET_MAX"]) or None
+    automatic = editorial and not args.review_candidates
+    moment_pool = (min(40, wanted_clips + max(3, wanted_clips // 2)) if wanted_clips
+                   else candidate_review.MAX_CANDIDATES if gaming else None) if automatic else None
 
     script_start_time = time.time()
 
@@ -4161,7 +4487,7 @@ if __name__ == '__main__':
                         early["clips"] = get_viral_clips(
                             t, early["analysis_duration"], viewer_clips=viewer_clips,
                             editorial=editorial, checkpoint_dir=output_dir,
-                            avoid_segments=sponsor_marks)
+                            avoid_segments=sponsor_marks, pool=moment_pool)
             except Exception as e:
                 print(f"   ℹ️ Early transcription skipped ({type(e).__name__}: {e}).")
                 early["transcript"] = early["clips"] = None
@@ -4230,11 +4556,11 @@ if __name__ == '__main__':
 
     # Quota-wall offer: only the first N minutes were paid for (see
     # cap_source_duration). Must run before anything reads the file.
-    if not args.render_candidates and os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+    if not (args.render_candidates or args.replace_clip) and os.environ.get("MAX_SOURCE_MINUTES", "").strip():
         input_video = cap_source_duration(input_video, os.environ["MAX_SOURCE_MINUTES"],
                                           start_seconds=os.environ.get("SOURCE_START_SECONDS", 0),
                                           exact=exact_range or light_mode)
-    elif not args.render_candidates and os.environ.get("SOURCE_CAP_MINUTES", "").strip():
+    elif not (args.render_candidates or args.replace_clip) and os.environ.get("SOURCE_CAP_MINUTES", "").strip():
         # Whole-video metered job: never process more than was reserved.
         def _stamp(path):
             try:
@@ -4335,7 +4661,7 @@ if __name__ == '__main__':
                    and output_format != "horizontal")
     source_subtitle_band = None
     want_subtitle_band = (staged_source is None and not args.skip_analysis and not args.review_candidates
-                          and not (args.render_candidates and framing.gameplay_like(framing_method))
+                          and not ((args.render_candidates or args.replace_clip) and framing.gameplay_like(framing_method))
                           and os.environ.get("AUTO_CAPTIONS", "1").strip() != "0")
     if want_subtitle_band and not light_mode:
         source_subtitle_band = _subtitle_band(input_video)
@@ -4374,6 +4700,18 @@ if __name__ == '__main__':
             transcript = clips_data.get("transcript")
             duration = clips_data["source_duration"]
             print("Using the saved candidate review and transcript…")
+        elif args.replace_clip:
+            import regenerate
+            # An earlier replacement that never committed (killed, stopped)
+            # gives the delivered clip back first.
+            regenerate.restore_pending(output_dir, args.replace_clip)
+            clips_data, video_title, duration, replaced_clip = _replacement(args.replace_clip - 1, output_dir, input_video)
+            transcript = clips_data.get("transcript")
+            if clips_data.get("replacement", {}).get("status") != "replaced":
+                print("ℹ️ " + clips_data["replacement"]["message"])
+                metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
+                write_json_atomic(metadata_file, clips_data, indent=2)
+                sys.exit(0)
         else:
             # Get duration (needed by both the transcript and the vision path).
             cap = cv2.VideoCapture(input_video)
@@ -4510,10 +4848,16 @@ if __name__ == '__main__':
                         viewer_clips=viewer_clips)
                 # 4. Gemini Analysis (transcript-driven, or vision for silent videos)
                 early_clips = (early_state or {}).get("clips") if early_state else None
+                clips_data = None
                 if visual_scan:
                     clips_data = get_visual_clips(
                         input_video, duration, language=(transcript or {}).get("language") or "en",
-                        viewer_clips=viewer_clips, editorial=editorial)
+                        viewer_clips=viewer_clips, editorial=editorial, transcript=transcript,
+                        pool=moment_pool, cache_dir=os.path.join(output_dir, ".analysis"))
+                    if clips_data is None and gaming and transcript is not None:
+                        print("⚠️ The footage could not be watched. Choosing from what is said instead.")
+                if clips_data is not None or (visual_scan and not (gaming and transcript is not None)):
+                    pass
                 elif (transcript is not None and early_clips
                         and transcript is early_state["transcript"]):
                     print("♻️ Using the clips Gemini picked while the video downloaded.")
@@ -4527,9 +4871,10 @@ if __name__ == '__main__':
                     clips_data = get_viral_clips(
                         transcript, analysis_duration, viewer_clips=viewer_clips,
                         editorial=editorial, checkpoint_dir=output_dir,
-                        signals=highlight_signals, avoid_segments=sponsor_marks)
+                        signals=highlight_signals, avoid_segments=sponsor_marks, pool=moment_pool)
                 else:
-                    clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips, editorial=editorial)
+                    clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips,
+                                                  editorial=editorial, pool=moment_pool)
 
         if not clips_data or 'shorts' not in clips_data:
             # Deliberately fail instead of reframing the whole video: that path
@@ -4594,12 +4939,41 @@ if __name__ == '__main__':
             if light_mode:
                 clips_data['light_source'] = True
             clips_data['output_format'] = output_format
+            # What a later check of an edited clip measures it against.
+            clips_data['generation'] = {"limits": None if exact_range else list(viral_edit.length_limits()),
+                                        "rights": os.environ.get(campaigns.RIGHTS_OPTION) or None}
             clips_data['framing_method'] = framing_method
-            if editorial and not args.render_candidates and not clips_data.get("hype"):
+            if editorial and not (args.render_candidates or args.replace_clip) and not clips_data.get("hype"):
+                proposed = clips_data["shorts"]
                 clips_data["shorts"] = candidate_review.assess(
-                    input_video, clips_data["shorts"], transcript, duration,
-                    gameplay=framing.gameplay_like(framing_method), manual_review=args.review_candidates,
-                    signals=highlight_signals)
+                    input_video, proposed, transcript, duration,
+                    gameplay=gaming or framing.gameplay_like(framing_method), manual_review=args.review_candidates,
+                    signals=highlight_signals, limit=wanted_clips if automatic else None)
+                if automatic:
+                    import gaming_moments
+                    import regenerate
+                    # The moments found but never checked: a clip that fails,
+                    # or that the user replaces, takes the next one of these
+                    # instead of a new watch of the footage.
+                    clips_data["reserve"] = regenerate.reserve(proposed, clips_data["shorts"])
+                    dropped = dict(clips_data.pop("dropped", None) or {})
+                    verdicts = [a for a in (c.get("assessment") for c in proposed) if a]
+                    refused = sum(a["checked"] and a["verdict"] != "supported" and a.get("reason") not in ("mixed", "uncertain")
+                                  for a in verdicts)
+                    mixed = sum(a.get("reason") == "mixed" for a in verdicts)
+                    unsure = sum(a.get("reason") == "uncertain" for a in verdicts)
+                    if refused:
+                        dropped["unsupported"] = refused
+                    if mixed:
+                        dropped["mixed"] = mixed
+                    if unsure:
+                        dropped["uncertain"] = unsure
+                    low, high = clip_duration_bounds()
+                    clips_data["selection"] = gaming_moments.report(
+                        wanted_clips, len(clips_data["shorts"]),
+                        clips_data.pop("considered", None) or len(proposed), dropped, low, high)
+                    if clips_data["selection"].get("message"):
+                        print("ℹ️ " + clips_data["selection"]["message"])
             if args.review_candidates:
                 if moment_brief:
                     clips_data["moment_brief"] = moment_brief
@@ -4626,12 +5000,53 @@ if __name__ == '__main__':
                 print("No moments with a clear payoff were found.")
                 sys.exit(0)
             print(f"🔥 Found {len(clips_data['shorts'])} clips!")
-            write_json_atomic(metadata_file, clips_data, indent=2)
-            print(f"   Saved metadata to {metadata_file}")
+            if not args.replace_clip:  # a replacement commits only once its clip is rendered
+                write_json_atomic(metadata_file, clips_data, indent=2)
+                print(f"   Saved metadata to {metadata_file}")
 
             # 5. Process clips in parallel: each worker cuts + renders one
             # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
             # detector inference is serialized internally via DETECT_LOCK.
+            def _single_pass_layers(clip, i, clip_filename, source_path, *, exact_range, start, end):
+                """viral_edit's ``layers`` for this clip (single_pass.py), or None
+                when its hook, captions and campaign are layered pass by pass."""
+                import single_pass
+                import gpu_burn
+                campaign_spec = generation_endcard["campaign"] if campaigns.is_layer(generation_endcard) else None
+                ok, why = single_pass.eligible(
+                    look=generation_look, intro=generation_intro,
+                    free_mark=os.environ.get("WATERMARK") == "1",
+                    gpu_burn=gpu_burn.usable(source_path))
+                if ok and generation_endcard and not campaign_spec:
+                    ok, why = False, "the end card is drawn by its own pass"
+                if not ok:
+                    if single_pass.enabled():
+                        print(f"   Clip {i+1} is layered pass by pass: {why}.")
+                    return None
+
+                def layers(ctx):
+                    if (not exact_range and not clip.get("assessment")
+                            and hook_grounding.wanted(ctx["ranges"], end - start)):
+                        return None  # the hook is rewritten from the rendered frames first
+                    from subtitles import GAMEPLAY_CAPTION_STYLE, STREAM_CAPTION_STYLE
+                    import recut as _recut
+                    import viral_edit as _viral
+                    words = None
+                    if caption_transcript and not (source_has_captions
+                                                   or (clip.get("assessment") or {}).get("source_captions")):
+                        words = _recut.virtual_transcript(caption_transcript, ctx["segments"])
+                    style = (generation_captions if generation_captions is not None
+                             else STREAM_CAPTION_STYLE if not exact_range and any(_viral.options().values())
+                             else GAMEPLAY_CAPTION_STYLE)
+                    hook_text = (clip.get("viral_hook_text") or "").strip()
+                    if exact_range or os.environ.get("AUTO_HOOK") != "1":
+                        hook_text = None
+                    return single_pass.plan(
+                        ctx, directory=output_dir, canonical_name=clip_filename, clip=clip,
+                        plan_captions=auto_caption_clip, hook_settings=hook_settings, hook_text=hook_text,
+                        caption_words=words, caption_style=style, campaign=campaign_spec)
+                return layers
+
             def _process_one_clip(i, clip):
                 clip['framing_method'] = framing_method
                 if clip.get('pro_before'):
@@ -4639,6 +5054,14 @@ if __name__ == '__main__':
                     # mode: start again from the range Gemini picked.
                     import pro_mode
                     clip.update(pro_mode.restore(clip))
+                if clip.get("skip") and not (framing.gameplay_like(framing_method) and output_format != "horizontal"):
+                    # Only the edit render plays a condensed moment's jump cut:
+                    # elsewhere it keeps its payoff and as much run-up as fits.
+                    import viral_edit as _viral_len
+                    longest = _viral_len.length_limits()[1]
+                    clip.pop("skip")
+                    if longest:
+                        clip["start"] = round(max(clip["start"], clip["end"] - longest + 0.05), 3)
                 start = clip['start']
                 end = clip['end']
                 print(f"\n🎬 Processing Clip {i+1}: {start}s - {end}s")
@@ -4695,14 +5118,30 @@ if __name__ == '__main__':
                             # cold open, punch-in, dead-air cuts, emoji and
                             # sound effects, in one encode (viral_edit.py).
                             import viral_edit
-                            settings = dict.fromkeys(viral_edit.options(), False) if exact_range else None
-                            edited = viral_edit.render(
-                                source_path, clip_final_path, aspect=aspect, start=start, end=end,
+                            settings = (dict.fromkeys(viral_edit.options(), False) if exact_range
+                                        else viral_edit.options((clip.get("moment") or {}).get("kind")))
+                            render_args = dict(
+                                aspect=aspect, start=start, end=end,
                                 origin=start - source_start, transcript=transcript,
-                                peak_hint=hype.get("peak"), layout=framing_method,
+                                peak_hint=hype.get("peak") or (clip.get("moment") or {}).get("payoff"),
+                                layout=framing_method,
                                 laughing=bool(((hype.get("signals") or {}).get("streamer") or {}).get("laughing")),
                                 workdir=output_dir, settings=settings, signals=hype.get("signals"),
-                                ratings=(clip.get("assessment") or {}).get("ratings"), output_size=output_size)
+                                ratings=(clip.get("assessment") or {}).get("ratings"), output_size=output_size,
+                                jumps=[] if exact_range else [tuple(j) for j in clip.get("skip") or ()])
+                            layers = _single_pass_layers(clip, i, clip_filename, source_path, exact_range=exact_range,
+                                                         start=start, end=end)
+                            if layers:
+                                try:
+                                    edited = viral_edit.render(source_path, clip_final_path, layers=layers, **render_args)
+                                except Exception as e:
+                                    # The layers must never cost the clip: render it
+                                    # alone and layer it pass by pass, as before.
+                                    print(f"   ⚠️ Single-pass render failed ({type(e).__name__}: {str(e)[:200]}); "
+                                          "rendering the clip and its layers one pass at a time.")
+                                    edited = None
+                            if not edited:
+                                edited = viral_edit.render(source_path, clip_final_path, **render_args)
                             success = True
                         except Exception as e:
                             # The edit must never cost the clip: the plain
@@ -4710,8 +5149,18 @@ if __name__ == '__main__':
                             print(f"   ⚠️ Viral edit failed ({type(e).__name__}: {str(e)[:200]}); "
                                   "rendering the plain gameplay layout.")
                             from reframe_v2 import render_gameplay_range
+                            plain_start = source_start
+                            if clip.get("skip") and not exact_range:
+                                # This render cannot jump: the payoff and as
+                                # much run-up as fits, never the whole moment.
+                                import viral_edit as _viral_plain
+                                longest = _viral_plain.length_limits()[1]
+                                clip.pop("skip")
+                                if longest:
+                                    plain_start = max(source_start, source_end - longest + 0.05)
+                                    clip["start"] = start = round(start + (plain_start - source_start), 3)
                             success = render_gameplay_range(source_path, clip_final_path, aspect,
-                                                            source_start, source_end, output_size=output_size)
+                                                            plain_start, source_end, output_size=output_size)
                         if edited:
                             clip["viral_edit"] = {key: edited[key] for key in (
                                 "layout", "teaser", "peak", "peak_out", "cuts", "emoji", "sfx", "duration")}
@@ -4774,6 +5223,12 @@ if __name__ == '__main__':
                         if source_has_captions or (clip.get("assessment") or {}).get("source_captions"):
                             words = None
                             print(f"   Clip {i+1} keeps its source captions.")
+                    fused = (edited or {}).get("layers")
+                    if fused:
+                        print(f"   🧩 Clip {i+1}: hook, captions and campaign layers rendered in the same pass.")
+                        if fused["hook_config"]:
+                            deliver_path, clip['auto_hook'] = fused["hooked"], fused["hook_config"]
+                        captioned = fused["captioned"]
                     pro = pro_clip(base_path, clip, caption_transcript) if success and not (gameplay or exact_range) else None
                     if pro:
                         deliver_path = base_path = pro[0]
@@ -4782,7 +5237,7 @@ if __name__ == '__main__':
                     if generation_captions is not None:
                         cap_style = generation_captions
                     split_ranges = _layouts.split_ranges(clip['layout_ranges'])
-                    if success and not exact_range and os.environ.get("AUTO_HOOK") == "1":
+                    if success and not fused and not exact_range and os.environ.get("AUTO_HOOK") == "1":
                         # Captions ride the hook's ffmpeg (one decode, two
                         # outputs) when both are on; see auto_hook_clip.
                         plan = None
@@ -4796,7 +5251,7 @@ if __name__ == '__main__':
                             deliver_path, clip['auto_hook'] = hooked
                             captioned = clip['auto_hook'].pop("_captioned", None)
                     if success:
-                        if not captioned:
+                        if not captioned and not fused:
                             captioned = auto_caption_clip(
                                 deliver_path, words, w_start, w_end,
                                 split_ranges=split_ranges,
@@ -4805,7 +5260,12 @@ if __name__ == '__main__':
                         if captioned and generation_captions is not None:
                             clip["caption_style"] = generation_captions.copy()
                         served = captioned or deliver_path
-                        export_seconds = w_end - w_start
+                        export_seconds = body_seconds = w_end - w_start
+                        if generation_campaign:
+                            clip["campaign"] = generation_campaign
+                            for field in ("video_description_for_tiktok", "video_description_for_instagram"):
+                                clip[field] = campaigns.caption(
+                                    clip.get(field) or clip.get("video_title_for_youtube_short"), generation_campaign["settings"])
                         if generation_intro or generation_endcard:
                             import watermarked
                             body = os.path.join(os.path.dirname(served), watermarked.clean_name(os.path.basename(served)))
@@ -4818,12 +5278,16 @@ if __name__ == '__main__':
                             clip["intro_duration"] = intro_seconds
                             export_seconds += intro_seconds
                         if generation_endcard:
-                            served = str(endcard.append(served, generation_endcard))
+                            if fused and fused["export"]:
+                                served = fused["export"]
+                            else:
+                                served = str(endcard.append(served, generation_endcard))
                             clip["endcard"] = dict(generation_endcard)
                             export_seconds += generation_endcard["duration"]
                         if os.environ.get("WATERMARK") == "1":
                             served = mark_delivery(served)
-                        verify_export = (output_size is not None or args.render_candidates
+                        verify_export = (output_size is not None or args.render_candidates or args.replace_clip
+                                         or os.environ.get("CLIP_QA") == "1"
                                          or os.environ.get("HIGHLIGHT_VALIDATE_EXPORTS") == "1")
                         verify_composition = output_format != "horizontal" and os.environ.get("COMPOSITION_CHECK", "1") != "0"
                         inspected_export = None
@@ -4865,6 +5329,21 @@ if __name__ == '__main__':
                             if not clip["quality"]["valid"]:
                                 print(f"   ❌ Clip {i+1} failed validation. " + " ".join(clip["quality"]["issues"]))
                                 return False
+                        if os.environ.get("CLIP_QA") == "1":
+                            import clip_qa
+                            clip["qa"] = clip_qa.check(
+                                served, output_format=output_format, body_seconds=body_seconds,
+                                intro_seconds=intro_seconds if generation_intro else 0.0,
+                                limits=(None, None) if exact_range else viral_edit.length_limits(), expected_size=output_size,
+                                audio_expected=bool(audio_expected), campaign=generation_campaign,
+                                body=os.path.join(os.path.dirname(served), endcard.body_name(os.path.basename(served))),
+                                caption=clip.get("video_description_for_tiktok"), rights=os.environ.get(campaigns.RIGHTS_OPTION),
+                                clip=clip)
+                            clip["tiers"] = clip_qa.tiers(clip)
+                            faults = [row["label"] for row in clip["qa"]["checks"] if row["status"] in ("fail", "warn")]
+                            yours = sum(row["status"] == "manual" for row in clip["qa"]["checks"])
+                            print(f"   🧪 Clip {i+1} checks: " + ("file checks passed" if not faults else "look at " + "; ".join(faults))
+                                  + (f"; {yours} for you to check" if yours else ""))
                         print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
                         # Hand the API the file to actually serve for this clip.
                         # Without it the status poller guesses the clean reframe
@@ -4895,12 +5374,17 @@ if __name__ == '__main__':
                 # directory are not for serving (watermarked.MARKER_FILE).
                 import watermarked
                 watermarked.mark_job(output_dir)
-            with ThreadPoolExecutor(max_workers=min(clip_workers, len(shorts))) as pool:
+            stashed = None
+            if args.replace_clip:
+                import regenerate
+                stashed = regenerate.stash(output_dir, args.replace_clip)
+            with ThreadPoolExecutor(max_workers=1 if args.replace_clip else min(clip_workers, len(shorts))) as pool:
                 # Best clip first: the pool starts work in submission order, so
                 # the user's first delivered clip is the strongest one instead
                 # of whatever came first in the video.
-                futures = {pool.submit(_process_one_clip, i, shorts[i]): i
-                           for i in clip_render_order(shorts)}
+                # A replacement renders its one clip; the others stay as they are.
+                order = [args.replace_clip - 1] if args.replace_clip else clip_render_order(shorts)
+                futures = {pool.submit(_process_one_clip, i, shorts[i]): i for i in order}
                 for future in as_completed(futures):
                     i = futures[future]
                     try:
@@ -4914,6 +5398,7 @@ if __name__ == '__main__':
             # condition on a busy card (22-sep-2026: 2 of 3 clips of a job "never
             # rendered" during a CUDA OOM burst). Try each one once more, alone,
             # after a pause and with the cache freed, before giving up on it.
+            still_failed = []
             for i in sorted(failed, key=lambda k: clip_render_order(shorts).index(k)):
                 print(f"   🔁 Retrying clip {i+1} once…")
                 time.sleep(CLIP_RETRY_PAUSE_SECONDS)
@@ -4921,14 +5406,71 @@ if __name__ == '__main__':
                 try:
                     if not _process_one_clip(i, shorts[i]):
                         print(f"   ❌ Clip {i+1} failed again.")
+                        still_failed.append(i)
                 except Exception as e:
                     print(f"   ❌ Clip {i+1} failed again: {type(e).__name__}: {e}")
+                    still_failed.append(i)
+
+            # A moment that cannot be rendered twice is replaced by the next
+            # one the job found that holds up (regenerate.py): bounded, and
+            # never with filler.
+            # Not for a light copy: its full-quality windows are the delivered clips' own.
+            if (still_failed and clips_data.get("reserve") and not args.replace_clip
+                    and light_windows is None and staged_source is None):
+                import regenerate
+                gemini_key = os.environ.get("GEMINI_API_KEY")
+                pool_left = list(clips_data["reserve"])
+
+                def _check_reserve(entry):
+                    entry = regenerate.clean(entry, duration)
+                    return entry and candidate_review.assess_clip(input_video, entry, transcript, gemini_key,
+                                                                  gameplay=True)
+
+                for i in still_failed[:regenerate.AUTO_REPLACE_MAX]:
+                    candidate, _refused = regenerate.next_candidate(pool_left, _check_reserve, candidate_review.holds)
+                    if candidate is None:
+                        print(f"   ℹ️ No other moment held up to replace clip {i+1}.")
+                        break
+                    candidate["replaced"] = regenerate.replaced(shorts[i], "render_failed")
+                    print(f"   🔁 Clip {i+1} could not be rendered: replacing it with the next moment.")
+                    shorts[i] = candidate
+                    try:
+                        if not _process_one_clip(i, shorts[i]):
+                            print(f"   ❌ The replacement for clip {i+1} failed too.")
+                    except Exception as e:
+                        print(f"   ❌ The replacement for clip {i+1} failed too: {type(e).__name__}: {e}")
+                clips_data["reserve"] = pool_left
+
+            if stashed is not None:
+                number = args.replace_clip
+                if number - 1 in still_failed:
+                    regenerate.restore_pending(output_dir, number)
+                    stashed = None
+                    shorts[number - 1] = replaced_clip
+                    clips_data["replacement"] = {
+                        "clip": number, "status": "failed",
+                        "message": f"Clip {number} was kept: its replacement could not be rendered."}
+                    print("❌ " + clips_data["replacement"]["message"])
+                else:
+                    print(f"   The previous clip {number} is kept in the job's .replaced folder.")
 
             # Persist per-clip render results added by the workers (auto_hook)
             # so the editor can see what is already burned into each clip.
             # Persist layout sidecars and the method even when there is no
             # opening title, caption overlay or Pro suggestion to record.
-            write_json_atomic(metadata_file, clips_data, indent=2)
+            if args.replace_clip:
+                # Only this clip, the reserve and the outcome: the other clips
+                # may have been edited while it rendered, and their record on
+                # disk is the current one.
+                number = args.replace_clip
+                if stashed:
+                    clips_data.setdefault("replacement", {})["stash"] = os.path.basename(stashed)
+                current = regenerate.merge(regenerate.read_metadata(metadata_file), clips_data, number)
+                write_json_atomic(metadata_file, current if current is not None else clips_data, indent=2)
+            else:
+                write_json_atomic(metadata_file, clips_data, indent=2)
+            if stashed:
+                regenerate.commit(stashed)  # the metadata names the new clip now
 
     # Clean up original if requested
     if args.url and not args.keep_original and input_video and os.path.exists(input_video):

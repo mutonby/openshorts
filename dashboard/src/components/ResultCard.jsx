@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles } from 'lucide-react';
+import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, RefreshCw } from 'lucide-react';
 import { getApiUrl, withParam } from '../config';
 import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
 import { platformOptions as buildPlatformOptions, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
 import { track } from '../lib/analytics';
 import SubtitleModal from './SubtitleModal';
 import CampaignChecklist from './CampaignChecklist';
+import ClipReport from './ClipReport';
 import HookModal from './HookModal';
 import TranslateModal from './TranslateModal';
 import Modal from './ui/Modal';
@@ -92,7 +93,7 @@ const REVIEW_REASONS = {
 };
 const reviewReasons = (reasons) => (reasons || []).map((r) => REVIEW_REASONS[r] || r).join(' ');
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null, postizConfigured = false }) {
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onReplaceClip = null, onModeChanged = null, onUpgrade = null, postizConfigured = false }) {
     const [showModal, setShowModal] = useState(false);
     const [sourceCredit, setSourceCredit] = useState(undefined);
     const [pinterestBoardId, setPinterestBoardId] = useState('');
@@ -1012,7 +1013,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     {/* A bare number on a thumbnail reads as a duration, a
                         position, anything — it has to name itself and carry
                         its scale, or it is decoration. */}
-                    {!clip.assessment && Number.isFinite(clip.predicted_score) && (
+                    {(!clip.assessment || clip.score_parts) && Number.isFinite(clip.predicted_score) && (
                         <span
                             className="bg-black/70 font-mono text-micro uppercase px-2 py-1 rounded-full flex items-center gap-1"
                             title="AI ranking within the source based on hook, clarity, and payoff"
@@ -1059,7 +1060,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                                 ref={whyRef}
                                 className={`text-xs text-muted leading-snug line-clamp-2 break-words ${whyClamped ? 'cursor-pointer' : ''}`}
                                 onClick={() => whyClamped && setWhyOpen(v => !v)}
-                                aria-label="why openshorts picked this moment"
+                                aria-label="why this moment was picked"
                             >
                                 {clip.why}
                             </p>
@@ -1134,13 +1135,14 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </button>
                 </div>
 
-                <CampaignChecklist
+                <ClipReport key={`report-${playbackUrl}`} clip={clip} jobId={jobId} clipIndex={index} />
+                {!clip.campaign && <CampaignChecklist
                     key={playbackUrl}
                     description={clip.video_description_for_tiktok || clip.video_description_for_instagram}
                     media={exportMedia}
                     downloading={downloading}
                     onDownload={startDownload}
-                />
+                />}
 
                 {/* Error Message */}
                 {editError && (
@@ -1196,6 +1198,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                         >
                             <Crosshair size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
                             reframing
+                        </button>
+                    )}
+
+                    {onReplaceClip && (
+                        <button
+                            onClick={() => onReplaceClip(clip.clip_index ?? index)}
+                            title="Swap this clip for the next moment this video already gave. Only this clip is made again, and nothing weaker is used."
+                            className={QUIET_BTN}
+                        >
+                            <RefreshCw size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
+                            another moment
                         </button>
                     )}
 

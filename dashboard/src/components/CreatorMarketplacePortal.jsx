@@ -4,6 +4,7 @@ import { platformLabel } from '../lib/socialPlatforms';
 import { creatorMarketplaceRequest as request, marketplaceMoney as money, marketplaceProviderUrl } from '../lib/creatorMarketplace';
 import { marketplaceRequestId } from '../lib/creatorMarketplace';
 import CreatorNativeCampaign from './CreatorNativeCampaign';
+import { BRAND } from '../lib/brand';
 
 const REVIEW_LABELS = { pending: 'Pending review', approved: 'Approved', rejected: 'Rejected', changes_requested: 'Changes requested' };
 const EARNING_LABELS = { owed: 'Reward owed', transferring: 'Transfer in progress', transferred: 'Transferred to creator balance',
@@ -302,7 +303,7 @@ export default function CreatorMarketplacePortal() {
 
     return <div className="min-h-screen bg-paper text-ink2">
         <header className="border-b border-rule p-4 sm:px-8 flex flex-wrap gap-3 justify-between items-center">
-            <a href="#marketplace" className="font-display text-lg lowercase text-ink">OpenShorts</a>
+            <a href="#marketplace" className="font-display text-lg lowercase text-ink">{BRAND}</a>
             <div className="flex items-center gap-2">
                 {account && <span className="text-sm text-muted">{account.creator.display_name || account.creator.username}</span>}
                 <button type="button" className="btn-ghost text-xs" disabled={busy} onClick={() => refresh()}>

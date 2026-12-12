@@ -42,6 +42,27 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _own_ai_state(monkeypatch):
+    """Each test gets its own AI cache and Gemini ledger (ai_cache.py,
+    ai_usage.py): an answer one test stored, or the spend it recorded against
+    the limits, must not answer for or block the next. Kept out of tmp_path so
+    tests that list their own directory never see it."""
+    import ai_cache
+    import ai_usage
+    own = tempfile.mkdtemp(prefix="ai-state-tests-")
+    monkeypatch.setenv("AI_CACHE_DIR", os.path.join(own, "cache"))
+    monkeypatch.setenv("AI_USAGE_DB", os.path.join(own, "usage.sqlite3"))
+    for name in ("AI_USAGE_JOB", "AI_CACHE", "GEMINI_BUDGET_JOB_USD", "GEMINI_BUDGET_DAY_USD",
+                 "GEMINI_BUDGET_MONTH_USD", "GEMINI_MAX_CALLS_PER_JOB"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(ai_usage, "_job", None)
+    ai_cache.stats.update(hits=0, misses=0, saved_usd=0.0)
+    yield
+    import shutil
+    shutil.rmtree(own, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_owner_cache():
     """The owner check remembers callers per credential (cloud/owner_cache.py);
     a caller one test remembered must not answer for the next."""

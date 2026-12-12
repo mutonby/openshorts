@@ -305,3 +305,22 @@ def test_render_end_to_end_on_synthetic_footage(tmp_path, monkeypatch):
     assert abs(float(probe["format"]["duration"]) - result["duration"]) < 0.15
     assert layout_ranges.read(str(out))[0]["layout"] == "gameplay"
     assert not list(tmp_path.glob(".edit.*"))               # command files cleaned up
+
+
+# --- a condensed moment (moment_bounds.condense) -----------------------------
+
+def test_a_jump_is_left_out_whatever_the_settings():
+    p = ve.plan(98.5, 137.0, peak=134.5, cold_open=False, dead_air_cuts=False, limits=(10, 15),
+                jumps=[(103.733, 127.282)])
+    assert p["segments"] == [(98.5, 103.733), (127.282, 137.0)]
+    assert p["duration"] == pytest.approx(14.951, abs=0.01)
+    assert p["peak_out"] == [pytest.approx(5.233 + 134.5 - 127.282, abs=0.01)]
+    assert p["cuts"] == [(103.733, 127.282)]
+
+
+def test_dead_air_never_cuts_into_a_jump_and_its_budget_counts_the_jump():
+    words = _words((100.0, 100.5), (110.0, 110.5), (120.0, 120.5), (130.0, 130.4))
+    p = ve.plan(98.0, 136.0, peak=133.0, words=words, cold_open=False, limits=(10, 30), jumps=[(104.0, 121.0)])
+    for a, b in p["cuts"]:
+        assert b <= 104.0 or a >= 121.0 or (a, b) == (104.0, 121.0)
+    assert p["duration"] >= 10

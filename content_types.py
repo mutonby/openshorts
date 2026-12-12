@@ -63,7 +63,32 @@ TYPES = {
         "the moment a flaw or a standout feature is shown or explained, a comparison with a "
         "clear winner, a genuine reaction to something on screen. Spoilers of a story's ending "
         "are weak; specs read off a sheet are weak."),
+    "gaming": (
+        "Gaming highlights",
+        "Gameplay. Prefer one complete incident with its setup and its outcome: an explosion, a "
+        "crash, a chase, a near miss, a stunt, a failure, a clutch play. Ordinary driving, "
+        "walking, menus, loadouts and routine dialogue are weak however good they look."),
+    "gamingfunny": (
+        "Funny gaming moments",
+        "Gameplay played for laughs. Prefer a fail, a glitch, an absurd physics moment or a plan "
+        "that collapses: the viewer must see what was being attempted, then how it went wrong, "
+        "then the reaction. A joke that needs earlier context is weak."),
+    "streamer": (
+        "Streamer reactions",
+        "A streamer playing. Prefer a genuine reaction (a scream, laughter, disbelief, rage) "
+        "together with the thing that caused it. A reaction without its cause, or chat "
+        "housekeeping, is weak."),
+    "cinematic": (
+        "Cinematic gaming",
+        "Cinematic game footage. Prefer striking, uninterrupted shots with movement and a visual "
+        "peak: a stunt, a chase, a reveal, a landscape the camera travels through. Static shots, "
+        "HUD-heavy footage, menus and loading screens are weak."),
 }
+
+# Footage whose moments are on the screen, not in the words: the picker watches
+# it (gaming_moments.py) instead of reading its transcript. A 27-minute GTA
+# compilation holds about 500 spoken words, and the fails happen between them.
+GAMING = ("gaming", "gamingfunny", "streamer", "cinematic")
 
 
 def labels():
@@ -83,6 +108,14 @@ def normalize(value) -> str:
     if key not in TYPES:
         raise ValueError("Choose an available video type.")
     return key
+
+
+def is_gaming(value) -> bool:
+    """Whether the moments of this type have to be watched, not read."""
+    try:
+        return normalize(value) in GAMING
+    except ValueError:
+        return False
 
 
 def prompt_hint(value) -> str:

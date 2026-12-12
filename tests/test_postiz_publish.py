@@ -208,3 +208,12 @@ def test_postiz_is_a_server_provider():
 def test_job_processes_never_get_the_postiz_key():
     app = pytest.importorskip("app")
     assert "POSTIZ_API_KEY" in app.CHILD_ENV_DENYLIST
+
+
+def test_a_campaign_clip_goes_only_to_the_campaigns_platforms(clip_file):
+    fake = FakePostiz()
+    with pytest.raises(pz.PostizError) as refused:
+        pz.publish(clip_file, "clip.mp4", ["tt1", "pin1"], "text", "t", "now", client=fake.client(), platforms=["tiktok"])
+    assert refused.value.status == 409 and "Pins" in str(refused.value)
+    assert not any(r.url.path.endswith("/upload") for r in fake.requests)   # refused before the upload
+    pz.publish(clip_file, "clip.mp4", ["tt1"], "text", "t", "now", client=fake.client(), platforms=["tiktok"])

@@ -23,6 +23,10 @@ const CONTENT_TYPES = [
     ['comedy', 'Comedy / entertainment'],
     ['talk', 'Talk / speech / sermon'],
     ['review', 'Review / reaction'],
+    ['gaming', 'Gaming highlights'],
+    ['gamingfunny', 'Funny gaming moments'],
+    ['streamer', 'Streamer reactions'],
+    ['cinematic', 'Cinematic gaming'],
 ];
 import { BASIC_RESOLUTION_PRESETS, RESOLUTION_LABELS, fixedCanvas, isHighResolution } from '../lib/exportResolution';
 
@@ -107,13 +111,15 @@ const readVideoMetadata = (file) => new Promise((resolve) => {
     } catch { resolve(null); }
 });
 
-export default function MediaInput({ onProcess, isProcessing }) {
+// automatic: the quick form's API picks and checks the clips itself, so
+// reviewing candidates first is a choice, not the way in.
+export default function MediaInput({ onProcess, isProcessing, automatic = false }) {
     const { plan, user, billingEnabled, loading: authLoading } = useAuth();
     const showCreationPresets = !authLoading && !billingEnabled;
     const accountId = user?.id;
     const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
     const [reviewAvailable, setReviewAvailable] = useState(false);
-    const [reviewCandidates, setReviewCandidates] = useState(true);
+    const [reviewCandidates, setReviewCandidates] = useState(!automatic);
     const [discoveryAvailable, setDiscoveryAvailable] = useState(false);
     const [discoveryChoice, setDiscoveryChoice] = useState(null);
     const [audioFirstChoice, setAudioFirstChoice] = useState(null);

@@ -1071,6 +1071,8 @@ def restore(clip):
 
 
 def _main(argv):
+    import ai_usage
+    ai_usage.install()
     # No renice: the render keeps its caller's priority. From the API that is
     # a person waiting on a spinner (ahead of the jobs, which run niced, and
     # held to one render by the host slot); inside a job it is the job's own.

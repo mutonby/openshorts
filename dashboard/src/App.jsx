@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket, Trash2, Radio } from 'lucide-react';
 import KeyInput from './components/KeyInput';
-import MediaInput from './components/MediaInput';
+import CreateClips from './components/CreateClips';
+import { BRAND, LOGO, UPSTREAM_URL } from './lib/brand';
+import { SelectionNote } from './components/ClipReport';
+import { canReplace } from './lib/autoClips';
+import { ORDERS, clipsCsv, clipsText, needsAttention, ordered } from './lib/clipSheet';
 import CandidateReview from './components/CandidateReview';
 import DiscoveryPreview, { EarlyPreviewCard } from './components/DiscoveryPreview';
 import McpConnectCard from './components/McpConnectCard';
@@ -17,6 +21,7 @@ import ContentCalendar from './components/ContentCalendar';
 import DesktopPublishingTab from './components/DesktopPublishingTab';
 import LocalProviderSetup from './components/LocalProviderSetup';
 import LocalRetentionSettings from './components/LocalRetentionSettings';
+import LocalAiUsage from './components/LocalAiUsage';
 import LocalCaptionVocabulary from './components/LocalCaptionVocabulary';
 import SelfHostedAutomationTab from './components/SelfHostedAutomationTab';
 import LocalMarketplaceTab from './components/LocalMarketplaceTab';
@@ -439,6 +444,7 @@ function App() {
   const [discoveryActionError, setDiscoveryActionError] = useState('');
   const [repairingClip, setRepairingClip] = useState(null);
   const [repairError, setRepairError] = useState('');
+  const [replaceError, setReplaceError] = useState('');
   // Best clips first. The backend hands them back in transcript order, which
   // buries the strongest one wherever it happens to fall in the video — and
   // the first card is the one people actually watch and publish.
@@ -458,6 +464,13 @@ function App() {
         return sb - sa || a.index - b.index;
       });
   }, [results]);
+  const [clipOrder, setClipOrder] = useState('best');
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  const attentionCount = useMemo(() => rankedClips.filter(({ clip }) => needsAttention(clip)).length, [rankedClips]);
+  const shownClips = useMemo(() => {
+    const list = ordered(rankedClips, clipOrder);
+    return attentionOnly ? list.filter(({ clip }) => needsAttention(clip)) : list;
+  }, [rankedClips, clipOrder, attentionOnly]);
   // Bulk subtitles: apply one style to every clip of the job (triggered from
   // within a clip's subtitle modal via "apply to all").
   const [bulkSub, setBulkSub] = useState({ running: false, current: 0, total: 0, errors: 0 });
@@ -844,7 +857,7 @@ function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `openshorts_clips_${(jobId || '').slice(0, 8)}.zip`;
+      a.download = `klipperz_clips_${(jobId || '').slice(0, 8)}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -854,6 +867,22 @@ function App() {
     } finally {
       setDownloadingAll(false);
     }
+  };
+
+  // Titles and captions of every clip, in the order shown: a spreadsheet, or
+  // plain text to paste. Built here from the results; nothing is uploaded.
+  const handleExportText = (kind) => {
+    const entries = ordered(rankedClips, clipOrder);
+    const body = kind === 'csv' ? clipsCsv(entries) : clipsText(entries);
+    const blob = new Blob([kind === 'csv' ? '\uFEFF' + body : body], { type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `klipperz_captions_${(jobId || '').slice(0, 8)}.${kind}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   };
 
   // Session Recovery: Restore on mount
@@ -1469,6 +1498,8 @@ function App() {
         endcard_settings: JSON.stringify(data.endcard || null),
         intro_id: data.introId || null,
         framing_method: data.framingMethod || null,
+        campaign_id: data.campaignId || null,
+        source_rights: data.sourceRights || null,
         source_audio_language: data.sourceAudioLanguage || null,
         viral_edit: typeof data.viralEdit === 'boolean' ? (data.viralEdit ? '1' : '0') : null,
         framing_focus: data.framingFocus || null,
@@ -1649,6 +1680,22 @@ function App() {
     setStatus('processing');
   };
 
+  // Swap one finished clip for the next moment the video already gave
+  // (regenerate.py): the job runs again for that clip only, its other clips
+  // stay on the page.
+  const handleReplaceClip = async (clipIndex) => {
+    setReplaceError('');
+    try {
+      await apiJson(`/api/clip/${jobId}/${clipIndex}/replace`, {
+        method: 'POST',
+        headers: apiKey ? { 'X-Gemini-Key': apiKey } : {},
+      });
+      setStatus('processing');
+    } catch (error) {
+      setReplaceError(error.detail || error.message || 'The clip could not be replaced.');
+    }
+  };
+
   const handleApproveEarlyPreview = async () => {
     const data = await apiJson(`/api/jobs/${jobId}/render-first-preview`, {
       method: 'POST',
@@ -1789,21 +1836,21 @@ function App() {
   // desktop rail and the mobile drawer, so they can never drift apart.
   const NavFooterLinks = ({ collapsed = false }) => (
     <>
-      <a
+      {billingEnabled && <a
         href="#landing"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <Globe size={14} className="shrink-0" />
         <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>landing page</span>
-      </a>
+      </a>}
       <a
-        href="https://github.com/mutonby/openshorts"
+        href={UPSTREAM_URL}
         target="_blank"
         rel="noopener noreferrer"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <svg height="14" viewBox="0 0 16 16" version="1.1" width="14" aria-hidden="true" fill="currentColor" className="shrink-0"><path fillRule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
-        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>open source</span>
+        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>built on openshorts</span>
       </a>
       {billingEnabled && (
         <a
@@ -1814,13 +1861,13 @@ function App() {
           <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>plans &amp; pricing</span>
         </a>
       )}
-      <a
+      {billingEnabled && <a
         href="mailto:info@openshorts.app"
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <Mail size={14} className="shrink-0" />
         <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>info@openshorts.app</span>
-      </a>
+      </a>}
     </>
   );
 
@@ -1828,11 +1875,11 @@ function App() {
   // entirely — an unlabelled 80px rail ate a fifth of a phone screen.
   const Sidebar = () => (
     <div className="hidden md:flex w-20 lg:w-64 bg-paper2 border-r border-rule flex-col h-full shrink-0 transition-all duration-300">
-      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title="openshorts home">
+      <a href="#app" onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3" title={`${BRAND} home`}>
         <div className="w-8 h-8 bg-paper3 rounded-input flex items-center justify-center shrink-0 overflow-hidden border border-rule">
-          <img src="/logo-openshorts.png" alt="Logo" className="w-full h-full object-cover" />
+          <img src={LOGO} alt="Logo" className="w-full h-full object-cover" />
         </div>
-        <span className="font-display lowercase text-lg text-ink hidden lg:block">openshorts</span>
+        <span className="font-display lowercase text-lg text-ink hidden lg:block">{BRAND}</span>
       </a>
 
       <nav className="flex-1 overflow-y-auto custom-scrollbar px-4 py-4 space-y-1">
@@ -1886,9 +1933,9 @@ function App() {
         <div className="flex items-center justify-between px-5 h-14 border-b border-rule shrink-0">
           <a href="#app" className="flex items-center gap-2.5" onClick={() => goToTab('dashboard')}>
             <div className="w-7 h-7 bg-paper3 rounded-input overflow-hidden border border-rule shrink-0">
-              <img src="/logo-openshorts.png" alt="" className="w-full h-full object-cover" />
+              <img src={LOGO} alt="" className="w-full h-full object-cover" />
             </div>
-            <span className="font-display lowercase text-lg text-ink">openshorts</span>
+            <span className="font-display lowercase text-lg text-ink">{BRAND}</span>
           </a>
           <button
             onClick={() => setNavOpen(false)}
@@ -2001,7 +2048,7 @@ function App() {
               <Menu size={20} />
             </button>
             <span data-tutorial="nav-clips" className="md:hidden font-display lowercase text-base text-ink truncate">
-              {activeNav?.label || 'openshorts'}
+              {activeNav?.label || BRAND}
             </span>
             {status !== 'idle' && (
               <button
@@ -2152,6 +2199,7 @@ function App() {
               {!billingEnabled && <div className="mb-6"><McpConnectCard cloud={false} /></div>}
               {localMode && <LocalProviderSetup providers={localProviders.items} loading={localProviders.loading}
                 error={localProviders.error} onRefresh={refreshLocalProviders} />}
+              {localMode && <LocalAiUsage />}
               {localMode && <LocalRetentionSettings onChange={setLocalRetention} />}
               {localMode && <LocalCaptionVocabulary />}
               {isManaged ? (
@@ -2614,7 +2662,7 @@ function App() {
                   </p>
                 </div>
 
-                <MediaInput onProcess={handleProcess} isProcessing={status === 'processing'} />
+                <CreateClips onProcess={handleProcess} isProcessing={status === 'processing'} />
 
                 {!tutorialLock && (
                   <p className="text-xs text-muted text-center">
@@ -2867,6 +2915,17 @@ function App() {
                             : <><Download size={14} />download all</>}
                         </button>
                       )}
+                      {status === 'complete' && results?.clips?.length > 0 && (
+                        <details className="relative">
+                          <summary className="btn-ghost px-3 py-2 text-xs list-none cursor-pointer" title="Titles, hooks and captions of every clip">
+                            <Download size={14} /> captions &amp; titles
+                          </summary>
+                          <div className="absolute right-0 z-10 mt-1 flex flex-col rounded-input border border-rule bg-paper2 p-1 text-xs shadow-lg">
+                            <button type="button" className="btn-quiet justify-start px-3 py-1.5" onClick={() => handleExportText('csv')}>Spreadsheet (.csv)</button>
+                            <button type="button" className="btn-quiet justify-start px-3 py-1.5" onClick={() => handleExportText('txt')}>Text (.txt)</button>
+                          </div>
+                        </details>
+                      )}
                       {status === 'complete' && results?.clips?.length > 1 && (
                         <button
                           onClick={() => setShowScheduleWeek(true)}
@@ -3023,12 +3082,29 @@ function App() {
                 )}
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
                   {earlyPreviewCard && <div className="mb-3">{earlyPreviewCard}</div>}
+                  {status === 'complete' && <SelectionNote selection={results?.selection} replacement={results?.replacement} />}
+                  {replaceError && <p className="mb-3 text-sm text-danger" role="alert">{replaceError}</p>}
+                  {status === 'complete' && results?.clips?.length > 1 && (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                      <label className="flex items-center gap-1.5 text-muted">Sort
+                        <select className="input-field py-1 text-xs w-auto" value={clipOrder} onChange={(e) => setClipOrder(e.target.value)}>
+                          {ORDERS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                        </select>
+                      </label>
+                      {attentionCount > 0 && (
+                        <button type="button" aria-pressed={attentionOnly} onClick={() => setAttentionOnly((on) => !on)}
+                          className={`btn-quiet px-2.5 py-1 ${attentionOnly ? 'text-warn' : ''}`}>
+                          <AlertTriangle size={13} /> {attentionOnly ? 'Show all clips' : `${attentionCount} to look at before posting`}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {status === 'complete' && jobId && results?.clips?.length >= 3 && (
                     <ClipCollections jobId={jobId} clips={results.clips} geminiApiKey={apiKey} localMode={localMode} />
                   )}
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
-                      {rankedClips.map(({ clip, index: i }) => (
+                      {(status === 'complete' ? shownClips : rankedClips).map(({ clip, index: i }) => (
                         <ResultCard
                           key={`${jobId}-${i}-${clip.video_url || ''}`}
                           clip={clip}
@@ -3036,6 +3112,7 @@ function App() {
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
+                          onReplaceClip={status === 'complete' && canReplace(results, localMode) ? handleReplaceClip : null}
                           onModeChanged={status === 'processing' ? null : handleClipRerendered}
                           onUpgrade={isManaged ? openUpsell : null}
                           initialState={projectState?.clips?.find((c) => c.index === i

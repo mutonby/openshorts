@@ -226,7 +226,7 @@ def gameplay_crop(input_video, start, end, orig_w, orig_h, out_w, out_h):
     except Exception as e:
         print(f"   ⚠️ Facecam check failed ({type(e).__name__}); keeping the whole width.")
     action = None
-    frac = 1.0 / composition._env_float("GAMEPLAY_ZOOM", composition.GAMEPLAY_ZOOM, 1.0, 1.6)
+    frac = 1.0 / composition.default_zoom()
     if cam and cam.get("motion"):
         src_w = float(cam["source_size"][0])
         bx, _, bw, _ = cam.get("avoid", cam["box"])

@@ -45,6 +45,7 @@ import project_files
 import local_origin
 import broll
 import broll_context
+import campaigns
 import caption_vocabulary
 import cue_effects
 import contextual_graphics
@@ -77,6 +78,7 @@ import light_source
 import media_auth
 import operation_status
 import rate_limit
+import regenerate
 import remote_worker
 import renderer_auth
 import export_quality
@@ -97,6 +99,14 @@ if _nofile:
 # Constants
 UPLOAD_DIR = "uploads"
 OUTPUT_DIR = "output"
+
+# Gemini: every call counted and held to the spending limits; answers kept
+# across jobs (ai_usage.py, ai_cache.py), under OUTPUT_DIR/.ai.
+import ai_cache  # noqa: E402
+import ai_usage  # noqa: E402
+ai_cache.configure(os.environ.get("OUTPUT_DIR") or OUTPUT_DIR)
+ai_usage.configure(os.environ.get("OUTPUT_DIR") or OUTPUT_DIR)
+ai_usage.install()
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -2259,6 +2269,7 @@ def _recover_jobs_from_disk(only=None):
                 'result': {'clips': [c for c in clips if (c.get('quality') or {}).get('valid') is not False],
                            'cost_analysis': data.get('cost_analysis'),
                            "validation_issues": _validation_issues(clips),
+                           **_result_notes(data),
                            **({"no_highlights": True} if data.get("no_highlights") is True else {})},
             }
             recovered += 1
@@ -2276,6 +2287,7 @@ def _recover_jobs_from_disk(only=None):
 # crashes the worker can't crashloop the service; only resumes of a run that
 # had started count (a queued video survives any number of deploys).
 _RESUME_FILE = ".resume.json"
+_GENERATION_FILE = ".generation.json"
 _FIRST_EXPORT_FILE = ".first-export"
 MAX_RESUME_ATTEMPTS = 2
 
@@ -2788,6 +2800,56 @@ def _install_drain_signal_handler():
         print(f"⚠️ Drain-on-SIGTERM unavailable ({e}); jobs will resume on restart instead.")
 
 
+def _undo_replacement(output_dir, cmd):
+    """Put back what a replacement run (``--replace-clip N``) did not commit.
+    Nothing for any other command."""
+    cmd = cmd if isinstance(cmd, list) else []
+    if "--replace-clip" not in cmd:
+        return
+    at = cmd.index("--replace-clip") + 1
+    if at < len(cmd) and str(cmd[at]).isdigit():
+        with suppress(OSError):
+            regenerate.restore_pending(output_dir, int(cmd[at]))
+
+
+def _replacement_ended(job_id):
+    """A replacement that stopped outside its own run (an error in the runner,
+    a deploy handing it over) leaves the finished job as it was: its clip is
+    put back and the job stays completed. True when ``job_id`` was one."""
+    job = jobs.get(job_id) or {}
+    cmd = job.get('cmd') or []
+    if "--replace-clip" not in cmd:
+        return False
+    _undo_replacement(job.get('output_dir') or os.path.join(OUTPUT_DIR, job_id), cmd)
+    job['status'] = 'completed'
+    job.pop('queue_expired', None)
+    if job.get('logs') is not None:
+        job['logs'].append("❌ The clip could not be replaced. Your clips are as they were.")
+    return True
+
+
+def _local_option(name, value):
+    """Whether a saved job setting may come back into a job run on THIS host
+    (a resume, a candidate render, a replaced clip): what may cross to the
+    remote worker, plus the campaign, which never does (campaigns.py) and is
+    validated again like anything a user sends, and on self-host an end card
+    with uploaded artwork. Without it a resumed campaign job rendered with no
+    watermark or ending."""
+    if name == campaigns.OPTION:
+        try:
+            return isinstance(value, str) and campaigns.parse(value) is not None
+        except campaigns.CampaignError:
+            return False
+    if name == "CLIP_ENDCARD_JSON" and not BILLING_ENABLED:
+        # Uploaded end-card artwork stays on this host, like the campaign.
+        try:
+            endcard.generation_config(value, allow_asset=True)
+            return isinstance(value, str)
+        except endcard.EndCardError:
+            return False
+    return remote_worker.allowed_option(name, value)
+
+
 def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, watermark,
                            webhook_url=None, webhook_secret=None, base_url=None,
                            partial=None, source_cap_minutes=None, skip_statics=False,
@@ -2826,6 +2888,14 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
         })
     except Exception as e:
         print(f"⚠️ Could not write resume manifest for {job_id}: {e}")
+    if generation_options and not BILLING_ENABLED:
+        # The manifest goes when the job ends; replacing one of its clips
+        # later (regenerate.py) renders it with the same settings.
+        try:
+            write_json_atomic(os.path.join(OUTPUT_DIR, job_id, _GENERATION_FILE),
+                              {"generation_options": generation_options})
+        except Exception as e:
+            print(f"⚠️ Could not keep the generation settings of {job_id}: {type(e).__name__}")
 
 
 def _clear_resume_manifest(job_id):
@@ -2912,6 +2982,7 @@ def _resume_candidates(held: set, now: float):
             # Poison job: don't resume. Leaving its reservation out of the keep
             # set lets the orphan sweep refund it, and the user can retry by hand.
             print(f"🛑 Job {job_id} exceeded {MAX_RESUME_ATTEMPTS} resume attempts — giving up.")
+            _undo_replacement(os.path.join(OUTPUT_DIR, job_id), m.get("cmd"))
             _clear_resume_manifest(job_id)
             if reservation_id:
                 keep_reservations.discard(str(reservation_id))  # let the sweep refund it
@@ -2988,7 +3059,7 @@ def _register_resumed(picked, *, environment=None, announce=True, on_enqueue=Non
         if isinstance(generation_options, dict):
             env.update({key: value for key, value in generation_options.items()
                         if key in _GENERATION_ENV and isinstance(value, str)
-                        and remote_worker.allowed_option(key, value)})
+                        and _local_option(key, value)})
         partial = m.get("partial")
         _apply_source_cut(env, partial)
         _apply_light_source(env, bool(m.get("watermark")), partial,
@@ -3307,6 +3378,7 @@ async def _expire_starved_jobs(now=None) -> list:
         job['queue_expired'] = True
         if job.get('logs') is not None:
             job['logs'].append(QUEUE_EXPIRED_RAN_LOG if cand[jid] else QUEUE_EXPIRED_LOG)
+        _replacement_ended(jid)
     # Only the claimer settles and tells: one release, one job.failed.
     for jid in res["claimed"]:
         await _settle_reservation(jid, jobs[jid])
@@ -3915,6 +3987,7 @@ async def process_queue():
                 if job_id in jobs:
                     jobs[job_id]['status'] = 'failed'
                     jobs[job_id]['queue_expired'] = True
+                    _replacement_ended(job_id)
                     try:
                         with open(_expired_marker(job_id)) as f:
                             kind = f.read()
@@ -4167,7 +4240,26 @@ def _result_from_disk(job_id, output_dir):
         job_id, output_dir, base_name, data.get('shorts', []))
     if not rendered:
         return None
-    return {'clips': rendered, 'cost_analysis': data.get('cost_analysis')}
+    return {'clips': rendered, 'cost_analysis': data.get('cost_analysis'), **_result_notes(data)}
+
+
+def _result_notes(data):
+    """How the clips were chosen, for the results page: how many were asked
+    for, how many the source gave and why (gaming_moments.report)."""
+    selection = data.get("selection")
+    out = {"selection": selection} if isinstance(selection, dict) else {}
+    if not BILLING_ENABLED:
+        # How many moments a clip can still be replaced with (regenerate.py),
+        # and what the last replacement did. Read back from the job's own
+        # metadata: a count and a short message, shown as text.
+        if isinstance(data.get("reserve"), list):
+            out["reserve_left"] = len(data["reserve"])
+        last = data.get("replacement")
+        if (isinstance(last, dict) and type(last.get("clip")) is int
+                and last.get("status") in ("replaced", "none", "failed")):
+            out["replacement"] = {"clip": last["clip"], "status": last["status"],
+                                  "message": " ".join(str(last.get("message") or "").split())[:300]}
+    return out
 
 
 def _resume_delivery_record(job_id, job, m):
@@ -4245,6 +4337,10 @@ def _should_auto_retry(job) -> bool:
     # made every transient failure of a deploy final, typically the CUDA OOM
     # of two containers sharing the card, and the job.failed went out.
     if not (job and job.get('status') == 'failed' and job.get('cmd')):
+        return False
+    # A replacement runs in a finished job's directory: the retry's clean-up
+    # would delete the clips it was asked to keep.
+    if "--replace-clip" in job['cmd']:
         return False
     # YouTube limiting the account is neither the video's fault nor a server
     # fault: the job waits out the cooldown, a few times at most, on its own
@@ -5963,7 +6059,7 @@ def _refresh_partial_result(job_id, output_dir):
                 clip['video_url'] = f"/videos/{job_id}/{clip_filename}"
                 ready_clips.append(clip)
         if ready_clips:
-            jobs[job_id]['result'] = {'clips': ready_clips, 'cost_analysis': cost_analysis}
+            jobs[job_id]['result'] = {'clips': ready_clips, 'cost_analysis': cost_analysis, **_result_notes(data)}
         if len(ready_clips) >= announced:
             if len(_partial_seen) > 5000:
                 _partial_seen.clear()
@@ -6025,6 +6121,13 @@ def _finish_job_status(job_id, returncode, output_dir):
         if not indexing:
             _learn(lambda: learning.record_review(job_id, plan["shorts"]))
         return
+    if "--replace-clip" in cmd:
+        # A replacement never fails the finished job: what it did not commit
+        # is put back, and the clips are read from disk as before.
+        if returncode != 0:
+            _undo_replacement(output_dir, cmd)
+            job["logs"].append("❌ The clip could not be replaced. Your clips are as they were.")
+        returncode = 0
     if returncode == 0:
         jobs[job_id]['status'] = 'completed'
         jobs[job_id]['logs'].append("Process finished successfully.")
@@ -6049,7 +6152,7 @@ def _finish_job_status(job_id, returncode, output_dir):
                     job["status"] = "failed"  # release the reservation
                     job["logs"].append("❌ No moments with a clear payoff were found.")
                 else:
-                    job["result"] = {"clips": [], "no_highlights": True, "cost_analysis": cost_analysis}
+                    job["result"] = {"clips": [], "no_highlights": True, "cost_analysis": cost_analysis, **_result_notes(data)}
                 return
 
             rendered, missing = _clips_actually_rendered(
@@ -6068,7 +6171,7 @@ def _finish_job_status(job_id, returncode, output_dir):
                 if missing:
                     jobs[job_id]['logs'].append(
                         f"⚠️ {missing} of {len(clips)} clips failed to render.")
-                jobs[job_id]['result'] = {'clips': rendered, 'cost_analysis': cost_analysis,
+                jobs[job_id]['result'] = {'clips': rendered, 'cost_analysis': cost_analysis, **_result_notes(data),
                                           **({"validation_issues": validation_issues} if validation_issues else {})}
                 if not BILLING_ENABLED:
                     loop = asyncio.get_event_loop()
@@ -6109,6 +6212,9 @@ async def _run_main(job_id, cmd, env, tick=None):
     called every couple of seconds. Cancelled (the server is stopping): the
     child is killed so it cannot keep writing into the job dir while the next
     instance resumes the same job."""
+    # The job's Gemini calls are counted against its own limit and share the
+    # cache and ledger of this instance (ai_usage.py, ai_cache.py).
+    env = {**env, "AI_USAGE_JOB": str(job_id), "AI_USAGE_DB": ai_usage.db_path(), "AI_CACHE_DIR": ai_cache.root()}
     # Started off the event loop and without preexec_fn: a preexec_fn makes
     # Python fork() this whole process (GPU mappings and all) instead of a
     # cheap vfork, and that fork stalled every request for a few hundred ms
@@ -6207,6 +6313,7 @@ async def run_job(job_id, job_data):
         _finish_job(job_id, returncode, output_dir)
     except Exception as e:
         jobs[job_id]['status'] = 'failed'
+        _replacement_ended(job_id)
         # Exception text can embed URLs with credentials (e.g. the proxy URL
         # inside a yt-dlp/httpx error) — scrub before it reaches client logs.
         jobs[job_id]['logs'].append(_scrub_secrets(f"Execution error: {str(e)}"))
@@ -6239,12 +6346,16 @@ def _remote_eligible(job_id, priority) -> bool:
             # The worker's input protocol transfers source/transcript/scenes,
             # not project-owned artwork. Keep this render on the local host.
             return False
+        if job['env'].get(campaigns.OPTION):
+            return False
     except endcard.EndCardError:
         return False
     if priority < _queue_mode.FREE_PRIORITY or job.get('auto_retries'):
         return False
     if job_id in _running_jobs or job_id in _admitting:
         return False
+    if "--replace-clip" in (job.get('cmd') or []):
+        return False             # it renders into this host's finished job
     parsed = remote_worker.worker_args(job.get('cmd'))
     if parsed is None:
         return False
@@ -6869,6 +6980,9 @@ async def get_config(response: Response):
         "jobRetentionSeconds": JOB_RETENTION_SECONDS,
         "candidateReview": not BILLING_ENABLED,
         "highlightDiscovery": not BILLING_ENABLED and livestream.enabled(),
+        # This API picks, checks and explains clips without a review step, and
+        # runs campaigns. The dashboard keeps its older form without it.
+        "autoClips": not BILLING_ENABLED,
         "exportResolutions": (export_quality.BASIC_RESOLUTION_PRESETS if BILLING_ENABLED
                               else export_quality.RESOLUTION_PRESETS),
         # Self-host only: tells the dashboard the Gemini key is optional
@@ -7037,6 +7151,8 @@ _GENERATION_ENV = {
     # The viral edit for game framings (viral_edit.py).
     "CLIP_VIRAL_EDIT", "CLIP_SFX", "CLIP_MOMENT_BRIEF", "CLIP_VISUAL_DISCOVERY", "CLIP_EXPORT_DETAIL",
     "CLIP_EXPORT_RESOLUTION", content_types.OPTION,
+    # Self-host only: a campaign's files and rules, and the whole-file checks.
+    campaigns.OPTION, campaigns.RIGHTS_OPTION, "CLIP_QA",
 }
 
 
@@ -7378,6 +7494,8 @@ async def process_endpoint(
     endcard_settings: Optional[str] = Form(None),
     intro_id: Optional[str] = Form(None),
     color_filter: Optional[str] = Form(None),
+    campaign_id: Optional[str] = Form(None),
+    source_rights: Optional[str] = Form(None),
 ):
     api_key = await resolve_gemini(request)
     if not BILLING_ENABLED:
@@ -7435,6 +7553,31 @@ async def process_endpoint(
         endcard_settings = body.get("endcard_settings")
         intro_id = body.get("intro_id")
         color_filter = body.get("color_filter")
+        campaign_id = body.get("campaign_id")
+        source_rights = body.get("source_rights")
+
+    if source_rights and (not isinstance(source_rights, str) or source_rights not in campaigns.RIGHTS):
+        raise HTTPException(status_code=400, detail=f"source_rights must be one of {', '.join(campaigns.RIGHTS)}")
+    if campaign_id:
+        if BILLING_ENABLED:
+            raise HTTPException(status_code=400, detail="Campaign exports are available on self-hosted installations.")
+        from local_store import require_local_admin
+        import local_campaigns
+        require_local_admin(request)
+        if endcard_settings or intro_id:
+            raise HTTPException(status_code=400, detail="A campaign sets the ending itself. Turn off the intro and end card.")
+        try:
+            rules = (await asyncio.to_thread(local_campaigns.find, OUTPUT_DIR, campaign_id))["settings"]
+        except campaigns.CampaignError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if needed := campaigns.missing_assets(rules):
+            raise HTTPException(status_code=400, detail=f"Upload the campaign's {' and '.join(needed)} before generating.")
+        # What the request leaves out comes from the campaign.
+        output_format = output_format or rules["output_format"]
+        video_type_option = video_type_option or rules["content_type"]
+        clip_min_seconds = rules["min_seconds"] if clip_min_seconds in (None, "") else clip_min_seconds
+        clip_max_seconds = rules["max_seconds"] if clip_max_seconds in (None, "") else clip_max_seconds
+        captions = captions if captions not in (None, "") else str(rules["burn_captions"]).lower()
 
     exact = str(exact_range).lower() in ("1", "true", "yes")
     try:
@@ -7632,6 +7775,16 @@ async def process_endpoint(
         except BaseException:
             await asyncio.to_thread(_discard_rejected_source, None, job_output_dir)
             raise
+    campaign_spec = None
+    if campaign_id:
+        try:
+            campaign_spec = await asyncio.to_thread(local_campaigns.snapshot, OUTPUT_DIR, job_output_dir, campaign_id)
+        except campaigns.CampaignError as exc:
+            await asyncio.to_thread(_discard_rejected_source, None, job_output_dir)
+            raise HTTPException(400, str(exc)) from exc
+        except BaseException:
+            await asyncio.to_thread(_discard_rejected_source, None, job_output_dir)
+            raise
     if replay_ext:
         replay_path = livestream.workspace(job_output_dir) / f"imported-chat{replay_ext}"
         total = 0
@@ -7728,6 +7881,12 @@ async def process_endpoint(
             generation_options["CLIP_CAPTION_ACCENT"] = caption_look["highlight_color"]
     if vocabulary_option:
         generation_options[caption_vocabulary.OPTION] = vocabulary_option
+    if campaign_spec:
+        generation_options[campaigns.OPTION] = json.dumps(campaign_spec, ensure_ascii=False)
+    if source_rights:
+        generation_options[campaigns.RIGHTS_OPTION] = source_rights
+    if not BILLING_ENABLED:
+        generation_options["CLIP_QA"] = "1"
     env.update(generation_options)
 
     input_path = None
@@ -8582,6 +8741,41 @@ def _guard_obs_project(job_id, request):
     return False
 
 
+@app.get("/api/local/ai-usage")
+async def local_ai_usage(request: Request):
+    """Gemini usage on this computer: estimated costs per day, month and job,
+    the spending limits, and what the AI cache saved (ai_usage.py)."""
+    if BILLING_ENABLED:
+        raise HTTPException(404, "Not available")
+    from local_store import require_local_admin
+
+    require_local_admin(request)
+    data = await asyncio.to_thread(ai_usage.summary)
+    data["cache"] = {"enabled": ai_cache.enabled(), "max_mb": ai_cache.max_bytes() // 2 ** 20}
+    return data
+
+
+class AiLimits(BaseModel):
+    job_usd: float = Field(ge=0, le=1000)
+    day_usd: float = Field(ge=0, le=10000)
+    month_usd: float = Field(ge=0, le=100000)
+    job_calls: int = Field(ge=0, le=100000)
+
+
+@app.put("/api/local/ai-usage/limits")
+async def save_local_ai_limits(req: AiLimits, request: Request):
+    """Spending limits for Gemini on this computer (0 turns one off)."""
+    if BILLING_ENABLED:
+        raise HTTPException(404, "Not available")
+    from local_store import require_local_admin
+
+    require_local_admin(request)
+    try:
+        return {"limits": await asyncio.to_thread(ai_usage.save_limits, req.model_dump())}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @app.get("/api/local/obs-replays")
 async def list_obs_replays(request: Request):
     _require_local_obs(request)
@@ -8968,7 +9162,7 @@ def _candidate_render_env(job, manifest, key):
     if isinstance(options, dict):
         env.update({name: value for name, value in options.items()
                     if name in _GENERATION_ENV and isinstance(value, str)
-                    and remote_worker.allowed_option(name, value)})
+                    and _local_option(name, value)})
     # A live review can reuse its original BYOK key. It stays out of the manifest.
     key = key or (job.get("env") or {}).get("GEMINI_API_KEY")
     if key:
@@ -9067,6 +9261,7 @@ def _retain_first_export_inputs(parent, directory, plan, env):
     if card and card.get("asset_id"):
         for asset in endcard.asset_files(parent, card["asset_id"]):
             retain(asset, Path(directory, asset.name))
+    campaigns.copy_files(campaigns.parse(env.get(campaigns.OPTION)), parent, directory)
 
 
 @app.post("/api/jobs/{job_id}/render-first-preview", status_code=202)
@@ -9739,7 +9934,7 @@ async def _restore_project_files(job_id: str, proj, user_id: str) -> bool:
             'logs': _TimedLog(["♻️ Project restored from your library."]),
             'output_dir': job_dir,
             'user_id': user_id,
-            'result': {'clips': clips, 'cost_analysis': data.get('cost_analysis')},
+            'result': {'clips': clips, 'cost_analysis': data.get('cost_analysis'), **_result_notes(data)},
         }
     if pulled:
         print(f"♻️  Restored {job_id} from the library (working files were gone).")
@@ -9840,6 +10035,7 @@ async def edit_clip(
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
     lock = _rerender_locks.setdefault(req.job_id, asyncio.Lock())
     async with lock:
         return await _edit_clip_locked(req, request, job, body_key, final_api_key)
@@ -11157,6 +11353,7 @@ async def rerender_clip(req: RerenderRequest, request: Request):
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
 
     # Serialize rerenders per job: concurrent saves (easy for an MCP agent to
     # produce) would otherwise race on the shared metadata.json
@@ -11259,6 +11456,9 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     intro_duration = _intro_duration(intro_id)
     endcard_changed = "endcard" in req.model_fields_set
     endcard_config = (req.endcard.model_dump() if req.endcard else None) if endcard_changed else clip.get("endcard")
+    if campaigns.is_layer(clip.get("endcard")):
+        # The sponsor's watermark and ending are not the editor's to remove.
+        endcard_config = clip["endcard"]
     if endcard_config and endcard_config.get("asset_id") and endcard_config["asset_id"] not in endcard.assets(output_dir):
         raise HTTPException(status_code=400, detail="Choose an available end-card image.")
     overrides = None
@@ -11628,6 +11828,131 @@ async def _undo_local_clip_edit(job_id, index, request, current, feature, label)
             raise HTTPException(409, "The previous export is unavailable.") from exc
         _save_local_clip_edit(metadata, data, index, original, job)
         return _local_clip_edit_response(directory, index, data, original, previous.name)
+
+
+class ClipCheckRequest(BaseModel):
+    caption: Optional[str] = Field(default=None, max_length=5000)
+
+
+@app.post("/api/clip/{job_id}/{clip_index}/qa")
+async def check_clip(job_id: str, clip_index: int, req: ClipCheckRequest, request: Request):
+    """Check the clip's current file again: after an edit, or with the
+    caption the user is about to post."""
+    import clip_qa
+    job = await _local_clip_editor_job(request, job_id)
+    async with _rerender_locks.setdefault(job_id, asyncio.Lock()):
+        directory, metadata, data, clip, _, delivered = _local_clip_edit_context(job_id, clip_index, job)
+        ending = (clip.get("endcard") or {}).get("duration", 0)
+        intro = _intro_duration(clip.get("intro_id"))
+        total = await asyncio.to_thread(_media_duration_seconds, str(delivered))
+        options = data.get("generation") or {}
+        caption = req.caption if req.caption is not None else clip.get("video_description_for_tiktok")
+        body = _local_edit_file(directory, endcard.body_name(delivered.name)) if clip.get("campaign") else None
+        try:
+            report = await asyncio.to_thread(
+                clip_qa.check, delivered, output_format=data.get("output_format", "auto"),
+                body_seconds=max(0.0, total - ending - intro), intro_seconds=intro,
+                limits=tuple(options.get("limits") or (None, None)),
+                expected_size=_saved_export_size(clip, data.get("output_format", "auto")),
+                campaign=clip.get("campaign"), body=body, caption=caption, rights=options.get("rights"), clip=clip)
+        except campaigns.CampaignError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        updated = {**clip, "qa": report}
+        updated["tiers"] = clip_qa.tiers(updated)
+        if req.caption is not None:
+            updated.update(video_description_for_tiktok=caption, video_description_for_instagram=caption)
+        _save_local_clip_edit(metadata, data, clip_index, updated, job)
+        return {"qa": report, "tiers": updated["tiers"]}
+
+
+def _replacing_clip(job):
+    """The 0-based index of the clip a running replacement re-renders, or None."""
+    cmd = job.get('cmd') or []
+    if job.get('status') in ('completed', 'failed', 'cancelled') or "--replace-clip" not in cmd:
+        return None
+    at = cmd.index("--replace-clip") + 1
+    return int(cmd[at]) - 1 if at < len(cmd) and str(cmd[at]).isdigit() else None
+
+
+def _refuse_while_replacing(job, clip_index):
+    """An edit of the clip being replaced would be undone by the replacement
+    (or, if it fails, removed with what it rendered): refuse it until then."""
+    if clip_index is not None and _replacing_clip(job) == clip_index:
+        raise HTTPException(status_code=409, detail="This clip is being replaced. Edit it once that is finished.")
+
+
+def _replacement_env(job, job_id, key):
+    """The job process environment for replacing one of ``job_id``'s clips:
+    the settings the job was made with (its ``.generation.json``, read back
+    as data and held to the same option list as any job), or None."""
+    try:
+        with open(os.path.join(OUTPUT_DIR, job_id, _GENERATION_FILE)) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    options = saved.get("generation_options") if isinstance(saved, dict) else None
+    if not isinstance(options, dict):
+        return None, None
+    options = {name: value for name, value in options.items()
+               if name in _GENERATION_ENV and isinstance(value, str) and _local_option(name, value)}
+    env = child_env()
+    env.update(options)
+    key = key or (job.get("env") or {}).get("GEMINI_API_KEY")
+    if key:
+        env["GEMINI_API_KEY"] = key
+    return env, options
+
+
+@app.post("/api/clip/{job_id}/{clip_index}/replace", status_code=202)
+async def replace_clip(job_id: str, clip_index: int, request: Request):
+    """Swap one clip of a finished automatic job for the next moment the job
+    found that holds up (regenerate.py): no new watch of the footage, one
+    check per moment tried, and only that clip is rendered again. When none
+    holds up the clip stays and the job says why."""
+    job = await _local_clip_editor_job(request, job_id)
+    if _draining or _stopping:
+        raise HTTPException(503, "The server is restarting. Try again shortly.")
+    key = await resolve_gemini(request)
+    async with _rerender_locks.setdefault(job_id, asyncio.Lock()):
+        if job.get("status") != "completed":
+            raise HTTPException(409, "Wait for the clips to finish rendering.")
+        directory = os.path.join(OUTPUT_DIR, job_id)
+        metadata = next(iter(glob.glob(os.path.join(directory, "*_metadata.json"))), None)
+        try:
+            with open(metadata) as f:
+                data = json.load(f)
+        except (TypeError, OSError, ValueError):
+            raise HTTPException(404, "Project not found.") from None
+        clips = data.get("shorts") if isinstance(data.get("shorts"), list) else []
+        if not 0 <= clip_index < len(clips):
+            raise HTTPException(404, "Clip not found")
+        if not visual_framing.gameplay_like(data.get("framing_method")):
+            raise HTTPException(409, "Only clips chosen by watching gameplay can be replaced.")
+        if not data.get("reserve"):
+            raise HTTPException(409, "This video has no other moment left to use.")
+        source = _locate_source(job_id)
+        if not source or os.path.basename(source) != data.get("source_video"):
+            raise HTTPException(409, "The source video is no longer on this computer.")
+        env, options = _replacement_env(job, job_id, key)
+        if env is None:
+            raise HTTPException(409, "This job was made before clips could be replaced.")
+        fmt = data.get("output_format") if data.get("output_format") in ("auto", "vertical", "square", "horizontal") else "auto"
+        cmd = [sys.executable, "-u", "main.py", "-i", source, "-o", directory, "--format", fmt,
+               "--framing-method", visual_framing.resolve(data.get("framing_method")),
+               "--replace-clip", str(clip_index + 1)]
+        submitted_at = _arrival_now()
+        _write_resume_manifest(job_id, cmd, 2, job.get("user_id"), None, False,
+                               submitted_at=submitted_at, generation_options=options)
+        # The other clips stay on the page while this one is made again.
+        base = os.path.basename(metadata)[:-len("_metadata.json")]
+        ready = {i: (job.get("ready_files") or {}).get(i) or _canonical_clip_file(directory, base, i)
+                 for i in range(len(clips)) if i != clip_index}
+        job.update(status="queued", cmd=cmd, env=env, output_dir=directory, submitted_at=submitted_at,
+                   ready_files=ready)
+        job["logs"].append(f"Queued a replacement for clip {clip_index + 1}.")
+        jobs[job_id] = job
+        _enqueue_job(job_id, 2)
+        return {"job_id": job_id, "status": "queued", "clip": clip_index + 1}
 
 
 @app.post("/api/clip/{job_id}/{clip_index}/speech-cleanup")
@@ -13072,6 +13397,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # Reload job data from disk just in case metadata was updated
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
     lock = _rerender_locks.setdefault(req.job_id, asyncio.Lock())
     async with lock:
         return await _apply_subtitles(req, request, job)
@@ -13312,6 +13638,7 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
     _check_editor_rate(await _owner_id(request))
     lock = _rerender_locks.setdefault(req.job_id, asyncio.Lock())
     async with lock:
@@ -13476,6 +13803,7 @@ async def add_hook(req: HookRequest, request: Request):
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
     if req.remove:
         _check_editor_rate(await _owner_id(request))
     lock = _rerender_locks.setdefault(req.job_id, asyncio.Lock())
@@ -13626,6 +13954,7 @@ async def translate_clip(
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
+    _refuse_while_replacing(job, req.clip_index)
     lock = _rerender_locks.setdefault(req.job_id, asyncio.Lock())
     async with lock:
         return await _translate_clip_locked(req, request, job, x_elevenlabs_key)
@@ -13972,6 +14301,11 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
         # Fallbacks
         final_title = req.title or clip.get('title', 'Viral Short')
         final_description = req.description or clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or "Check this out!"
+        if clip.get("campaign"):
+            try:
+                final_description = campaigns.for_posting(clip["campaign"], req.platforms, final_description)
+            except campaigns.CampaignError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         
         # Prepare form data
         url = "https://api.upload-post.com/api/upload"
@@ -14115,10 +14449,20 @@ async def postiz_post(req: PostizPostRequest, request: Request):
     title = req.title.strip() or clip.get("video_title_for_youtube_short") or clip.get("title") or ""
     text = req.text if req.text.strip() else (clip.get("video_description_for_instagram")
                                               or clip.get("video_description_for_tiktok") or title)
+    allowed = None
+    if clip.get("campaign"):
+        # The channels' platforms are checked by postiz_publish against the
+        # list Postiz gives, before the upload.
+        try:
+            text = campaigns.for_posting(clip["campaign"], (), text)
+            allowed = campaigns.parse(clip["campaign"])["settings"]["platforms"]
+        except campaigns.CampaignError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         result = await asyncio.to_thread(
             postiz_publish.publish, file_path, filename, req.channel_ids, text, title,
-            req.mode, when if req.mode != "now" else None, not req.private)
+            req.mode, when if req.mode != "now" else None, not req.private,
+            **({"platforms": allowed} if allowed is not None else {}))
     except postiz_publish.PostizError as exc:
         print(f"⚠️ Postiz post for {req.job_id} failed: {exc}")
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -16318,6 +16662,7 @@ if not BILLING_ENABLED:
     from local_public_boundary import OwnerSurfaceGuard
     import local_endcard_assets
     import local_layout_presets
+    import local_campaigns
     import local_creation_presets
     import local_caption_vocabulary
     import local_montages
@@ -16351,6 +16696,7 @@ if not BILLING_ENABLED:
     app.include_router(local_endcard_assets.build_router(lambda: OUTPUT_DIR))
     app.include_router(local_layout_presets.build_router(lambda: OUTPUT_DIR))
     app.include_router(local_creation_presets.build_router(lambda: OUTPUT_DIR))
+    app.include_router(local_campaigns.build_router(lambda: OUTPUT_DIR))
     app.include_router(local_caption_vocabulary.build_router(lambda: OUTPUT_DIR))
     app.include_router(local_montages.build_router(_montage_runner))
     app.add_middleware(OwnerSurfaceGuard, output_dir=lambda: OUTPUT_DIR)

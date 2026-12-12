@@ -71,7 +71,7 @@ def describe(chosen, orig_w, orig_h, out_w, out_h):
                     "fill_share": round(1 - fg_h / out_h, 3)})
         if fg_h / out_h < 0.28 and orig_w > orig_h:
             out["flags"].append("game_too_small")
-        if cam:
+        if cam and chosen.get("focus") != "camera":  # a camera shot is the streamer, not an overlay
             face_px = cam["face"][3] * out_w / float(shown_w)
             out["face_share"] = round(face_px / out_h, 4)
             if not cam.get("confident"):

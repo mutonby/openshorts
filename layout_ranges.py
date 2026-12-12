@@ -34,6 +34,18 @@ def write(video_path, ranges):
     the picture fills on a layout that floats it over a blurred backdrop
     (WIDE or FIT), or None. Best effort: a failure here must never fail a render that
     already succeeded."""
+    payload = entries(ranges)
+    try:
+        with open(sidecar_path(video_path), "w") as f:
+            json.dump({"ranges": payload}, f)
+    except OSError:
+        pass
+    return payload
+
+
+def entries(ranges):
+    """What ``write`` stores for ``ranges``, without writing it: a render
+    that lays its hook and captions in the same pass reads its ranges here."""
     payload = []
     for r in ranges:
         s, e, layout = r[:3]
@@ -44,11 +56,6 @@ def write(video_path, ranges):
             entry["content"] = list(band)
         entry.update(_anchors(r[4] if len(r) > 4 else None))
         payload.append(entry)
-    try:
-        with open(sidecar_path(video_path), "w") as f:
-            json.dump({"ranges": payload}, f)
-    except OSError:
-        pass
     return payload
 
 

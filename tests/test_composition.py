@@ -364,3 +364,33 @@ def test_an_explicit_streamer_size_applies_in_gameplay_priority(monkeypatch):
     assert _choose(monkeypatch, cam, "gameplay", focus="streamer")["focus"] == "streamer"
     assert _choose(monkeypatch, cam, "gameplay", focus="balanced")["kind"] == "stack"
     assert _choose(monkeypatch, cam, "gameplay", focus="gameplay")["kind"] == "gameplay"
+
+
+# --- the gameplay zoom and an embedded webcam ---------------------------------
+
+def test_a_wide_webcam_lowers_the_zoom_instead_of_dropping_it(monkeypatch):
+    import composition as comp
+    monkeypatch.delenv("GAMEPLAY_ZOOM", raising=False)
+    # 1920x1080 with a 700 px webcam at the left: a 1.25 crop (1536 px) holds
+    # it only if the crop starts at 0 and ends past 700, which it does; a
+    # 1400 px webcam does not fit a 1536 px crop at 1.25 but does at 1.35-.
+    x, w = comp.gameplay_zoom(1920, 1080, 1080, 1920, cam_box=(0, 0, 700, 300))
+    assert w == 1536 and x == 0
+    wide = comp.gameplay_zoom(1920, 1080, 1080, 1920, cam_box=(100, 0, 1500, 300), zoom=1.25)
+    assert wide is not None
+    x, w = wide
+    assert x <= 100 and x + w >= 1600 and w < 1920      # holds the webcam, still zoomed
+    assert comp.gameplay_zoom(1920, 1080, 1080, 1920, cam_box=(0, 0, 1910, 300)) is None
+
+
+def test_the_zoom_follows_the_setting_and_the_kind_of_footage(monkeypatch):
+    import composition as comp
+    monkeypatch.delenv("GAMEPLAY_ZOOM", raising=False)
+    monkeypatch.setenv("CLIP_CONTENT_TYPE", "gaming")
+    assert comp.default_zoom() == comp.CONTENT_ZOOM.get("gaming", comp.GAMEPLAY_ZOOM)
+    monkeypatch.setattr(comp, "CONTENT_ZOOM", {"gaming": 1.4})
+    assert comp.default_zoom() == 1.4
+    monkeypatch.setenv("GAMEPLAY_ZOOM", "1.3")
+    assert comp.default_zoom() == 1.3                   # the setting wins
+    monkeypatch.setenv("GAMEPLAY_ZOOM", "9")
+    assert comp.default_zoom() == 1.6                   # bounded

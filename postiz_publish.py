@@ -127,6 +127,11 @@ def _check(response, doing):
     raise PostizError(f"Postiz could not finish {doing}: {_message(response)}", status)
 
 
+# Postiz channel kind -> the platform a campaign names it by.
+PLATFORM_OF = {"tiktok": "tiktok", "tiktok-business": "tiktok", "instagram": "instagram",
+               "instagram-standalone": "instagram", "youtube": "youtube", "facebook": "facebook"}
+
+
 def channels(client: Optional[httpx.Client] = None) -> List[dict]:
     """The channels connected in Postiz, with whether OpenShorts can post to
     them directly (``direct``) or only as a draft."""
@@ -199,10 +204,11 @@ def upload(client: httpx.Client, file_path: str, filename: str) -> dict:
 
 def publish(file_path: str, filename: str, channel_ids: List[str], text: str, title: str,
             mode: str, when: Optional[datetime] = None, public: bool = True,
-            client: Optional[httpx.Client] = None) -> dict:
+            client: Optional[httpx.Client] = None, platforms: Optional[Iterable[str]] = None) -> dict:
     """Upload the clip and post it. Blocking (the upload is the whole file):
     call it from a worker thread. ``channel_ids`` are checked against the
-    channels Postiz lists, never trusted as given."""
+    channels Postiz lists, never trusted as given. ``platforms``: the only
+    platforms the clip may go to (a campaign's list), checked before upload."""
     if not channel_ids:
         raise PostizError("Choose at least one Postiz channel.", 400)
     if len(channel_ids) > MAX_CHANNELS:
@@ -220,6 +226,9 @@ def publish(file_path: str, filename: str, channel_ids: List[str], text: str, ti
                 raise PostizError("A chosen channel is no longer connected in Postiz: reload the list.", 400)
             if channel["disabled"]:
                 raise PostizError(f"{channel['name']} is disabled in Postiz.", 400)
+            if platforms is not None and PLATFORM_OF.get(channel["kind"]) not in set(platforms):
+                raise PostizError(f"This campaign is not for {channel['name']} ({channel['kind'] or 'unknown'}). "
+                                  f"It allows {', '.join(platforms)}.", 409)
             chosen.append(channel)
         # Settings are checked before the upload, so a refusal costs no upload.
         post_body(chosen, {"id": "-", "path": "-"}, text, title, mode, when, public)

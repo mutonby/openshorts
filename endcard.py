@@ -228,6 +228,9 @@ def append(body, config):
     body = Path(body)
     if body_name(body.name) != body.name:
         raise EndCardError("The clip body is needed before an end card can be added.")
+    if config.get("campaign"):
+        import campaigns
+        return campaigns.append(body, config)
     duration = config["duration"]
     if duration not in (1, 2, 3):
         raise EndCardError("Choose a one-, two-, or three-second end card.")

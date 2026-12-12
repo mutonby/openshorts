@@ -98,6 +98,23 @@ centred, wherever the action was.
   filtergraph), `/api/jobs/{id}/candidate-layout/{n}`. Result cards play the
   delivered file itself.
 
+### The streamer's camera as the whole picture (`facecam.camera_shot`)
+
+A stretch where the camera is the picture (just chatting, a full-screen
+reaction) has no overlay to stack and no game to show: the full-picture layout
+letterboxed a face between two bands of blur. `viral_edit.choose_layout` asks
+`camera_shot` when no confident overlay was found, and crops the source to the
+output's shape around the people instead (`gameplay_filtergraph` with a
+full-height crop: no blur band). `camera_crop` is pure: every sample must show
+a face at least `CAMERA_MIN_FACE` of the width (a clip that cuts to the game
+keeps the full picture), the crop is centred on the median or the middle of
+the people's range, and must show three quarters of their width in three
+quarters of the samples; a centre in a corner is an overlay, not a camera
+shot. The enlargement obeys `FACECAM_MAX_UPSCALE`. On 14 local fixtures
+(camera shots, webcam overlays over gameplay, a cutscene with a large face,
+synthetic insets, a stage with several people) every decision matched the
+stills.
+
 ## Choosing the layout (`layout_picker.py`, `app.py:layout_env`)
 
 `POST /api/process` accepts `layouts`: a JSON list or comma-separated string of
