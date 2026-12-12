@@ -9,6 +9,7 @@ import { BASIC_RESOLUTION_PRESETS, RESOLUTION_LABELS } from '../lib/exportResolu
 import CampaignEditor from './CampaignEditor';
 import MediaInput from './MediaInput';
 import SegmentedControl from './ui/SegmentedControl';
+import { plainError } from '../lib/errors';
 
 const SAVED = 'kz_quick_form';
 const MODES = [
@@ -69,12 +70,25 @@ export default function CreateClips({ onProcess, isProcessing }) {
                 const pending = localStorage.getItem('os_pending_url');
                 if (pending) { localStorage.removeItem('os_pending_url'); setUrl(pending); }
             }
-        }).catch(() => setConfig({}));
+        }).catch((error) => {
+            // Without the server's settings the full form is shown.
+            console.error('Reading /api/config failed', error);
+            setConfig({});
+        });
     }, []);
 
     const loadLibrary = () => apiJson('/api/local/clip-campaigns')
-        .then((value) => { setLibrary(value); setLibraryError(''); return value; })
-        .catch((error) => { setLibraryError(error.detail || 'Campaigns could not be loaded.'); return null; });
+        .then((value) => {
+            // Lists the screen walks over are lists, whatever came back.
+            const list = (key) => (Array.isArray(value?.[key]) ? value[key] : []);
+            const loaded = { ...(value || {}), saved: list('saved'), templates: list('templates'), files: list('files'), positions: list('positions') };
+            setLibrary(loaded); setLibraryError(''); return loaded;
+        })
+        .catch((error) => {
+            console.error('Loading the campaign library failed', error);
+            setLibraryError(plainError(error, 'Campaigns could not be loaded.'));
+            return null;
+        });
     const simple = config?.autoClips === true;
     useEffect(() => { if (simple) loadLibrary(); }, [simple]);
 
@@ -111,7 +125,7 @@ export default function CreateClips({ onProcess, isProcessing }) {
 
     return (
         <div className="space-y-3">
-            <SegmentedControl options={MODES} value={mode} onChange={setMode} columns={3} size="sm" />
+            <SegmentedControl options={MODES} value={mode} onChange={setMode} columns={3} size="sm" label="Form" />
             {mode === 'advanced' ? <MediaInput onProcess={onProcess} isProcessing={isProcessing} automatic /> : (
                 <form onSubmit={submit} className="card p-4 sm:p-6 animate-fade text-left space-y-5" data-tutorial="source-tabs">
                     <div data-tutorial="drop-zone" onDragOver={(e) => e.preventDefault()}
@@ -190,7 +204,7 @@ export default function CreateClips({ onProcess, isProcessing }) {
                     )}
 
                     <Field label="How many clips">
-                        <SegmentedControl size="sm" columns={5} value={form.count} onChange={(count) => set({ count })}
+                        <SegmentedControl size="sm" columns={5} label="How many clips" value={form.count} onChange={(count) => set({ count })}
                             options={[...CLIP_COUNTS.map((value) => ({ value, label: String(value) })), { value: 'custom', label: 'Custom' }]} />
                         {form.count === 'custom' && (
                             <input type="number" min="1" max="60" className="input-field mt-2" aria-label="Number of clips" placeholder="Number of clips"
@@ -199,7 +213,7 @@ export default function CreateClips({ onProcess, isProcessing }) {
                     </Field>
 
                     <Field label="Length of each clip">
-                        <SegmentedControl size="sm" columns={5} value={form.length} onChange={(length) => set({ length })}
+                        <SegmentedControl size="sm" columns={5} label="Length of each clip" value={form.length} onChange={(length) => set({ length })}
                             options={[...LENGTHS.map(([min, max], value) => ({ value, label: `${min}–${max}s` })), { value: 'custom', label: 'Custom' }]} />
                         {form.length === 'custom' && (
                             <div className="grid grid-cols-2 gap-2 mt-2">
@@ -226,11 +240,11 @@ export default function CreateClips({ onProcess, isProcessing }) {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                         <div data-tutorial="output-format">
                             <Field label="Shape">
-                                <SegmentedControl size="sm" columns={3} options={FORMATS} value={form.format} onChange={(format) => set({ format })} />
+                                <SegmentedControl size="sm" columns={3} label="Shape" options={FORMATS} value={form.format} onChange={(format) => set({ format })} />
                             </Field>
                         </div>
                         <Field label="Quality">
-                            <SegmentedControl size="sm" columns={Math.min(qualities.length, 4)} value={form.quality} onChange={(quality) => set({ quality })}
+                            <SegmentedControl size="sm" columns={Math.min(qualities.length, 4)} label="Quality" value={form.quality} onChange={(quality) => set({ quality })}
                                 options={qualities.map((value) => ({ value, label: RESOLUTION_LABELS[value] || value }))} />
                         </Field>
                     </div>

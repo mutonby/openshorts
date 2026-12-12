@@ -180,6 +180,60 @@ from . import owner_cache as _owner_cache  # noqa: E402  (stdlib only, no cycle)
 _owner_cache.on_forget(_forget_user_here)
 
 
+# --- Media tokens and account state (E-13) -----------------------------------
+# A media token (media_auth.mint_user_token) is a pure HMAC that lives 12 h:
+# alone it keeps serving a banned or erased account's clips until it expires.
+# app._authorize_media asks this before it treats a token as the owner. One
+# small query per account per MEDIA_ACCOUNT_TTL, and a ban or an erasure
+# (owner_cache.forget_user) clears the answer at once.
+MEDIA_ACCOUNT_TTL = 60.0
+_MEDIA_ACCOUNT_STALE = 3600.0
+_media_account: dict = {}   # uid (str) -> (checked_at monotonic, active bool)
+
+
+def _forget_media_account(user_id=None) -> None:
+    if user_id is None:
+        _media_account.clear()
+    else:
+        _media_account.pop(str(user_id), None)
+
+
+_owner_cache.on_forget(_forget_media_account)
+
+
+async def media_token_account_active(user_id) -> bool:
+    """True when the account a media token names exists and is not banned.
+
+    On a database error the last answer stands for up to an hour; with none
+    the token proves nothing (fail closed: the owner can still sign in)."""
+    import uuid as _uuid
+    try:
+        uid = str(_uuid.UUID(str(user_id)))
+    except (TypeError, ValueError):
+        return False
+    _owner_cache.sync()
+    now = time.monotonic()
+    hit = _media_account.get(uid)
+    if hit and now - hit[0] < MEDIA_ACCOUNT_TTL:
+        return hit[1]
+    try:
+        async with database.session() as s:
+            row = (await s.execute(
+                select(User.id, User.ban_reason).where(User.id == uid)
+            )).first()
+    except Exception as e:
+        print(f"⚠️  Media token account check failed for user {uid.replace('-', '')[:8]}: "
+              f"{type(e).__name__}: {e}")
+        if hit and now - hit[0] < _MEDIA_ACCOUNT_STALE:
+            return hit[1]
+        return False
+    active = row is not None and not row[1]
+    if len(_media_account) >= _USER_CACHE_MAX:
+        _media_account.clear()
+    _media_account[uid] = (now, active)
+    return active
+
+
 async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
     """Return the authenticated user, or None for anonymous / BYOK requests.
 
@@ -351,7 +405,7 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         # The account keeps signing in, but eligibility for the free minutes
         # is re-checked: a temp-mail front whose MX joined disposable_mx.txt
         # after the account was made would otherwise keep its free plan
-        # forever (568 such accounts in sep-2026).
+        # forever.
         await _deny_free_if_disposable_mx(email)
 
     link = f"{settings.frontend_url}/#/auth/verify?ml={raw_token}"
@@ -488,7 +542,8 @@ async def exchange_login_code(payload: LoginExchangeRequest):
             )).scalar_one_or_none()
             if row is None or row.used_at is not None or row.expires_at < _now():
                 raise bad
-            if not hmac.compare_digest(challenge_for(payload.verifier), row.challenge):
+            if not hmac.compare_digest(challenge_for(payload.verifier).encode(),
+                                       str(row.challenge or "").encode("utf-8", "replace")):
                 raise bad
             row.used_at = _now()
             user = await session.get(User, row.user_id)

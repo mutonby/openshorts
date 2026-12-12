@@ -40,6 +40,18 @@ videos/
 
 # Runtime caches from the bind-mounted /app directory
 .cache/
+.config/
+.ruff_cache/
+
+# Runtime data and test output: never baked into an image that may be pushed
+# to a registry (jobs, uploads, sample campaign files, browser test results).
+output/
+uploads/
+downloads/
+test-results/
+*cookies*.txt
+secrets.json
+streams.env
 
 # Secrets — never bake real credentials into the image (repo is public,
 # image may be pushed to a registry). Runtime env comes via compose env_file.

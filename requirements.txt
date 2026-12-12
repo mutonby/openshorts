@@ -20,3 +20,6 @@ python-multipart==0.0.34
 httpx==0.28.1
 Pillow==13.0.0
 beautifulsoup4==4.14.3
+# Finding the ranged fetch's ffmpeg where /proc does not exist (macOS,
+# Windows self-host): main.RangedFetchGuard. Already in the locks.
+psutil==7.2.2

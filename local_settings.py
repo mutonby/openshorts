@@ -25,19 +25,57 @@ PROVIDERS = {
 
 
 def load_environment(output_dir):
-    store = Store(output_dir)
-    if not store.path.exists():
+    """Apply the saved provider settings to the environment. A store that
+    cannot be read is logged and skipped: the API starts on its environment
+    (local_store sets a damaged file aside and starts a fresh one)."""
+    try:
+        store = Store(output_dir)
+        if not store.path.exists():
+            return
+        records = store.all("providers")
+    except Exception as exc:  # noqa: BLE001 - startup must not stop on the optional store
+        print(f"⚠️ Local provider settings could not be loaded ({type(exc).__name__}: {exc}); "
+              "using the environment only.", flush=True)
         return
-    for record in store.all("providers"):
-        fields = PROVIDERS.get(record["id"], (None, {}))[1]
-        for name, value in record.get("values", {}).items():
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        fields = PROVIDERS.get(record.get("id"), (None, {}))[1]
+        values = record.get("values")
+        if not isinstance(values, dict):
+            continue
+        for name, value in values.items():
             if name not in fields:
                 continue
             key = fields[name][0]
             if value is None:
                 os.environ.pop(key, None)
-            else:
+            elif isinstance(value, str) and "\x00" not in value:
                 os.environ[key] = value
+
+
+def source_retention_seconds(settings, job_retention_seconds):
+    """How long a retained download stays (0: no separate expiry).
+    ``SOURCE_RETENTION_SECONDS`` set in the environment always wins (an
+    explicit operator choice, also with projects kept). Otherwise kept
+    projects keep their sources, and with a retention period the saved source
+    retention applies, else the job's own."""
+    raw = os.environ.get("SOURCE_RETENTION_SECONDS", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+        print(f"⚠️ SOURCE_RETENTION_SECONDS={raw[:40]!r} is not a whole number of seconds; ignored.", flush=True)
+    settings = settings if isinstance(settings, dict) else {}
+    if settings.get("keep_projects", True):
+        return 0
+    saved = settings.get("source_retention_seconds")
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
+        return saved
+    return int(job_retention_seconds)
 
 
 def provider_views():
@@ -66,7 +104,7 @@ class ProviderUpdate(BaseModel):
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     retention_days: int | None = Field(default=None, ge=1, le=3650, strict=True)
-    keep_projects: bool = True
+    keep_projects: bool = Field(default=True, strict=True)
 
 
 def build_router(output_dir, apply_settings):
@@ -118,7 +156,12 @@ def build_router(output_dir, apply_settings):
         value = body.model_dump()
         if not value["keep_projects"] and value["retention_days"] is None:
             raise HTTPException(400, "Choose a retention period, or keep projects until deletion.")
-        Store(output_dir()).put("settings", "desktop", value)
+        store = Store(output_dir())
+        saved = store.get("settings", "desktop") or {}
+        # Not edited here: a saved source retention survives the save.
+        if isinstance(saved.get("source_retention_seconds"), int) and saved["source_retention_seconds"] > 0:
+            value["source_retention_seconds"] = saved["source_retention_seconds"]
+        store.put("settings", "desktop", value)
         apply_settings(value)
         return value
 

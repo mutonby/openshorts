@@ -1,0 +1,8 @@
+# The image installs its own dependencies (npm ci on Alpine): the host's
+# node_modules (native binaries for another libc) and build output must not be
+# copied over them by `COPY . .`.
+node_modules/
+dist/
+.env
+.env.*
+!.env.example

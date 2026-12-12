@@ -14,6 +14,7 @@ from local_store import Store, require_local_admin
 Kind = Literal["recipes", "brand-kits"]
 _MODELS = {"recipes": RecipeSettings, "brand-kits": BrandSettings}
 _COLLECTIONS = {"recipes": "clip-recipes", "brand-kits": "clip-brand-kits"}
+MAX_VERSIONS = 50
 
 
 class WritePreset(BaseModel):
@@ -68,8 +69,12 @@ def _save(kind, req, output_dir, preset_id=None):
                 raise HTTPException(409, "A saved preset already uses that name.")
         if record is None:
             record = {"id": str(uuid4()), "versions": []}
-        record["versions"].append({"name": name, "revision": len(record["versions"]) + 1,
+        revision = record["versions"][-1]["revision"] + 1 if record["versions"] else 1
+        record["versions"].append({"name": name, "revision": revision,
                                    "saved_at": time.time(), "settings": settings})
+        # The history keeps the newest versions; it no longer grows until
+        # the record cap refuses every save.
+        del record["versions"][:-MAX_VERSIONS]
         try:
             Store.write(connection, collection, record["id"], record)
         except ValueError as exc:
@@ -103,5 +108,15 @@ def build_router(output_dir):
         if record is None:
             raise HTTPException(404, "Preset not found.")
         return {"id": record["id"], "versions": list(reversed(record["versions"]))}
+
+    @router.delete("/{kind}/{preset_id}")
+    def remove(kind: Kind, preset_id: UUID, request: Request):
+        require_local_admin(request)
+        store = Store(output_dir())
+        with store.transaction() as connection:
+            if Store.read(connection, _COLLECTIONS[kind], str(preset_id)) is None:
+                raise HTTPException(404, "Preset not found.")
+            connection.execute("DELETE FROM records WHERE collection=? AND id=?", (_COLLECTIONS[kind], str(preset_id)))
+        return {"deleted": True}
 
     return router

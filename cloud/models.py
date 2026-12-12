@@ -375,8 +375,8 @@ class ProxyUsage(Base):
     failed).
 
     The monthly proxy counter in app.py is in-memory and the container log
-    rotates within the hour, so on 28-aug-2026 a $14 DataImpulse day could not
-    be reconstructed at all. This is the durable trail: which job, which route
+    rotates within the hour, so a day of paid-proxy spend could not be
+    reconstructed at all. This is the durable trail: which job, which route
     won, how many paid bytes, and the failure text of every free attempt that
     was tried first. Not user-owned data (no FK to users): it is operational
     accounting and survives account erasure on purpose.

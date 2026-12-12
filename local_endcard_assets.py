@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import tempfile
 
-from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, HTTPException, Request, Response
 
 import endcard
 from jsonfile import write_json_atomic
-from local_store import Store, require_local_admin
+from local_store import Store, admin_upload, require_local_admin
 
 
 @contextmanager
@@ -77,15 +77,16 @@ def build_router(output_dir):
         return {"assets": [{**value, "preview_url": f"/api/local/endcard-assets/{value['id']}"} for value in values]}
 
     @router.post("")
-    async def upload(request: Request, file: UploadFile = File(...)):
-        require_local_admin(request)
-        if (file.size or 0) > endcard.MAX_ASSET_BYTES:
-            raise HTTPException(413, "End-card artwork can be up to 10 MB.")
-        raw = bytearray()
-        while chunk := await file.read(1024 * 1024):
-            raw.extend(chunk)
-            if len(raw) > endcard.MAX_ASSET_BYTES:
+    async def upload(request: Request):
+        async with admin_upload(request, endcard.MAX_ASSET_BYTES) as file:
+            if (file.size or 0) > endcard.MAX_ASSET_BYTES:
                 raise HTTPException(413, "End-card artwork can be up to 10 MB.")
+            raw = bytearray()
+            while chunk := await file.read(1024 * 1024):
+                raw.extend(chunk)
+                if len(raw) > endcard.MAX_ASSET_BYTES:
+                    raise HTTPException(413, "End-card artwork can be up to 10 MB.")
+            filename = file.filename
 
         def save():
             with library(output_dir()) as root:
@@ -95,7 +96,7 @@ def build_router(output_dir):
                     path = Path(temporary.name)
                     temporary.write(raw)
                 try:
-                    return endcard.prepare_asset(path, file.filename, root)
+                    return endcard.prepare_asset(path, filename, root)
                 except endcard.EndCardError as error:
                     raise HTTPException(400, str(error)) from error
                 finally:

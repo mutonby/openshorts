@@ -153,6 +153,18 @@ def _even_at(v):
     return v - (v % 2)
 
 
+def _even_inside(v, lo):
+    """An even POSITION at or after ``lo``: like ``_even_at``, but an odd
+    edge it would floor to one pixel before ``lo`` rounds up instead, so a
+    crop that starts at an overlay's edge never takes a column or row from
+    outside it."""
+    e = _even_at(v)
+    if e < lo:
+        e = int(math.ceil(lo - 1e-6))
+        e += e % 2
+    return e
+
+
 def _overlap(a, b):
     """Area shared by two (x, y, w, h) boxes."""
     w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
@@ -222,7 +234,7 @@ def cam_band(out_w, out_h, cam, prof):
     cam_h = _even(max(lo, min(cam_h, ch * scale)))
     cx = min(max(people[0] + people[2] / 2.0 - cw / 2.0, bx), bx + bw - cw)
     cy = min(max(people[1] + people[3] / 2.0 - FACE_POSITION * ch, by), by + bh - ch)
-    crop = (_even(cw), _even(ch), _even_at(cx), _even_at(cy))
+    crop = (_even(cw), _even(ch), _even_inside(cx, bx), _even_inside(cy, by))
     # Rounding must not carry the crop past the overlay's edge.
     crop = (min(crop[0], int(bx + bw) - crop[2] - (int(bx + bw) - crop[2]) % 2),
             min(crop[1], int(by + bh) - crop[3] - (int(by + bh) - crop[3]) % 2), crop[2], crop[3])
@@ -261,13 +273,33 @@ def game_band(orig_w, orig_h, out_w, game_h, cam_box, prof, action=None):
     want = (action if action is not None else 0.5) * orig_w - gw / 2.0
     spots = [want, (orig_w - gw) / 2.0, 0.0, orig_w - gw, bx + bw, bx - gw]
     spots = [min(max(s, 0.0), orig_w - gw) for s in spots]
+    cam_l, cam_r = float(bx), float(bx) + float(bw)
+    # The overlap is judged against the webcam's own columns, not the crop's
+    # area: a small webcam is a tiny share of a wide crop and would otherwise
+    # pass while sitting wholly inside it. One column of slack absorbs the
+    # sub-pixel case where the band needs a hair more than ``room``; the
+    # rounded crop below is then snapped clear of the overlay.
     for gx in sorted(set(spots), key=lambda s: abs(s - want)):
         crop = (gx, 0.0, gw, orig_h)
-        if _overlap(crop, cam_box) <= 0.02 * gw * orig_h:
-            gx_e = _even_at(gx)
-            gw_e = min(_even(gw), (orig_w - gx_e) - (orig_w - gx_e) % 2)
-            return {"game_crop": (gw_e, _even(orig_h) if orig_h % 2 == 0 else orig_h - 1, gx_e, 0),
-                    "game_pic_h": _even(pic_h), "game_keep": round(gw / orig_w, 3)}
+        if max(0.0, min(gx + gw, cam_r) - max(gx, cam_l)) > 1.0 and _overlap(crop, cam_box) > 0:
+            continue
+        gx_e = _even_at(gx)
+        gw_e = min(_even(gw), (orig_w - gx_e) - (orig_w - gx_e) % 2)
+        if _overlap((gx_e, 0, gw_e, orig_h), cam_box) > 0:
+            if gx + gw / 2.0 >= (cam_l + cam_r) / 2.0:
+                # The webcam is on the crop's left: start past its last column.
+                start = int(math.ceil(cam_r - 1e-6))
+                start += start % 2
+                end = min(gx_e + gw_e, orig_w)
+                gx_e, gw_e = start, (end - start) - (end - start) % 2
+            else:
+                # The webcam is on the crop's right: end before its first column.
+                end = int(math.floor(cam_l + 1e-6))
+                gw_e = (end - gx_e) - (end - gx_e) % 2
+            if gw_e < 2 or _overlap((gx_e, 0, gw_e, orig_h), cam_box) > 0:
+                continue
+        return {"game_crop": (gw_e, _even(orig_h) if orig_h % 2 == 0 else orig_h - 1, gx_e, 0),
+                "game_pic_h": _even(pic_h), "game_keep": round(gw / orig_w, 3)}
     return None
 
 

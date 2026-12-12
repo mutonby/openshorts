@@ -22,7 +22,7 @@ import subprocess
 
 from ffmpeg_utils import video_encode_args, DELIVERY, mark_ai_generated
 import httpx
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from typing import Optional, List, Dict, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -122,8 +122,8 @@ Be thorough. Use REAL data from your search results, not made-up information."""
                     sources.append({"title": chunk.web.title, "url": chunk.web.uri})
         if metadata and metadata.web_search_queries:
             print(f"[SaaSShorts]   Searches performed: {metadata.web_search_queries}")
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - sources are optional
+        print(f"[SaaSShorts]   ⚠️ Search sources unavailable: {type(e).__name__}: {e}")
 
     # Parse response text as JSON
     raw = response.text
@@ -151,6 +151,45 @@ Be thorough. Use REAL data from your search results, not made-up information."""
     return research
 
 
+# Bodies are read up to these sizes, never into memory or onto disk unbounded.
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+try:
+    MAX_MEDIA_BYTES = max(1, int(os.environ.get("SAASSHORTS_MAX_MEDIA_MB", "1024"))) * 1024 * 1024
+except ValueError:
+    MAX_MEDIA_BYTES = 1024 * 1024 * 1024
+
+
+def _get_page(client, url, headers, limit=MAX_PAGE_BYTES):
+    """GET ``url`` without following redirects: ``(response, text)``, text
+    None for a redirect. A body past ``limit`` bytes is refused."""
+    with client.stream("GET", url, headers=headers) as response:
+        if response.has_redirect_location:
+            return response, None
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            body += chunk
+            if len(body) > limit:
+                raise RuntimeError(f"The page at {httpx.URL(url).host} is larger than {limit // (1024 * 1024)} MB.")
+    return response, bytes(body).decode(response.encoding or "utf-8", errors="replace")
+
+
+def _fal_url(value, fallback):
+    """A queue URL from fal's answer, used with the fal key only when it is
+    an https URL on fal's own domain; otherwise the documented one."""
+    if not isinstance(value, str) or not value:
+        return fallback
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        parsed = None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    if parsed and parsed.scheme == "https" and not parsed.username and not parsed.password and (
+            host == "fal.run" or host.endswith(".fal.run") or host == "fal.ai" or host.endswith(".fal.ai")):
+        return value
+    print(f"[fal.ai] ⚠️ Ignored a queue URL outside fal's domains ({host or 'no host'}); using the documented one.")
+    return fallback
+
+
 def _download_media(url: str, path: str, timeout: float) -> str:
     """Fetch a generated image or video (a fal.ai result URL) to ``path``.
 
@@ -173,6 +212,9 @@ def _download_media(url: str, path: str, timeout: float) -> str:
                 with open(tmp, "wb") as f:
                     for chunk in response.iter_bytes():
                         size += len(chunk)
+                        if size > MAX_MEDIA_BYTES:
+                            raise RuntimeError(f"Media download is larger than {MAX_MEDIA_BYTES // (1024 * 1024)} MB "
+                                               "(SAASSHORTS_MAX_MEDIA_MB).")
                         f.write(chunk)
         if size == 0:
             raise RuntimeError("Media download returned an empty file.")
@@ -207,16 +249,18 @@ def _scrape_website(url: str) -> dict:
     }
 
     with httpx.Client(timeout=30.0, follow_redirects=False) as client:
-        response = None
+        response = page = None
         for _ in range(5):
-            response = client.get(current, headers=headers)
-            if response.has_redirect_location:
+            response, page = _get_page(client, current, headers)
+            if page is None:
                 current = assert_public_url(str(response.next_request.url))
                 continue
             break
         response.raise_for_status()
+        if page is None:
+            raise RuntimeError("The website redirected too many times.")
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(page, "html.parser")
 
     # Remove non-content elements
     for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "iframe"]):
@@ -258,8 +302,8 @@ def _scrape_website(url: str) -> dict:
                 full_host = httpx.URL(full_url).host
                 if base_host and full_host and base_host == full_host:
                     subpages.add(full_url)
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - one bad link is skipped
+                print(f"[SaaSShorts]   ⚠️ Skipped a link that is not a URL: {type(e).__name__}")
 
     # Scrape subpages (max 3)
     additional = ""
@@ -271,15 +315,15 @@ def _scrape_website(url: str) -> dict:
             # host (e.g. 169.254.169.254 cloud metadata).
             sub_current = assert_public_url(sub_url)
             with httpx.Client(timeout=20.0, follow_redirects=False) as client:
-                resp = None
+                resp = sub_page = None
                 for _ in range(5):
-                    resp = client.get(sub_current, headers=headers)
-                    if resp.has_redirect_location:
+                    resp, sub_page = _get_page(client, sub_current, headers)
+                    if sub_page is None:
                         sub_current = assert_public_url(str(resp.next_request.url))
                         continue
                     break
-                if resp is not None and resp.status_code == 200:
-                    sub_soup = BeautifulSoup(resp.text, "html.parser")
+                if resp is not None and resp.status_code == 200 and sub_page is not None:
+                    sub_soup = BeautifulSoup(sub_page, "html.parser")
                     for tag in sub_soup(["script", "style", "nav", "footer", "header", "noscript"]):
                         tag.decompose()
                     sub_text = sub_soup.get_text(separator="\n", strip=True)[:5000]
@@ -649,8 +693,10 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
         return submit_data
 
     # Use the URLs from the submit response (guaranteed correct per docs)
-    status_url = submit_data.get("status_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status")
-    response_url = submit_data.get("response_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+        raise Exception("fal.ai returned an invalid request id")
+    status_url = _fal_url(submit_data.get("status_url"), f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status")
+    response_url = _fal_url(submit_data.get("response_url"), f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}")
 
     print(f"[fal.ai] Queued: {request_id}")
     print(f"[fal.ai] Status URL: {status_url}")
@@ -665,6 +711,8 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
             with httpx.Client(timeout=30.0) as client:
                 poll_resp = client.get(f"{status_url}?logs=1", headers=poll_headers)
             status_data = poll_resp.json()
+            if not isinstance(status_data, dict):
+                raise ValueError(f"unexpected status answer (HTTP {poll_resp.status_code})")
         except Exception as e:
             print(f"[fal.ai] Poll error (retrying): {e}")
             time.sleep(5)

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, RefreshCw } from 'lucide-react';
 import { getApiUrl, withParam } from '../config';
 import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
+import { plainError, responseError } from '../lib/errors';
 import { platformOptions as buildPlatformOptions, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
 import { track } from '../lib/analytics';
 import SubtitleModal from './SubtitleModal';
@@ -38,7 +39,9 @@ async function followPost(requestId, byokKey, tries = 12, everyMs = 5000) {
             const r = await apiFetch(`/api/social/post-status/${encodeURIComponent(requestId)}`, { headers });
             if (!r.ok) continue;
             d = await r.json();
-        } catch {
+        } catch (error) {
+            // Retried on the next round; a post that never settles says so.
+            console.error('Post status check failed', error);
             continue;
         }
         if (!POST_TERMINAL.has(d.status)) continue;
@@ -93,7 +96,7 @@ const REVIEW_REASONS = {
 };
 const reviewReasons = (reasons) => (reasons || []).map((r) => REVIEW_REASONS[r] || r).join(' ');
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onReplaceClip = null, onModeChanged = null, onUpgrade = null, postizConfigured = false }) {
+export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, providerConfigured, geminiApiKey, elevenLabsKey, elevenLabsServerKey = false, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onReplaceClip = null, onModeChanged = null, onUpgrade = null, postizConfigured = false, registerBulkCaption = null }) {
     const [showModal, setShowModal] = useState(false);
     const [sourceCredit, setSourceCredit] = useState(undefined);
     const [pinterestBoardId, setPinterestBoardId] = useState('');
@@ -201,7 +204,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 surface: 'results', clip_index: index, clips: clipCount,
                 score: Number.isFinite(clip.predicted_score) ? clip.predicted_score : undefined } });
         } catch (error) {
-            setEditError(error.detail || 'Could not start the clip download.');
+            console.error(`Clip ${index + 1}: download failed`, error);
+            setEditError(plainError(error, 'Could not start the clip download.'));
         } finally {
             setDownloading(false);
         }
@@ -292,8 +296,11 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             await navigator.clipboard.writeText(text || '');
             setCopied(field);
             setTimeout(() => setCopied(null), 2000);
-        } catch {
-            // clipboard unavailable — silent
+        } catch (error) {
+            // The clipboard is blocked (plain-HTTP LAN page, permissions).
+            console.error('Copy to clipboard failed', error);
+            setEditError('Could not copy: this browser blocked the clipboard. Select the text and copy it instead.');
+            setTimeout(() => setEditError(null), 5000);
         }
     };
 
@@ -304,6 +311,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [showHookModal, setShowHookModal] = useState(false);
     const [showTranslateModal, setShowTranslateModal] = useState(false);
     const [editError, setEditError] = useState(null);
+    // A failed edit, in plain words (lib/errors). An out-of-minutes answer
+    // opens the quota wall where there is one (Cloud), never "quota_exceeded".
+    const showEditFailure = (e, source, fallback, clearAfterMs = 5000) => {
+        if (e instanceof QuotaError) {
+            openQuotaWall(e, source);
+            if (isManaged) return;
+        }
+        console.error(`Clip ${index + 1}: ${source} failed`, e);
+        setEditError(plainError(e, fallback));
+        if (clearAfterMs) setTimeout(() => setEditError(null), clearAfterMs);
+    };
 
     // Pro mode: the talking-head re-edit (tighter frame on the face, dead air
     // cut, graded picture). The server renders a new file both ways, so the
@@ -332,17 +350,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     input_filename: serverVideoFile,
                 }),
             });
-            if (!res.ok) {
-                let detail = '';
-                try { detail = (await res.json()).detail; } catch { /* not JSON */ }
-                throw new Error(typeof detail === 'string' && detail ? detail : 'Could not switch the clip mode.');
-            }
+            if (!res.ok) throw await responseError(res, 'Could not switch the clip mode.');
             const data = await res.json();
             track('ClipModeSwitched', { props: { mode: data.mode } });
             if (onModeChanged && data.new_video_url) onModeChanged(index, data);
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 6000);
+            showEditFailure(e, 'clip_mode', 'Could not switch the clip mode.', 6000);
         } finally {
             setIsSwitchingMode(false);
         }
@@ -401,7 +414,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     setTranscriptDuration(data.durationSec);
                 }
             })
-            .catch(() => {});
+            .catch((error) => {
+                // Background read: the local segment sum stands in for it.
+                if (!controller.signal.aborted) console.error(`Clip ${index + 1}: transcript length read failed`, error);
+            });
         return () => controller.abort();
     }, [jobId, index, needsExactDuration, transcriptDuration]);
 
@@ -440,7 +456,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             })
             .catch((error) => {
                 if (!controller.signal.aborted) {
-                    setEditError(error.detail || 'Could not restore the edited preview. The saved layers are still available.');
+                    console.error('Restoring the edited clip preview failed', error);
+                    setEditError(plainError(error, 'Could not restore the edited preview. The saved layers are still available.'));
                 }
             })
             .finally(() => {
@@ -559,8 +576,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             }
 
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'auto_edit', 'Could not auto-edit this clip.');
         } finally {
             setIsEditing(false);
         }
@@ -580,7 +596,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     job_id: jobId, clip_index: index, input_filename: serverVideoFile,
                 }),
             });
-            if (!res.ok) throw new Error(await res.text());
+            if (!res.ok) throw await responseError(res, 'Could not remove the captions.');
             const data = await res.json();
             if (data.new_video_url) {
                 const serverUrl = getApiUrl(data.new_video_url);
@@ -590,12 +606,56 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 setShowSubtitleModal(false);
             }
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'remove_captions', 'Could not remove the captions.');
         } finally {
             setIsSubtitling(false);
         }
     };
+
+    // Burns captions on the server from this card's current file, so a hook,
+    // dub or auto-edit already in it stays, and keeps the browser layers on
+    // top, exactly like the per-card action. styleOnly: the "apply to all"
+    // run, which sends one style and never this clip's edited words to others.
+    const captionOnServer = async (options, { styleOnly = false } = {}) => {
+        const res = await apiFetch('/api/subtitle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                job_id: jobId,
+                clip_index: index,
+                ...captionStylePayload(options),
+                input_filename: serverVideoFile,
+                ...(styleOnly ? {} : {
+                    // Edited caption text (clip-relative ms); null = server
+                    // regenerates from the transcript as before.
+                    words: options.captions || null,
+                    caption_overrides: options.captionOverrides,
+                    caption_speakers: options.captionSpeakers,
+                    caption_language: options.captionLanguage,
+                }),
+            })
+        });
+        if (!res.ok) throw await responseError(res, 'Could not add the captions.');
+        const data = await res.json();
+        if (data.new_video_url) {
+            const serverUrl = getApiUrl(data.new_video_url);
+            const filename = data.new_video_url.split('/').pop();
+            setServerVideoFile(filename);
+            setCaptionStyle(data.caption_style || captionStylePayload(options));
+            await updatePreview(serverUrl, { ...activeLayers, subtitles: null }, filename);
+        }
+        return data;
+    };
+    // "Apply to all" (App.handleBulkSubtitles) captions through each mounted
+    // card, so every clip chains from its own latest file and layers.
+    const bulkCaptionRef = useRef(null);
+    bulkCaptionRef.current = (options) => captionOnServer(options, { styleOnly: true });
+    useEffect(() => {
+        if (!registerBulkCaption) return undefined;
+        const caption = (options) => bulkCaptionRef.current(options);
+        registerBulkCaption(index, caption);
+        return () => registerBulkCaption(index, null, caption);
+    }, [registerBulkCaption, index]);
 
     const handleSubtitle = async (options) => {
         setIsSubtitling(true);
@@ -611,36 +671,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             }
 
             // Fallback: legacy FFmpeg
-            const res = await apiFetch('/api/subtitle', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    job_id: jobId,
-                    clip_index: index,
-                    ...captionStylePayload(options),
-                    input_filename: serverVideoFile,
-                    // Edited caption text (clip-relative ms); null = server
-                    // regenerates from the transcript as before.
-                    words: options.captions || null,
-                    caption_overrides: options.captionOverrides,
-                    caption_speakers: options.captionSpeakers,
-                    caption_language: options.captionLanguage,
-                })
-            });
-
-            if (!res.ok) throw new Error(await res.text());
-            const data = await res.json();
-            if (data.new_video_url) {
-                const serverUrl = getApiUrl(data.new_video_url);
-                const filename = data.new_video_url.split('/').pop();
-                setServerVideoFile(filename);
-                setCaptionStyle(data.caption_style || captionStylePayload(options));
-                await updatePreview(serverUrl, { ...activeLayers, subtitles: null }, filename);
-                setShowSubtitleModal(false);
-            }
+            const data = await captionOnServer(options);
+            if (data.new_video_url) setShowSubtitleModal(false);
         } catch (e) {
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'captions', 'Could not add the captions.');
         } finally {
             setIsSubtitling(false);
         }
@@ -688,58 +722,43 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             setShowHookModal(false);
         } catch (e) {
             if (e instanceof QuotaError) openQuotaWall(e, 'clip_text');
-            else setEditError(e.detail || e.message || 'Could not save the clip text.');
+            if (!(e instanceof QuotaError) || !isManaged) {
+                console.error(`Clip ${index + 1}: clip text failed`, e);
+                setEditError(plainError(e, 'Could not save the clip text.'));
+            }
         } finally {
             setIsHooking(false);
         }
     };
 
     const handleTranslate = async (options) => {
-        console.log('[Translate] Starting translation with options:', options);
         setIsTranslating(true);
         setEditError(null);
         try {
+            // The browser's own key, else the one saved under Settings →
+            // Server providers (self-host): the server uses it when no header
+            // comes with the request.
             const apiKey = elevenLabsKey;
-            console.log('[Translate] API Key available:', !!apiKey);
-
-            if (!apiKey) {
+            if (!apiKey && !elevenLabsServerKey) {
                 throw new Error("ElevenLabs API Key is missing. Please set it in Settings.");
             }
-
-            const requestBody = {
-                job_id: jobId,
-                clip_index: index,
-                target_language: options.targetLanguage,
-                input_filename: serverVideoFile
-            };
-            console.log('[Translate] Request body:', requestBody);
-            console.log('[Translate] Sending request to /api/translate');
 
             const res = await apiFetch('/api/translate', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'X-ElevenLabs-Key': apiKey
+                    ...(apiKey ? { 'X-ElevenLabs-Key': apiKey } : {}),
                 },
-                body: JSON.stringify(requestBody)
+                body: JSON.stringify({
+                    job_id: jobId,
+                    clip_index: index,
+                    target_language: options.targetLanguage,
+                    input_filename: serverVideoFile
+                })
             });
-
-            console.log('[Translate] Response status:', res.status);
-
-            if (!res.ok) {
-                const errText = await res.text();
-                console.error('[Translate] Error response:', errText);
-                try {
-                    const jsonErr = JSON.parse(errText);
-                    throw new Error(jsonErr.detail || errText);
-                } catch (e) {
-                    if (e.message !== errText) throw e;
-                    throw new Error(errText);
-                }
-            }
+            if (!res.ok) throw await responseError(res, 'Could not dub this clip.');
 
             const data = await res.json();
-            console.log('[Translate] Success response:', data);
             if (data.new_video_url) {
                 const responseFile = data.new_video_url.split('/').pop();
                 setServerVideoFile(responseFile);
@@ -748,9 +767,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             }
 
         } catch (e) {
-            console.error('[Translate] Exception:', e);
-            setEditError(e.message);
-            setTimeout(() => setEditError(null), 5000);
+            showEditFailure(e, 'dub', 'Could not dub this clip.');
         } finally {
             setIsTranslating(false);
         }
@@ -820,7 +837,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 : mode === 'schedule' ? `Scheduled in Postiz on ${where}.` : `Sent to Postiz for ${where}.` });
             setTimeout(() => { setShowModal(false); setPostResult(null); }, 3000);
         } catch (e) {
-            setPostResult({ success: false, msg: `Failed: ${e.detail || e.message}` });
+            console.error(`Clip ${index + 1}: Postiz post failed`, e);
+            setPostResult({ success: false, msg: `Failed: ${plainError(e, 'Postiz did not take the post.')}` });
         } finally {
             setPosting(false);
         }
@@ -885,12 +903,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 body: JSON.stringify(payload)
             });
 
-            if (!res.ok) {
-                const errText = await res.text();
-                let detail = errText;
-                try { detail = JSON.parse(errText).detail || errText; } catch { /* not JSON */ }
-                throw new Error(detail);
-            }
+            if (!res.ok) throw await responseError(res, 'The post was not accepted.');
 
             const sent = await res.json().catch(() => ({}));
             // Free plan: posting is a paid feature it can try a few times.
@@ -927,7 +940,8 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 openQuotaWall(e, 'social_post');
                 return;
             }
-            setPostResult({ success: false, msg: `Failed: ${e.message}` });
+            console.error(`Clip ${index + 1}: social post failed`, e);
+            setPostResult({ success: false, msg: `Failed: ${plainError(e, 'The post was not accepted.')}` });
         } finally {
             setPosting(false);
         }
@@ -1523,7 +1537,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 onTranslate={handleTranslate}
                 isProcessing={isTranslating}
                 videoUrl={playbackUrl}
-                hasApiKey={!!elevenLabsKey}
+                hasApiKey={!!elevenLabsKey || elevenLabsServerKey}
             />
 
             {showWatermarkModal && (

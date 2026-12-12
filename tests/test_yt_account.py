@@ -451,11 +451,13 @@ def test_with_every_account_resting_one_is_still_used(two_accounts):
 
 def test_each_account_has_its_own_slots(two_accounts, monkeypatch):
     monkeypatch.setattr(yt_account, "SLOTS", 1)
-    monkeypatch.setattr(yt_account, "MAX_WAIT", 0.3)
+    # Queued behind account 0 it would wait the whole MAX_WAIT (2 s): a wide
+    # gap between that and the bound, so a loaded machine cannot blur them.
+    monkeypatch.setattr(yt_account, "MAX_WAIT", 2.0)
     with yt_account.request(0):
         t = time.time()
         with yt_account.request(1):                       # not behind account 0
-            assert time.time() - t < 0.2
+            assert time.time() - t < 1.0
 
 
 def test_the_probe_moves_to_the_second_account(probe_env, two_accounts, monkeypatch):

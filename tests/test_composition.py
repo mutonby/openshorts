@@ -72,7 +72,10 @@ def test_the_streamer_appears_once_the_game_crop_never_touches_the_webcam(name):
         if g is None:
             continue
         gw, gh, gx, gy = g["game_crop"]
-        assert _overlap((gx, gy, gw, gh), cam["box"]) <= 0.02 * gw * gh
+        # Judged against the webcam's own area (its ``avoid`` region), never
+        # a share of the crop: not one column of the webcam in the game band.
+        assert _overlap((gx, gy, gw, gh), cam["box"]) == 0
+        assert _overlap((gx, gy, gw, gh), cam.get("avoid", cam["box"])) == 0
         assert 0 <= gx and gx + gw <= w and gh <= h
 
 

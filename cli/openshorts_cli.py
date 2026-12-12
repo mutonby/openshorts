@@ -45,6 +45,29 @@ def _base():
     return os.environ.get("OPENSHORTS_API_URL", DEFAULT_API).rstrip("/")
 
 
+class _SameOriginAuth(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but carry the API key only to the same origin:
+    urllib copies every header (Authorization included) into the redirected
+    request, so a redirect to another host, or https down to http, handed
+    the ``osk_`` key to it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old_url = urllib.parse.urlsplit(req.full_url)
+            new_url = urllib.parse.urlsplit(new.full_url)
+            same = (old_url.scheme, old_url.hostname, old_url.port) == \
+                (new_url.scheme, new_url.hostname, new_url.port)
+            if not same:
+                for name in ("Authorization", "authorization"):
+                    new.headers.pop(name, None)
+                    new.unredirected_hdrs.pop(name, None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SameOriginAuth)
+
+
 def _request(method, path, body=None):
     headers = {"Accept": "application/json"}
     key = os.environ.get("OPENSHORTS_API_KEY")
@@ -56,7 +79,7 @@ def _request(method, path, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(_base() + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with _OPENER.open(req, timeout=120) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         try:

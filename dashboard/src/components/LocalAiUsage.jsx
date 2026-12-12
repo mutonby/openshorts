@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiJson } from '../lib/api';
-import { usd, LIMIT_FIELDS, limitsProblem } from '../lib/aiUsage';
+import { usd, LIMIT_FIELDS, limitsForm, limitsProblem } from '../lib/aiUsage';
 
 // Gemini on this computer: what it is estimated to have cost, what the AI
 // cache saved, and the limits that stop a job, a day or a month from going
@@ -17,9 +17,11 @@ export default function LocalAiUsage() {
         apiJson('/api/local/ai-usage', { signal: controller.signal }).then((loaded) => {
             if (controller.signal.aborted) return;
             setData(loaded);
-            setForm(Object.fromEntries(LIMIT_FIELDS.map(({ key }) => [key, String(loaded.limits[key])])));
-        }).catch(() => {
-            if (!controller.signal.aborted) setError('Could not load AI usage.');
+            setForm(limitsForm(loaded?.limits));
+        }).catch((failure) => {
+            if (controller.signal.aborted) return;
+            console.error('AI usage: could not load', failure);
+            setError(failure?.detail || 'Could not load AI usage.');
         });
         return () => controller.abort();
     }, []);
@@ -37,10 +39,11 @@ export default function LocalAiUsage() {
             const saved = await apiJson('/api/local/ai-usage/limits', {
                 method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
             });
-            setData((old) => ({ ...old, limits: saved.limits }));
+            setData((old) => ({ ...old, limits: saved?.limits || old?.limits }));
             setNotice('Limits saved. They apply from the next Gemini call.');
         } catch (failure) {
-            setError(failure.detail || 'Could not save the limits.');
+            console.error('AI usage: could not save limits', failure);
+            setError(failure?.detail || 'Could not save the limits.');
         } finally {
             setSaving(false);
         }
@@ -57,19 +60,19 @@ export default function LocalAiUsage() {
             {!data && !error && <p className="text-sm text-muted" role="status">Loading AI usage…</p>}
             {data && (
                 <dl className="grid grid-cols-2 gap-3 text-sm">
-                    {[['Today', data.today], ['This month', data.month]].map(([label, totals]) => (
+                    {[['Today', data.today || {}], ['This month', data.month || {}]].map(([label, totals]) => (
                         <div key={label} className="rounded-input border border-rule p-3">
                             <dt className="text-muted text-xs">{label}</dt>
                             <dd className="text-ink readout">{usd(totals.est_usd)} <span className="text-muted">est.</span></dd>
                             <dd className="text-xs text-muted">
-                                {totals.calls} call{totals.calls === 1 ? '' : 's'}{totals.errors ? ` · ${totals.errors} failed` : ''}
+                                {totals.calls || 0} call{totals.calls === 1 ? '' : 's'}{totals.errors ? ` · ${totals.errors} failed` : ''}
                                 {totals.cache_hits ? ` · ${totals.cache_hits} reused (≈${usd(totals.saved_usd)} saved)` : ''}
                             </dd>
                         </div>
                     ))}
                 </dl>
             )}
-            {data?.jobs?.length > 0 && (
+            {Array.isArray(data?.jobs) && data.jobs.length > 0 && (
                 <details className="text-xs">
                     <summary className="cursor-pointer text-ink2">Recent jobs</summary>
                     <table className="mt-2 w-full text-left">
@@ -77,7 +80,7 @@ export default function LocalAiUsage() {
                         <tbody>
                             {data.jobs.map((job) => (
                                 <tr key={job.job} className="text-ink2">
-                                    <td className="readout pr-2">{job.job.slice(0, 8)}</td>
+                                    <td className="readout pr-2">{String(job.job || '').slice(0, 8)}</td>
                                     <td>{job.calls}</td>
                                     <td className="readout">{usd(job.est_usd)}</td>
                                     <td>{job.cache_hits ? `${job.cache_hits} (≈${usd(job.saved_usd)})` : '—'}</td>

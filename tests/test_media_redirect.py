@@ -62,6 +62,15 @@ def cloud(tmp_path, monkeypatch):
             monkeypatch.setattr(route.app, "all_directories", [str(out)])
     monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
     monkeypatch.setattr(app_module, "_media_secret", lambda: SECRET)
+    # A media token works only while its account is active (E-13): no
+    # database here, so every account is; banned ones are tested apart.
+    import cloud.auth as _cloud_auth
+    banned = set()
+
+    async def account_active(uid):
+        return str(uid) not in banned
+    monkeypatch.setattr(_cloud_auth, "media_token_account_active", account_active)
+    app_module._test_banned_accounts = banned
 
     async def fake_user(request):
         auth = request.headers.get("authorization", "")

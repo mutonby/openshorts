@@ -128,5 +128,6 @@ class UsageEventsMiddleware:
                 extra["via_api"] = _uses_api_key(headers)
                 asyncio.get_running_loop().create_task(
                     _report(scope, event, extra, status["code"]))
-            except Exception:
-                pass
+            except Exception as e:
+                # Never into the response: analytics only.
+                print(f"⚠️  Usage event not reported: {type(e).__name__}: {e}")

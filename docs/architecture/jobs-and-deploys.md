@@ -235,6 +235,27 @@ Ukrainian/Russian ("Тудей Марк із гана такі сторі") whil
 re-transcribed with whisper forced to that language; any failure keeps the
 parakeet text.
 
+## Cancelling, timeouts and resumes
+
+- `POST /api/jobs/{job_id}/cancel` (owner only): a queued job is marked
+  cancelled and delivered (reservation released) without running; a running
+  local job is killed by the run loop and ends `cancelled`. A remote worker's
+  job answers 409. A cancelled or timed-out job is never auto-retried, and a
+  job whose process exited with a real code, timed out or was cancelled is a
+  failure, never taken for a shutdown.
+- A resume manifest's command is resumed only if it is one this server writes
+  (`_resumable_command`: this interpreter or a bare `python`, `main.py`, known
+  options, inputs inside the output/upload directories, `-o` the job's own
+  directory, `-u` http(s)); any other is renamed `.resume.json.refused` and
+  logged.
+- Self-host: a job submitted with a browser Gemini key keeps that key, for its
+  resume only, in `<state>/resume-keys/<job_id>` (0600, never in the manifest),
+  deleted with the manifest; stale ones are swept at start.
+- Delivery (settle, archive, webhook) retries a failed settle at 0/2/10 s; if
+  it still fails the manifest is kept and delivery is tried again every
+  `DELIVERY_RETRY_SECONDS` (300) up to `DELIVERY_RETRY_LIMIT` (12), then an
+  urgent admin alert. These retries are not part of the drain.
+
 ## Failures the user should never see (`app.run_job_wrapper`)
 
 - **Auto-retry**: a failed job whose error text is transient (CUDA/OOM, NVENC

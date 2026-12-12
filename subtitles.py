@@ -939,7 +939,9 @@ def _video_size(path):
             stderr=subprocess.DEVNULL, timeout=60).decode().strip()
         w, h = out.split("\n")[0].split("x")[:2]
         return int(w), int(h)
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ Subtitles: could not read the video size of {os.path.basename(str(path))}: "
+              f"{type(e).__name__}: {e}")
         return None
 
 

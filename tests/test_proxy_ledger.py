@@ -1,8 +1,8 @@
 """Where the paid proxy bytes come from, and the trail that survives a deploy.
 
-DataImpulse showed ~0.2 $/day of traffic with the static pool healthy, and
-$14 on 28-aug-2026 that nothing on the server could explain (in-memory
-counter, hourly log rotation). These pin the two leaks found and the ledger.
+The per-GB proxy showed traffic with the static pool healthy, and a day of
+spend that nothing on the server could explain (in-memory counter, hourly
+log rotation). These pin the two leaks found and the ledger.
 """
 import asyncio
 import json
@@ -187,7 +187,7 @@ def test_alert_folds_a_burst_into_one_message(monkeypatch):
                 "https://www.youtube.com/watch?v=x")
     asyncio.run(go())
     assert len(sent) == 1                      # the other three wait for the cooldown
-    assert "DataImpulse" in sent[0] and "10.0 MB" in sent[0] and "HD-static1: HTTP Error 403" in sent[0]
+    assert "Paid proxy used" in sent[0] and "10.0 MB" in sent[0] and "HD-static1: HTTP Error 403" in sent[0]
     assert proxy_ledger._pending["count"] == 3
 
 

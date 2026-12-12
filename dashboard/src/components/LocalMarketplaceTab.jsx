@@ -10,10 +10,13 @@ import MarketplaceBatchTransfers from './MarketplaceBatchTransfers';
 import MarketplaceRewardPolicyEditor from './MarketplaceRewardPolicyEditor';
 import MarketplaceNativeReview from './MarketplaceNativeReview';
 import { marketplaceMoney as money, marketplaceCurrencyScale } from '../lib/creatorMarketplace';
+import { plainError } from '../lib/errors';
+import { canAbandonFunding, canReleasePayout, mergeOverview, nextOffset, normaliseOverview, reviewBody, reviewProblem, truncationNotes, REASON_MAX } from '../lib/marketplaceReview';
 
 const MARKETPLACE = '/api/local/marketplace';
 const PLATFORMS = platformOptions();
 const EMPTY = { campaigns: [], submissions: [], earnings: [], payouts: [], creators: [], funding: [], settings: null, capabilities: {} };
+const CAMPAIGN_COLLECTIONS = ['submissions', 'earnings', 'payouts', 'funding'];
 
 function CampaignForm({ busy, onCreate }) {
     const [title, setTitle] = useState('');
@@ -144,7 +147,9 @@ function MoneyLedger({ campaign, payouts }) {
                                 <span className="block text-ink break-all">{receipt.reference || receipt.provider_reference || 'Provider transfer'}</span>
                                 {receipt.note && <span className="block text-xs text-muted break-words">{receipt.note}</span>}
                                 {receipt.method === 'stripe_connect' && <span className="block text-xs text-muted">
-                                    {receipt.status === 'transferred' ? 'Transferred to creator balance; bank settlement is separate' : receipt.status === 'unconfirmed' ? 'Provider response needs reconciliation' : 'Transfer in progress'}
+                                    {receipt.status === 'transferred' ? 'Transferred to creator balance; bank settlement is separate'
+                                        : receipt.status === 'unconfirmed' ? 'Provider response needs reconciliation'
+                                        : receipt.status === 'released' ? 'Released after review; its rewards are owed again' : 'Transfer in progress'}
                                 </span>}
                             </span>
                             <span className="shrink-0 text-ink2">{money(receipt.campaign_allocations?.[campaign.id] ?? receipt.amount_cents, receipt.currency)}</span>
@@ -154,6 +159,79 @@ function MoneyLedger({ campaign, payouts }) {
             )}
         </section>
     );
+}
+
+function Truncated({ notes, busy, onMore, label = 'Load more' }) {
+    if (!notes.length) return null;
+    return <div className="space-y-1 text-xs text-muted" role="status">
+        {notes.map((note) => <p key={note.name}>{note.text}</p>)}
+        <button type="button" className="btn-quiet text-xs" disabled={busy} onClick={onMore}>{label}</button>
+    </div>;
+}
+
+// A refused provider payout or a funding request with no checkout: the owner
+// checks the provider dashboard, then releases or abandons it with a reason
+// (audit F-09). The server re-checks everything and answers 409 or 502 with
+// its reason, which is shown as is.
+function ReviewAction({ item, busy, onSend }) {
+    const [open, setOpen] = useState(false);
+    const [reviewed, setReviewed] = useState(false);
+    const [reason, setReason] = useState('');
+    const problem = reviewProblem({ reviewed, reason });
+    async function send(event) {
+        event.preventDefault();
+        if (problem) return;
+        if (await onSend(item, reviewBody(reason))) setOpen(false);
+    }
+    if (!open) {
+        return <button type="button" className="btn-quiet text-xs" disabled={busy} onClick={() => setOpen(true)}>{item.action}</button>;
+    }
+    return <form className="w-full space-y-2 rounded-input border border-rule p-3" onSubmit={send}>
+        <p className="text-xs text-ink2">{item.explain}</p>
+        <label className="flex items-start gap-2 text-xs text-ink2">
+            <input type="checkbox" className="accent-brass mt-0.5" checked={reviewed} disabled={busy}
+                onChange={(event) => setReviewed(event.target.checked)} />
+            I checked this in the provider dashboard
+        </label>
+        <label className="block text-xs text-ink2">Reason (kept with the record)
+            <textarea className="input-field mt-1" rows={2} maxLength={REASON_MAX} value={reason} disabled={busy}
+                onChange={(event) => setReason(event.target.value)} />
+        </label>
+        {problem && <p className="text-xs text-muted">{problem}</p>}
+        <div className="flex gap-2">
+            <button type="submit" className="btn-primary text-xs" disabled={busy || Boolean(problem)}>{item.action}</button>
+            <button type="button" className="btn-ghost text-xs" disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
+        </div>
+    </form>;
+}
+
+function ReviewQueue({ payouts, funding, campaigns, busy, onUpdate }) {
+    const now = Date.now();
+    const title = (id) => campaigns.find((campaign) => campaign.id === id)?.title || 'Campaign';
+    const items = [
+        ...payouts.filter((payout) => canReleasePayout(payout, now)).map((payout) => ({
+            key: `payout-${payout.id}`, id: payout.id, path: `/payouts/${encodeURIComponent(payout.id)}/release`,
+            what: `${money(payout.amount_cents, payout.currency)} provider payout · ${payout.batch ? 'batch' : title(payout.campaign_id)} · ${payout.status}`,
+            action: 'Release after review',
+            explain: 'Releasing returns its rewards to "owed" and frees the campaign reservation. The server first asks the provider; if a transfer exists, that transfer is recorded instead.',
+        })),
+        ...funding.filter((record) => canAbandonFunding(record, now)).map((record) => ({
+            key: `funding-${record.id}`, id: record.id, path: `/funding/${encodeURIComponent(record.id)}/abandon`,
+            what: `${money(record.amount_cents, record.currency)} funding request · ${title(record.campaign_id)} · no checkout created`,
+            action: 'Abandon',
+            explain: 'Abandoning stops this request counting against the campaign budget. It is refused while the request could still be retried (about a day after it started).',
+        })),
+    ];
+    if (!items.length) return null;
+    return <section className="card p-4 space-y-3" aria-label="Needs your review">
+        <h2 className="text-lg text-ink font-medium">Needs your review</h2>
+        <ul className="divide-y divide-rule">
+            {items.map((item) => <li key={item.key} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                <span className="text-ink2 min-w-0 break-words">{item.what}</span>
+                <ReviewAction item={item} busy={busy} onSend={(entry, body) => onUpdate(entry.path, 'POST', body)} />
+            </li>)}
+        </ul>
+    </section>;
 }
 
 function CampaignPolicy({ campaign, busy, onUpdate }) {
@@ -170,14 +248,26 @@ function CampaignPolicy({ campaign, busy, onUpdate }) {
     </form>;
 }
 
+function dedupe(records) {
+    const seen = new Set();
+    return records.filter((record) => record && !seen.has(record.id) && seen.add(record.id));
+}
+
 export default function LocalMarketplaceTab({ onSettings }) {
     const [data, setData] = useState(null);
     const [selectedId, setSelectedId] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    // The selected campaign's own records (?campaign_id=), complete up to a
+    // page each, instead of whatever part of it the newest 500 overall held.
+    const [scoped, setScoped] = useState(null);
     const requestSequence = useRef(0);
-    const { campaigns, submissions, earnings, payouts, creators, funding, settings, capabilities } = data || EMPTY;
-    const selected = campaigns.find((campaign) => campaign.id === selectedId);
+    const scopedSequence = useRef(0);
+    const { campaigns, creators, settings, capabilities } = data || EMPTY;
+    const scopedData = scoped && scoped.campaignId === selectedId ? scoped.data : null;
+    const { submissions, earnings, payouts, funding } = scopedData || data || EMPTY;
+    const selected = scopedData?.campaigns.find((campaign) => campaign.id === selectedId)
+        || campaigns.find((campaign) => campaign.id === selectedId);
     const fundingCurrencyAllowed = selected && (Array.isArray(capabilities.funding_currencies)
         ? capabilities.funding_currencies.includes(selected.currency.toLowerCase()) : marketplaceCurrencyScale(selected.currency) === 100);
     const activeSubmissions = submissions.filter((submission) => submission.campaign_id === selectedId && !submission.native);
@@ -186,13 +276,32 @@ export default function LocalMarketplaceTab({ onSettings }) {
     const activePayouts = payouts.filter((receipt) => receipt.campaign_id === selectedId || activeEarningIds.has(receipt.submission_id)
         || receipt.campaign_allocations?.[selectedId] != null);
 
-    const refresh = useCallback(async (signal) => {
+    const loadCampaign = useCallback(async (campaignId, { signal, more = null } = {}) => {
+        if (!campaignId) { setScoped(null); return; }
+        const current = ++scopedSequence.current;
+        const query = new URLSearchParams({ campaign_id: campaignId });
+        if (more) query.set('offset', String(nextOffset(more)));
+        try {
+            const result = normaliseOverview(await apiJson(`${MARKETPLACE}?${query}`, { signal }));
+            if (signal?.aborted || current !== scopedSequence.current) return;
+            setScoped({ campaignId, data: more ? mergeOverview(more, result) : result });
+        } catch (failure) {
+            if (signal?.aborted || current !== scopedSequence.current) return;
+            console.error('Marketplace: loading the campaign records failed', failure);
+            setError(plainError(failure, "Could not load this campaign's records."));
+        }
+    }, []);
+
+    const refresh = useCallback(async (signal, { more = null } = {}) => {
         const current = ++requestSequence.current;
         try {
-            const result = await apiJson(MARKETPLACE, { signal });
-            if (!signal?.aborted && current === requestSequence.current) setData({ ...EMPTY, ...result });
+            const result = normaliseOverview(await apiJson(more ? `${MARKETPLACE}?offset=${nextOffset(more)}` : MARKETPLACE, { signal }));
+            if (!signal?.aborted && current === requestSequence.current) setData({ ...EMPTY, ...(more ? mergeOverview(more, result) : result) });
         } catch (failure) {
-            if (!signal?.aborted && current === requestSequence.current) setError(failure.detail || 'Could not load campaigns.');
+            if (!signal?.aborted && current === requestSequence.current) {
+                console.error('Marketplace: loading the overview failed', failure);
+                setError(plainError(failure, 'Could not load campaigns.'));
+            }
         }
     }, []);
 
@@ -201,6 +310,14 @@ export default function LocalMarketplaceTab({ onSettings }) {
         refresh(controller.signal);
         return () => controller.abort();
     }, [refresh]);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        loadCampaign(selectedId, { signal: controller.signal });
+        return () => controller.abort();
+    }, [selectedId, loadCampaign]);
+
+    const reloadAll = () => Promise.all([refresh(), loadCampaign(selectedId)]);
 
     async function update(path, method, body) {
         if (busy) return null;
@@ -211,11 +328,12 @@ export default function LocalMarketplaceTab({ onSettings }) {
             const response = await apiJson(`${MARKETPLACE}${path}`, {
                 method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
             });
-            await refresh();
+            await reloadAll();
             return response;
         } catch (failure) {
-            await refresh();
-            setError(failure.detail || 'Could not save the marketplace change.');
+            console.error(`Marketplace: ${method} ${path} failed`, failure);
+            await reloadAll();
+            setError(plainError(failure, 'Could not save the marketplace change.'));
             return null;
         } finally {
             setBusy(false);
@@ -232,7 +350,7 @@ export default function LocalMarketplaceTab({ onSettings }) {
                         </h1>
                         <p className="mt-1 text-sm text-muted">Manage briefs, review submitted posts, and record rewards in the local ledger.</p>
                     </div>
-                    <button type="button" className="btn-quiet" disabled={busy} onClick={() => { setError(''); refresh(); }}>
+                    <button type="button" className="btn-quiet" disabled={busy} onClick={() => { setError(''); reloadAll(); }}>
                         <RefreshCw size={14} aria-hidden="true" /> Refresh
                     </button>
                 </div>
@@ -241,8 +359,11 @@ export default function LocalMarketplaceTab({ onSettings }) {
                 {capabilities.notice && <p className="text-sm text-muted">{capabilities.notice}</p>}
                 {settings && <MarketplaceOwnerSetup key={JSON.stringify(settings)} settings={settings} capabilities={capabilities}
                     creators={creators} busy={busy} onUpdate={update} onSettings={onSettings} />}
-                {settings?.native_enabled && capabilities.transfers && <MarketplaceBatchTransfers creators={creators} earnings={earnings}
-                    campaigns={campaigns} payouts={payouts} currencies={capabilities.funding_currencies || []} busy={busy} onUpdate={update} />}
+                {data && <ReviewQueue busy={busy} onUpdate={update} campaigns={campaigns}
+                    payouts={dedupe([...(data.payouts || []), ...(scopedData?.payouts || [])])}
+                    funding={dedupe([...(data.funding || []), ...(scopedData?.funding || [])])} />}
+                {settings?.native_enabled && capabilities.transfers && <MarketplaceBatchTransfers creators={creators} earnings={data?.earnings || []}
+                    campaigns={campaigns} payouts={data?.payouts || []} currencies={capabilities.funding_currencies || []} busy={busy} onUpdate={update} />}
                 {data && (
                     <div className="grid lg:grid-cols-[16rem_minmax(0,1fr)] gap-5 items-start">
                         <section className="card p-3 space-y-2" aria-label="Campaigns">
@@ -258,6 +379,8 @@ export default function LocalMarketplaceTab({ onSettings }) {
                                     <span className="block text-xs text-muted capitalize">{campaign.status}</span>
                                 </button>
                             ))}
+                            <Truncated notes={truncationNotes(data, ['campaigns'])} busy={busy}
+                                onMore={() => { setError(''); refresh(undefined, { more: data }); }} />
                         </section>
                         {!selected ? (
                             <CampaignForm busy={busy} onCreate={async (payload) => {
@@ -283,6 +406,8 @@ export default function LocalMarketplaceTab({ onSettings }) {
                                             : `${money(selected.reward_cents, selected.currency)} per approved post`}
                                         {' · '}{money(selected.budget_cents - selected.committed_cents, selected.currency)} of {money(selected.budget_cents, selected.currency)} budget available
                                     </p>
+                                    {scopedData && <Truncated notes={truncationNotes(scopedData, CAMPAIGN_COLLECTIONS)} busy={busy}
+                                        label="Load more for this campaign" onMore={() => { setError(''); loadCampaign(selectedId, { more: scopedData }); }} />}
                                     {settings && <label className="flex items-start gap-2 text-sm text-ink2">
                                         <input type="checkbox" className="accent-brass mt-1" checked={Boolean(selected.public)} disabled={busy}
                                             onChange={(event) => update(`/campaigns/${encodeURIComponent(selected.id)}`, 'PATCH', { public: event.target.checked })} />

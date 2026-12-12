@@ -87,6 +87,34 @@ def register_local_purge(fn):
     _local_purge = fn
 
 
+# Work that holds no ledger row but still writes under the user's storage
+# prefix (a finished job between its settle step and its archive step, A-17)
+# is only known to app.py: it registers ``(user_id) -> bool`` checks here,
+# True while such work is still running for that user.
+_in_flight_checks = []
+
+
+def register_in_flight_check(fn):
+    """Let app.py hand us a sync ``(user_id) -> bool`` "still delivering" check."""
+    if fn not in _in_flight_checks:
+        _in_flight_checks.append(fn)
+
+
+def _busy_elsewhere(user_id) -> bool:
+    """True when any registered check says the user has work in flight. A check
+    that raises counts as busy: erasing under a job still writing would leave
+    files behind the erasure."""
+    for check in list(_in_flight_checks):
+        try:
+            if check(user_id):
+                return True
+        except Exception as e:
+            print(f"⚠️  In-flight check failed for {str(user_id).replace('-', '')[:8]}, "
+                  f"treating the account as busy: {type(e).__name__}: {e}")
+            return True
+    return False
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -320,7 +348,7 @@ async def erase_account(user_id, reason=None, *, cancel_stripe=True, notify_user
         sub_rows = list((await session.execute(
             select(Subscription).where(Subscription.user_id == user_id)
         )).scalars())
-    if in_flight:
+    if in_flight or _busy_elsewhere(user_id):
         raise HTTPException(status_code=409, detail=(
             "A video is still processing. Wait for it to finish, then delete "
             "your account."))
@@ -391,8 +419,8 @@ async def erase_account(user_id, reason=None, *, cancel_stripe=True, notify_user
         # one churn signal we cannot otherwise see countable.
         from . import analytics
         analytics.track("AccountDeleted", user_id=user_id, plan=plan)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️  AccountDeleted event not queued: {type(e).__name__}: {e}")
     if notify_user:
         try:
             from .emails import send_account_deleted_email
@@ -402,8 +430,8 @@ async def erase_account(user_id, reason=None, *, cancel_stripe=True, notify_user
     try:
         from .alerts import notify
         await notify(f"🗑️ Account deleted (plan: {plan or 'free'})")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️  Account-deleted alert failed: {type(e).__name__}: {e}")
 
     return {"deleted": True, "r2_objects_deleted": r2_deleted}
 

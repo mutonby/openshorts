@@ -242,3 +242,15 @@ answers whatever it does not. Without these variables nothing changes.
 - **Alerts**: the API's `_llm_route_watch` sends the pause, resume and
   account-refusal messages through `alerts.notify` (daily digest unless
   per-event alerts are on).
+
+## Gemini spending limits (`ai_usage.py`, self-host)
+
+Every Gemini call is booked before it is made: `ai_usage.reserve` checks the
+daily and per-job limits and, in the same SQLite write transaction, books the
+call as `pending` at an estimate (the dearest of the last 50 calls, else
+`GEMINI_RESERVE_USD`, default 0.05). The call's real estimated cost replaces
+the booking afterwards (`record`); a booking never settled stops counting after
+15 minutes. Concurrent calls near a limit are therefore refused instead of all
+passing. A job stopped by a limit ends with "Gemini spending limit for today
+reached" or "Gemini call limit for this job reached", which is never retried
+(`app._PERMANENT_MARKERS`).

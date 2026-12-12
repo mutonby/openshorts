@@ -78,18 +78,16 @@ def probe_file_minutes(path: str) -> float:
 # justify spending the per-GB proxy on the same URL; a private, removed or
 # members-only video fails the same on every IP, and a live stream has no
 # duration anywhere. Before this list every one of those went to the paid
-# proxy twice (both extractors), ~1.7 MB a time — the "1.76 MB, 2 requests"
-# rows that filled the DataImpulse panel on 31-aug-2026.
+# proxy twice (both extractors), a couple of MB each time for nothing.
 _IP_SPECIFIC_HINTS = (
     "sign in to confirm you", "not a bot", "http error 403", "http error 429",
     "http error 407", "http error 502", "http error 503", "proxyerror",
     "tunnel connection failed", "connection reset", "timed out", "timeout",
     "unable to download webpage", "unable to download api page",
     # "Video unavailable" looks like a content error but is NOT reliable on
-    # the static pool: on 1-sep-2026 five videos "unavailable" on all three
-    # Decodo IPs downloaded fine through the residential proxy (proxy_usage
-    # rows 19:33-07:07). YouTube serves a fake unavailable to IPs it dislikes
-    # — the same symptom as the 19-aug server-IP ban. A truly dead link costs
+    # the static pool: videos "unavailable" on every static IP downloaded fine
+    # through the residential proxy. YouTube serves a fake unavailable to IPs
+    # it dislikes — the same symptom as a server-IP ban. A truly dead link costs
     # ~3 MB to re-check; a real video wrongly refused costs the job.
     "video unavailable",
     "remote end closed", "connection refused", "network is unreachable",
@@ -103,8 +101,7 @@ _CONTENT_HINTS = (
     "account has been terminated", "video is age", "confirm your age", "age-restricted",
     # An uploader's country block: the residential pool exits from the same
     # blocked countries, so the paid probe failed with the identical error in
-    # 5 of the 6 cases between 3-sep and 5-sep-2026 (3.6 MB each, and the
-    # Telegram alert claimed the paid proxy "answered").
+    # nearly every case (and the alert claimed the paid proxy "answered").
     "available in your country", "in your country", "geo-restricted", "geoblock",
     "blocked it in your country",
 )
@@ -123,9 +120,8 @@ def static_failure_warrants_paid(err) -> bool:
 _paid_probe_events: list = []
 
 # URLs whose probe saw EVERY static IP answer the bot-check and the paid proxy
-# answer the video. Since 30-sep-2026 that verdict is per video and identical
-# on every one of our IPs (measured: 9 of 10 videos, 3 statics + the server's
-# own IP, twice each), so the download repeating the four anonymous attempts
+# answer the video. That verdict is per video and identical on every one of
+# our IPs, so the download repeating the four anonymous attempts
 # costs ~8 s and four more hits on IPs YouTube is already scoring, for the
 # same answer. app.py pops the verdict when it builds the job.
 _static_bot_verdicts: set = set()
@@ -159,9 +155,9 @@ def plan_probe_proxies(direct_first, statics, paid):
     pool, then the per-GB paid proxy. ``None`` means "no proxy" (direct).
 
     This probe used to read ``PROXY_URL`` only, which it kept doing after the
-    static pool landed (dfa3124, 19-aug-2026) because that commit never touched
-    this file. Every managed YouTube submission then paid the per-GB proxy for
-    ~0.2-1 MB of metadata while the download itself went out free over the
+    static pool landed because that change never touched this file. Every
+    managed YouTube submission then paid the per-GB proxy for its metadata
+    while the download itself went out free over the
     statics — and invisibly, since ``PROXY_BYTES`` (main.py) only counts the
     bytes of the winning *download* attempt.
     """
@@ -225,8 +221,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     # route drops the cookies, exactly like the download's 'fallback-static'
     # step (main.py): with the cookies attached YouTube answers UNPLAYABLE for
     # every client — web_embedded, tv_downgraded, web AND mweb — on a share of
-    # videos, and yt-dlp reports that as "Video unavailable" (measured in prod
-    # 9-sep-2026, all three statics, same video anonymous → 1080p 137+140).
+    # videos, and yt-dlp reports that as "Video unavailable" (the same video
+    # anonymous on the same static gets its full formats).
     # Without this step the probe read that as an IP problem and escalated to
     # the per-GB proxy, which carries the same cookies and fails identically,
     # while the download quietly recovered anonymously on the same static.
@@ -248,9 +244,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     static_errors: dict = {}
 
     # Same cookies + PO token the download uses: an anonymous probe gets
-    # "Sign in to confirm you're not a bot" from the static IPs (4-sep-2026,
-    # all three, ~10 probes/day paying 1.8 MB each on the per-GB proxy)
-    # while the authenticated download sails through the same IPs.
+    # "Sign in to confirm you're not a bot" from the static IPs (each one then
+    # paid for on the per-GB proxy) while the authenticated download sails through the same IPs.
     # One of the configured accounts (yt_account.Session), as a private file.
     session = yt_account.Session()
     try:
@@ -396,8 +391,9 @@ def _keep_extraction(url, info, proxy, authed, extractor_args):
         if replay:
             clean["heatmap"] = replay
         source_cache.info_put(url, clean, proxy, authed, extractor_args)
-    except Exception:
-        pass
+    except Exception as e:
+        # Only a cache: the download extracts again.
+        print(f"⚠️  Probe extraction not cached: {type(e).__name__}: {e}")
 
 
 def _remember_probe(url, info):
@@ -414,8 +410,8 @@ def _remember_probe(url, info):
         _probe_facts[url] = {"at": now, "max_height": int(height),
                              "duration": int(info.get("duration") or 0),
                              "audio_languages": youtube_io.audio_languages(info)}
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️  Probe facts not remembered: {type(e).__name__}: {e}")
 
 
 def probe_facts(url):
@@ -458,7 +454,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
         # ends in "Sign in to confirm you're not a bot"; if the attempt with
         # the cookies had already said "confirm your age" / "Private video",
         # that is the verdict, and the bot-check must not turn it into an IP
-        # problem worth the paid proxy (17-sep-2026, 3QFAEqE9-Kk, twice).
+        # problem worth the paid proxy.
         route_errors = []
         if is_paid:
             # Only spend the per-GB proxy when a free route failed for a
@@ -474,8 +470,8 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
             # / bot-checked entry, a video the user never asked for; the probe
             # then escalated to the per-GB proxy, which walked the same list
             # and failed the same way, and the user got a 400 for a valid
-            # link. 26 of the 37 paid probes between 7 and 17-sep-2026 were
-            # exactly this (proxy_usage: `list=` and `results?search_query`).
+            # link. Most paid probes were exactly this (`list=` and
+            # `results?search_query` links).
             opts = {"skip_download": True, "quiet": True, "no_warnings": True,
                     "noplaylist": True,
                     "logger": _QuietLogger(), "extractor_args": extractor_args}
@@ -994,6 +990,46 @@ async def record_free_action(user_id, job_id: str, job_type: str):
     return str(row.id)
 
 
+async def claim_free_action(user_id, job_id, job_type: str, allowance):
+    """Count and record one free action atomically: ``(ledger_id, used)``.
+
+    ``free_actions_total`` then ``record_free_action`` is a check-then-act
+    that only a per-process lock protected, so two API processes (an engine
+    handover) could both pass the allowance (B-06). Here both happen in one
+    transaction under the user's row lock, the lock ``reserve_minutes``
+    takes: a second claim waits for the first to commit and counts its row.
+    ``used`` is the count before this claim; ``ledger_id`` is None (and
+    nothing is written) when ``used`` already reached ``allowance``."""
+    try:
+        allowance = int(allowance)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"allowance must be a whole number, not {allowance!r}") from None
+    async with database.session() as session:
+        async with session.begin():
+            locked = (await session.execute(
+                select(User.id).where(User.id == user_id).with_for_update()
+            )).scalar_one_or_none()
+            if locked is None:
+                raise ValueError("Unknown user")
+            used = int((await session.execute(
+                select(func.count(UsageLedger.id)).where(and_(
+                    UsageLedger.user_id == user_id,
+                    UsageLedger.job_type == job_type,
+                    UsageLedger.minutes == 0,
+                ))
+            )).scalar_one() or 0)
+            if used >= allowance:
+                return None, used
+            row = UsageLedger(
+                user_id=user_id, job_id=str(job_id), job_type=job_type,
+                minutes=_D(0), minutes_from_plan=_D(0), minutes_from_topup=_D(0),
+                status="committed",
+            )
+            session.add(row)
+            await session.flush()
+            return str(row.id), used
+
+
 async def undo_free_action(ledger_id):
     """Give back a free action whose work failed (zero-minute rows only)."""
     if not ledger_id:
@@ -1023,6 +1059,23 @@ async def reservation_minutes(ledger_id: str):
         return float(row.minutes)
 
 
+async def _locked_reservation(session, ledger_id):
+    """The still-``reserved`` ledger row, read under its owner's lock and its
+    own row lock, or None. Same lock order as the reserve (user, then row);
+    the status is re-read under the lock, so two releases (or a trim and a
+    release) of one reservation cannot both refund it (E-15)."""
+    row = await session.get(UsageLedger, ledger_id)
+    if not row or row.status != "reserved":
+        return None
+    await session.execute(
+        select(User.id).where(User.id == row.user_id).with_for_update()
+    )
+    row = await session.get(UsageLedger, row.id, with_for_update=True, populate_existing=True)
+    if not row or row.status != "reserved":
+        return None
+    return row
+
+
 async def trim_reservation(ledger_id: str, minutes) -> float:
     """Lower a still-``reserved`` row to ``minutes`` and give the rest back.
 
@@ -1031,15 +1084,18 @@ async def trim_reservation(ledger_id: str, minutes) -> float:
     The bought minutes go back first, then the plan's. Returns the minutes
     given back (0 when nothing changed).
     """
-    new = _D(minutes)
+    try:
+        new = _D(minutes)
+    except ArithmeticError:   # decimal.InvalidOperation
+        new = _D("NaN")
+    if not new.is_finite():
+        print(f"⚠️  trim_reservation {ledger_id}: minutes {minutes!r} is not a number; nothing trimmed")
+        return 0.0
     async with database.session() as session:
         async with session.begin():
-            row = await session.get(UsageLedger, ledger_id)
-            if not row or row.status != "reserved" or new < 0 or new >= _D(row.minutes):
+            row = await _locked_reservation(session, ledger_id)
+            if row is None or new < 0 or new >= _D(row.minutes):
                 return 0.0
-            await session.execute(
-                select(User.id).where(User.id == row.user_id).with_for_update()
-            )
             refund = _D(row.minutes) - new
             from_topup = min(refund, _D(row.minutes_from_topup))
             need = from_topup
@@ -1065,12 +1121,9 @@ async def release_reservation(ledger_id: str):
     """Release a reservation and refund its exact top-up allocation."""
     async with database.session() as session:
         async with session.begin():
-            row = await session.get(UsageLedger, ledger_id)
-            if not row or row.status != "reserved":
+            row = await _locked_reservation(session, ledger_id)
+            if row is None:
                 return
-            await session.execute(
-                select(User.id).where(User.id == row.user_id).with_for_update()
-            )
             for alloc in (row.topup_allocations or []):
                 t = await session.get(CreditTopup, alloc["topup_id"])
                 if t is not None:

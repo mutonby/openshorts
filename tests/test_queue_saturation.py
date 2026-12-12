@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -687,7 +688,7 @@ class TestExpiry:
     def hooks(self, out, sat, monkeypatch):
         calls = {"settle": [], "webhook": [], "autopilot": []}
 
-        async def settle(jid, job=None):
+        async def settle(jid, job=None, **_options):
             calls["settle"].append((jid, job.get("status")))
 
         async def webhook(jid):
@@ -793,7 +794,7 @@ class TestResumeOrder:
     def test_submit_manifest_carries_lane_and_time(self, out, sat):
         d = out / "s1"
         d.mkdir()
-        app_module._write_resume_manifest("s1", ["python"], SLOW, "u", "r", False,
+        app_module._write_resume_manifest("s1", ["python", "main.py"], SLOW, "u", "r", False,
                                           lane=qm.SLOW, submitted_at=123.5)
         m = json.loads((d / app_module._RESUME_FILE).read_text())
         assert m["lane"] == qm.SLOW and m["submitted_at"] == 123.5 and m["priority"] == SLOW
@@ -902,6 +903,17 @@ class TestWatch:
 
 # --- Volume: the loop stays responsive ---------------------------------------------------
 
+def _budget(seconds):
+    """A wall-clock bound that is exact on an idle machine and stretches only
+    with the load actually measured (other suites, reviewers, builds share
+    the CPU): the bound guards against an O(n^2) regression, not a busy box."""
+    try:
+        per_cpu = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except (OSError, AttributeError):
+        per_cpu = 0.0
+    return seconds * max(1.0, per_cpu)
+
+
 def _worst_stall(coro_fn):
     async def run():
         worst, stop = 0.0, False
@@ -931,18 +943,26 @@ class TestVolume:
             d = out / f"m{i}"
             d.mkdir()
             (d / app_module._RESUME_FILE).write_text(json.dumps(
-                {"cmd": ["python"], "priority": FREE, "user_id": None,
+                {"cmd": ["python", "main.py"], "priority": FREE, "user_id": None,
                  "reservation_id": f"r{i}", "submitted_at": float(i)}))
         real = app_module._manifest_names
+        threads = []
 
         def slow_names():
+            threads.append(threading.get_ident())
             names = real()
             time.sleep(0.5)          # a slow shared disk listing + reads
             return names
         monkeypatch.setattr(app_module, "_manifest_names", slow_names)
+        loop_thread = threading.get_ident()   # asyncio.run's loop runs on this thread
         worst, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
         assert len(keep) == 800 and app_module.job_queue.qsize() == 800
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        # The property itself, immune to machine load: the slow read ran in a
+        # worker thread, never on the event loop's.
+        assert threads and loop_thread not in threads
+        # And the loop never sat through the 0.5 s read (any load short of
+        # that leaves this true; 0.15 s was a load-sensitive proxy for it).
+        assert worst < 0.45, f"loop held {worst * 1000:.0f} ms"
         assert _order()[:3] == ["m0", "m1", "m2"]
 
     def test_thousands_of_jobs_mode_switch_status_and_expiry(self, out, sat, monkeypatch):
@@ -952,13 +972,13 @@ class TestVolume:
             _job(out, f"j{i}", rng.choice([FREE, SLOW]), rng.uniform(0, 1e5))
         t0 = time.perf_counter()
         _set_recent(normal=True, slow=True)
-        assert time.perf_counter() - t0 < 0.1
+        assert time.perf_counter() - t0 < _budget(0.1)
         _assert_heap()
         # 300 tabs polling: one ranking, then lookups.
         t0 = time.perf_counter()
         for i in range(300):
             assert app_module.queue_snapshot(f"j{i}") is not None
-        assert time.perf_counter() - t0 < 0.25
+        assert time.perf_counter() - t0 < _budget(0.25)
 
         async def noop(*a, **k):
             return None
@@ -968,7 +988,7 @@ class TestVolume:
         now = 1e5 + app_module.ACTIVE_JOB_MAX_SECONDS - 5e4   # about half are past it
         worst, gone = _worst_stall(lambda: app_module._expire_starved_jobs(now))
         assert 0 < len(gone) < self.N
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        assert worst < _budget(0.15), f"loop held {worst * 1000:.0f} ms"
         assert app_module.job_queue.qsize() == self.N - len(gone)
         _assert_heap()
 
@@ -992,7 +1012,7 @@ class TestNeverRuns:
         d.mkdir()
         (d / ".owner").write_text("u")
         (d / app_module._RESUME_FILE).write_text(json.dumps(
-            {"cmd": ["python"], "priority": SLOW, "lane": qm.SLOW, "user_id": "u",
+            {"cmd": ["python", "main.py"], "priority": SLOW, "lane": qm.SLOW, "user_id": "u",
              "reservation_id": "r-old", "submitted_at": sub, "attempts": 0}))
         upload = out.parent / "uploads"
         upload.mkdir()
@@ -1018,7 +1038,7 @@ class TestNeverRuns:
     def test_expires_cleanly_and_both_instances_say_why(self, out, sat, monkeypatch):
         released = []
 
-        async def settle(jid, job=None):
+        async def settle(jid, job=None, **_options):
             released.append((jid, job["status"]))
 
         async def noop(*a, **k):

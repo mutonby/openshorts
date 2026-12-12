@@ -19,6 +19,7 @@ fit as a fallback.
 Pure helpers (sendcmd/concat generation, scene slicing) have no heavy imports
 so they stay unit-testable in CI.
 """
+import math
 import os
 import subprocess
 import tempfile
@@ -267,8 +268,18 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
     """
     max_x = max(0, orig_w - crop_w)
 
+    def share(value):
+        # A position read back from metadata: a finite number, held to the
+        # frame (0..1) as the API's own clamp does. inf/nan are malformed.
+        if isinstance(value, bool):
+            raise TypeError("a crop position is a number, not a boolean")
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"crop position {value!r} is not a finite number")
+        return min(1.0, max(0.0, value))
+
     def to_x(fraction):
-        return max(0, min(int(round(float(fraction) * orig_w - crop_w / 2)), max_x))
+        return max(0, min(int(round(share(fraction) * orig_w - crop_w / 2)), max_x))
 
     for raw_idx, value in (overrides or {}).items():
         try:
@@ -291,14 +302,15 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
             # source and has to be placed vertically as well.
             def point(half):
                 if isinstance(half, dict):
-                    fx, fy = float(half['x']), float(half.get('y', 0.5))
+                    fx, fy = share(half['x']), share(half.get('y', 0.5))
                 else:
-                    fx, fy = float(half), 0.5
+                    fx, fy = share(half), 0.5
                 return (fx * orig_w, fy * orig_h)
 
             try:
                 centres = (point(value['top']), point(value['bottom']))
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError) as e:
+                print(f"⚠️ Crop override for scene {idx} skipped (malformed split): {type(e).__name__}: {e}")
                 continue
             if splits is None or not orig_h:
                 continue
@@ -308,7 +320,8 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
 
         try:
             x = to_x(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError) as e:
+            print(f"⚠️ Crop override for scene {idx} skipped (malformed position): {type(e).__name__}: {e}")
             continue
         xs[start_f:end_f] = [x] * (end_f - start_f)
         strategies[idx] = 'TRACK'

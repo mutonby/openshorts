@@ -33,7 +33,7 @@ FRONT_STOP_SECONDS = 20
 # uvicorn's supervisor kills a worker that does not answer its ping within
 # this many seconds and starts another one, dropping that worker's requests.
 # Its default (5 s) killed healthy fronts on a host whose CPU other services
-# had saturated (load ~200 on 20 cores, 18-nov-2026).
+# had saturated.
 FRONT_HEALTHCHECK_SECONDS = os.environ.get("FRONT_HEALTHCHECK_SECONDS", "30")
 
 

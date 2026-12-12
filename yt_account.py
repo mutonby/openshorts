@@ -132,11 +132,25 @@ def is_drm(text) -> bool:
     return any(m in t for m in _DRM_MARKERS)
 
 
+_told_fallback = []
+
+
 def state_dir():
     """Where the shared state lives: the output directory every process of
-    the host sees, or the temp dir when there is none (a one-off script)."""
-    d = os.environ.get("YT_ACCOUNT_STATE_DIR", "").strip() or "output"
-    return d if os.path.isdir(d) else tempfile.gettempdir()
+    the host sees (``YT_ACCOUNT_STATE_DIR``, else ``OUTPUT_DIR``, else
+    ``output`` under the working directory), or the temp dir when there is
+    none (a one-off script). A process that falls back says so once: its
+    pacing is then not shared with the API's."""
+    d = (os.environ.get("YT_ACCOUNT_STATE_DIR", "").strip()
+         or os.environ.get("OUTPUT_DIR", "").strip() or "output")
+    if os.path.isdir(d):
+        return d
+    if not _told_fallback:
+        _told_fallback.append(True)
+        print(f"⚠️ yt_account: state directory {d!r} not found from {os.getcwd()!r}; pacing and "
+              "account rest are kept in the temp directory, not shared with other processes. "
+              "Set YT_ACCOUNT_STATE_DIR to the output directory.", flush=True)
+    return tempfile.gettempdir()
 
 
 def cooling_down(now=None) -> float:
@@ -344,34 +358,64 @@ def resting(account, now=None) -> float:
     return left if 0 < left <= REST_SECONDS + 60 else 0.0
 
 
-def note_account_limited(account, now=None) -> float:
-    """One "rate-limited" answer for this account. Enough of them in a row
-    put it to rest; returns the seconds it now rests (0: still in use)."""
+def _strike_account(account, now=None):
+    """One strike against this account: ``(seconds it now rests, undo)``,
+    where ``undo`` takes the strike back (``_refund_strike``) and is None when
+    nothing was counted (already resting, or no state)."""
     if REST_SECONDS <= 0 or account is None:
-        return 0.0
+        return 0.0, None
     now = time.time() if now is None else now
     try:
         fd = os.open(os.path.join(state_dir(), _REST_FILE.format(int(account))),
                      os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
-        return 0.0
+        return 0.0, None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         n, first, until = _rest_state(fd)
         if 0 < until - now <= REST_SECONDS + 60:
-            return until - now            # already resting: do not extend it
+            return until - now, None      # already resting: do not extend it
         if not n or now - first > STRIKE_WINDOW or now < first:
             n, first = 0, now
         n += 1
         if n < max(1, REST_STRIKES):
             _write_rest(fd, n, first, 0.0)
-            return 0.0
-        _write_rest(fd, 0, 0.0, now + REST_SECONDS)
-        return REST_SECONDS
+            return 0.0, ("count", account)
+        rest_until = now + REST_SECONDS
+        _write_rest(fd, 0, 0.0, rest_until)
+        return REST_SECONDS, ("rest", account, rest_until, n - 1, first)
     except OSError:
-        return 0.0
+        return 0.0, None
     finally:
         os.close(fd)
+
+
+def _refund_strike(undo):
+    """Take back a strike ``_strike_account`` counted: one less in the count,
+    or the rest it started lifted (only if nothing changed it since)."""
+    if not undo:
+        return
+    try:
+        fd = os.open(os.path.join(state_dir(), _REST_FILE.format(int(undo[1]))), os.O_RDWR)
+    except OSError:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        n, first, until = _rest_state(fd)
+        if undo[0] == "count" and n > 0:
+            _write_rest(fd, n - 1, first, until)
+        elif undo[0] == "rest" and until == undo[2]:
+            _write_rest(fd, undo[3], undo[4], 0.0)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def note_account_limited(account, now=None) -> float:
+    """One "rate-limited" answer for this account. Enough of them in a row
+    put it to rest; returns the seconds it now rests (0: still in use)."""
+    return _strike_account(account, now)[0]
 
 
 def note_account_ok(account):
@@ -475,6 +519,45 @@ def pick(exclude=(), awake_only=False, count=None, now=None):
     return awake[_turn() % len(awake)] if len(awake) > 1 else awake[0]
 
 
+_swept = []
+_STALE_COOKIE_SECONDS = 3 * 86400
+
+
+def _sweep_stale_cookie_files(now=None):
+    """Remove cookie files a killed process left behind (atexit never runs on
+    SIGKILL): ``yt_ck_<pid>_*`` whose process is gone, and any ``yt_ck_*`` of
+    ours untouched for three days. Once per process."""
+    if _swept:
+        return
+    _swept.append(True)
+    now = time.time() if now is None else now
+    directory = tempfile.gettempdir()
+    try:
+        names = [n for n in os.listdir(directory) if n.startswith("yt_ck_") and n.endswith(".txt")]
+    except OSError as exc:
+        print(f"⚠️ yt_account: could not list {directory} for stale cookie files: {type(exc).__name__}: {exc}")
+        return
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            st = os.lstat(path)
+            if not os.path.isfile(path) or os.path.islink(path) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+                continue
+            pid = name[len("yt_ck_"):].split("_", 1)[0]
+            gone = False
+            if pid.isdigit() and int(pid) != os.getpid():
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    gone = True
+                except PermissionError:
+                    pass
+            if gone or now - st.st_mtime > _STALE_COOKIE_SECONDS:
+                os.remove(path)
+        except OSError as exc:
+            print(f"⚠️ yt_account: could not remove stale cookie file {name}: {type(exc).__name__}: {exc}")
+
+
 class Session:
     """The account one video uses, as a cookie file yt-dlp can read, and the
     move to another account when YouTube limits this one.
@@ -491,13 +574,16 @@ class Session:
         found = cls._live.get(path)
         if found is None:
             found = cls.__new__(cls)
-            found._texts, found._tried = [], set()
+            found._texts, found._tried, found._drm = [], set(), []
             found.account, found.path, found.answers = None, path, 0
         return found
 
     def __init__(self):
         self._texts = accounts()
         self._tried = set()
+        self._drm = []          # strikes this video's DRM answers counted
+        if self._texts:
+            _sweep_stale_cookie_files()
         self.account = None
         self.path = None
         self.answers = 0
@@ -511,7 +597,7 @@ class Session:
             return False
         try:
             if self.path is None:
-                fd, self.path = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
+                fd, self.path = tempfile.mkstemp(prefix=f"yt_ck_{os.getpid()}_", suffix=".txt")
                 os.close(fd)
             # Rewritten in place: the path is already inside the options of
             # the caller's next attempt.
@@ -539,6 +625,9 @@ class Session:
     def ok(self):
         note_ok()
         note_account_ok(self.account)
+        # Another account opened the video: the DRM answers before were
+        # about those accounts, and their strikes stand.
+        self._drm = []
 
     def limited(self) -> bool:
         """YouTube answered "rate-limited". True when the video moved to
@@ -567,13 +656,23 @@ class Session:
         answer counts against the account like a limit (enough of them in a
         row and it rests, a request that works clears them) and the video
         moves to an account it has not tried, one that is awake first. True
-        when it moved; with none left the video is protected for everybody."""
-        note_account_limited(self.account)
+        when it moved; with none left the video is protected for everybody,
+        and the strikes its answers counted are taken back: a film protected
+        for every account says nothing about any of them, and three such
+        links would otherwise rest every account (audit F-05)."""
+        _left, undo = _strike_account(self.account)
+        if undo:
+            self._drm.append(undo)
         n = len(self._texts)
         nxt = pick(exclude=self._tried, awake_only=True, count=n)
         if nxt is None:
             nxt = pick(exclude=self._tried, awake_only=False, count=n)
-        return self._use(nxt)
+        if self._use(nxt):
+            return True
+        for strike in self._drm:
+            _refund_strike(strike)
+        self._drm = []
+        return False
 
     def close(self):
         path, self.path = self.path, None

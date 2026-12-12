@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
 
 export default function MediaLibraryPicker({ kind, label, action, jobId, clipIndex, onSelect, disabled }) {
     const [open, setOpen] = useState(false);
@@ -16,7 +17,7 @@ export default function MediaLibraryPicker({ kind, label, action, jobId, clipInd
         apiJson('/api/media-library', { signal: controller.signal }).then((data) => {
             if (!controller.signal.aborted) setItems((data.items || []).filter((entry) => entry.kind === kind));
         }).catch((err) => {
-            if (!controller.signal.aborted) setError(err.detail || err.message || 'Could not open the media library.');
+            if (!controller.signal.aborted) setError(plainError(err, 'Could not open the media library.'));
         });
         return () => controller.abort();
     }, [items, kind, open]);
@@ -31,7 +32,7 @@ export default function MediaLibraryPicker({ kind, label, action, jobId, clipInd
             onSelect(value);
             setOpen(false);
         } catch (err) {
-            setError(err.detail || err.message || 'Could not add the item.');
+            setError(plainError(err, 'Could not add the item.'));
         } finally {
             setBusy(false);
         }

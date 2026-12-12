@@ -318,45 +318,103 @@ async def send_admin_alert(subject: str, body: str, *, urgent: bool = False):
     """Notify the admin. Urgent: now, on every configured channel (Telegram +
     email). Otherwise held for the daily digest (unless ``per_event()``)."""
     if not urgent and not per_event():
-        hold(subject)
+        # A file append under flock: off the event loop (E-22).
+        await asyncio.to_thread(hold, subject)
         print(f"📥 Alert held for the daily digest: {digest_key(subject)}")
         return
     # Telegram first — instant, and configured independently of email.
     await send_telegram(f"{subject}\n\n{body}")
+    await _email_admin(subject, body)
 
+
+def email_channel() -> bool:
+    return bool(settings.admin_email and settings.smtp_configured)
+
+
+async def _email_admin(subject, body, *, raise_errors=False):
+    """The email side of an admin alert. Without any channel the alert is
+    printed, so it is never lost silently."""
     to = settings.admin_email
-    if not to or not settings.smtp_configured:
+    if not email_channel():
         if not settings.telegram_configured:
-            print(f"⚠️  [ADMIN ALERT] {subject}\n{body[:500]}"
+            print(f"⚠️  [ADMIN ALERT] {subject}\n{str(body)[:500]}"
                   + ("" if to else "  (set ADMIN_EMAIL + SMTP_* or TELEGRAM_* to receive these)"))
         return
     # The body quotes job logs and error text: text, never markup.
     html = ("<pre style='font:13px/1.5 monospace;white-space:pre-wrap'>"
             f"{_html.escape(str(body))}</pre>")
-    await send_email(to, f"[OpenShorts] {subject}", html)
+    await send_email(to, f"[OpenShorts] {subject}", html, raise_errors=raise_errors)
 
 
 async def notify(text: str, *, urgent: bool = False):
-    """A one-message alert (first line = subject) under the same policy."""
+    """A one-message alert (first line = subject) under the same policy:
+    on Telegram as one message, and by email too when an admin address is
+    set (an email-only setup used to get nothing, E-18)."""
     text = str(text or "")
     subject, _, body = text.partition("\n")
     if not urgent and not per_event():
-        hold(subject)
+        # A file append under flock: off the event loop (E-22).
+        await asyncio.to_thread(hold, subject)
         print(f"📥 Alert held for the daily digest: {digest_key(subject)}")
         return
     await send_telegram(text)
+    await _email_admin(subject, body or subject)
 
 
-async def record_job_outcome(ok: bool, error_text: str = ""):
-    """Record a managed job's result and fire an alert if the picture looks bad."""
+# What a job's error text may carry that an alert must not (CLAUDE.md: never
+# an email address or a video title in an alert, E-09). Clips are named after
+# the video's title, so ffmpeg and tracebacks name it in every path.
+_MEDIA_EXT = r"(?:mp4|mkv|webm|mov|m4a|mp3|wav|aac|opus|json|srt|ass|vtt|png|jpe?g|webp|txt|part)"
+_QUOTED_FILE = re.compile(
+    r"""(['"])[^'"\n]{0,400}?(?:/|\\|\.""" + _MEDIA_EXT + r""")[^'"\n]{0,400}?\1""", re.IGNORECASE)
+_PATH = re.compile(r"""(?:[A-Za-z]:)?(?:[\w.\-]*[/\\])+[^\s'"]*""")
+_BARE_FILE = re.compile(r"""[^\s'"/\\]+\.""" + _MEDIA_EXT + r"\b", re.IGNORECASE)
+_TITLE_FIELD = re.compile(
+    r"\b((?i:(?:video[ _])?title)\s*[:=]\s*)(?!\s*<title>).{0,300}?"
+    r"(?=\s+(?:[^\w\s]|\w*(?:Error|ERROR|error)\b|Traceback|Download|Gemini|HTTP|\w+:)|$)")
+_URL = re.compile(r"""\b[a-z][a-z0-9+.\-]*://([^/\s'"@]*@)?([^/\s'":?#]+)[^\s'"]*""", re.IGNORECASE)
+_ADDRESS = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+
+
+def redact_job_error(text, known=()) -> str:
+    """``text`` fit for an admin alert: the given titles (``known``), title
+    fields, file names and paths, and email addresses replaced by labels.
+    The error words that classify the failure (codes, "Gemini", "proxy")
+    stay. Never raises."""
+    try:
+        out = str(text or "")
+        for value in known or ():
+            value = str(value or "").strip()
+            if len(value) >= 3:
+                out = out.replace(value, "<title>")
+        out = _TITLE_FIELD.sub(lambda m: m.group(1) + "<title>", out)
+        # A link keeps its host only (credentials and the rest dropped).
+        out = _URL.sub(lambda m: f"<url {m.group(2)}>", out)
+        out = _QUOTED_FILE.sub(lambda m: m.group(1) + "<file>" + m.group(1), out)
+        out = _PATH.sub("<path>", out)
+        out = _BARE_FILE.sub("<file>", out)
+        return _ADDRESS.sub("<email>", out)
+    except Exception as e:
+        print(f"⚠️  Alert text redaction failed: {type(e).__name__}")
+        return "(error text withheld: it could not be redacted)"
+
+
+async def record_job_outcome(ok: bool, error_text: str = "", *, titles=()):
+    """Record a managed job's result and fire an alert if the picture looks bad.
+
+    ``titles``: the job's video title(s), removed from the text with every
+    other title-bearing part before it reaches an alert (E-09). The failure is
+    classified on the original text."""
     _recent.append(bool(ok))
     if ok:
         return
+    raw_error = str(error_text or "")
+    error_text = redact_job_error(raw_error, titles)
 
     # 0) The static proxies' fair-usage cap: renewing the subscription is the
     # only fix, and the watcher takes it from here (nag, then the recovery
     # restarts the period counter).
-    if _looks_like_static_cap(error_text):
+    if _looks_like_static_cap(raw_error):
         _static_capped["since"] = _static_capped["since"] or time.time()
         if _cooldown_ok("static_cap"):
             await send_admin_alert(
@@ -376,7 +434,7 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     # incident so the proxy watcher keeps nagging until the balance is back
     # (one alert at 3am is easy to miss; an exhausted proxy takes all
     # YouTube-URL ingest down until someone tops it up).
-    if _looks_like_proxy_error(error_text):
+    if _looks_like_proxy_error(raw_error):
         if not _watch_down.get(_PAID_TARGET):
             _watch_down[_PAID_TARGET] = time.time()
             _watch_nag[_PAID_TARGET] = time.time()
@@ -394,7 +452,7 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     # 1b) The AI provider is out of credit or at its spending cap: one job is
     # enough to know, every other one fails the same way until someone pays or
     # raises the cap. Repeats hourly while jobs keep failing on it.
-    if _looks_like_ai_account_error(error_text):
+    if _looks_like_ai_account_error(raw_error):
         if _cooldown_ok("ai_account"):
             await send_admin_alert(
                 "🔴 AI provider refuses the account — out of credit or at its spending cap",
@@ -413,7 +471,7 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     fails = recent.count(False)
     if len(recent) < _FAIL_WINDOW_MIN or fails < _FAIL_THRESHOLD:
         return
-    category = _classify_failure(error_text)
+    category = _classify_failure(raw_error)
     # The user's own video (silent, blocked, nothing clip-shaped) is no outage:
     # it goes to the digest. Anything else pages, at most every 3 h.
     urgent = category not in _CONTENT_FAILURES
@@ -430,8 +488,8 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
 # A dead download route takes YouTube-URL ingest down (or silently moves it to
 # per-GB billing), and a single alert at the moment it dies is easy to miss.
 # The watcher probes every configured route on a schedule, keeps nagging on
-# Telegram until it's fixed, and confirms recovery (incident of 19-aug-2026:
-# DataImpulse 407 TRAFFIC_EXHAUSTED, found by accident hours later).
+# Telegram until it's fixed, and confirms recovery (an exhausted balance
+# answers 407 and was otherwise found by accident hours later).
 #
 # Watched targets:
 # - "static proxy pool" (STATIC_PROXY_URLS): flat-rate ISP IPs, the primary
@@ -441,15 +499,15 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
 _PROXY_PROBE_INTERVAL = 1800        # seconds between probes (30 min)
 _PROXY_RENOTIFY = 7200              # keep nagging every 2 h while it stays down
 # 204-No-Content endpoint: the probe costs a handful of bytes of paid traffic.
-# Plain HTTP on purpose: HTTPS through DataImpulse fails in httpx with an SSL
+# Plain HTTP on purpose: HTTPS through some per-GB proxies fails in httpx with an SSL
 # record-layer error even when the proxy is healthy (yt-dlp's stack is fine
 # with it), which would make an HTTPS probe cry wolf. An exhausted balance
 # rejects the request before forwarding, so HTTP still detects the 407.
 _PROXY_PROBE_URL = "http://www.google.com/generate_204"
-# The static pool gets probed against YouTube itself, not google.com: on
-# 28-aug-2026 YouTube refused the static IPs for hours ("Video unavailable" /
-# bot-check) while google.com kept answering 204, so the watcher said UP and
-# every job silently moved to the per-GB proxy ($14 that day). A healthy
+# The static pool gets probed against YouTube itself, not google.com: YouTube
+# can refuse the static IPs for hours ("Video unavailable" / bot-check) while
+# google.com keeps answering 204, so the watcher said UP and every job
+# silently moved to the per-GB proxy. A healthy
 # static must return the watch page with a playable player response; bytes
 # through the statics are flat-rate, so the ~600 KB page is free.
 _STATIC_PROBE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
@@ -458,11 +516,10 @@ _STATIC_OK_MARKERS = ('"playabilityStatus"', '"status":"OK"')
 # nobody in production is asking. Anonymously, a datacenter IP making ~400
 # YouTube hits a day is rate-limited into "Sign in to confirm you're not a
 # bot" — playabilityStatus comes back LOGIN_REQUIRED — while the very same IP
-# serves every real download fine, because those carry these cookies.
-# Measured 8-sep-2026 on all three statics: anonymous LOGIN_REQUIRED, with
-# cookies OK, while proxy_usage showed 119 YouTube jobs on HD-static1 in 24 h
-# and zero paid bytes. Without this the watcher cries wolf every 2 h and the
-# alert tells you money is burning when none is.
+# serves every real download fine, because those carry these cookies
+# (anonymous LOGIN_REQUIRED, with cookies OK, on the same IP). Without this
+# the watcher cries wolf every 2 h and the alert tells you money is burning
+# when none is.
 _static_cookie_jar = None
 _static_cookie_src = None
 
@@ -470,9 +527,9 @@ _static_cookie_src = None
 # came from, every download is anonymous whatever the file says, the statics
 # get rate-limited into the bot-check one by one and jobs fall to per-GB
 # billing. That is invisible to the pool probe (one IP still answering = UP)
-# and to the ledger alert (it names the IPs, not the session). 30-sep-2026:
-# ~900 MB paid in 70 min, cap hit, and the watcher had said nothing; yt-dlp
-# had been warning "cookies are no longer valid" in every job log. The watch
+# and to the ledger alert (it names the IPs, not the session): the paid cap
+# can be hit while the watcher says nothing and yt-dlp warns "cookies are no
+# longer valid" in every job log. The watch
 # page carries the same signal yt-dlp reads: ytcfg "LOGGED_IN".
 _COOKIE_TARGET = "YouTube session cookies"
 _session_seen = {"logged_in": None}
@@ -511,11 +568,16 @@ def _probe_cookies():
             raise ValueError("not a Netscape cookie file")
         body = raw if raw.lstrip().startswith("# Netscape") else \
             "# Netscape HTTP Cookie File\n" + raw
-        path = os.path.join(tempfile.mkdtemp(), "yt_cookies.txt")
-        with open(path, "w") as fh:
-            fh.write(body if body.endswith("\n") else body + "\n")
-        jar = MozillaCookieJar(path)
-        jar.load(ignore_discard=True, ignore_expires=True)
+        # A private temp dir that is removed once the jar is loaded: the file
+        # is a live session, and a new one per cookie change used to stay on
+        # disk for the life of the container (E-21).
+        with tempfile.TemporaryDirectory(prefix="os-probe-") as directory:
+            path = os.path.join(directory, "yt_cookies.txt")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body if body.endswith("\n") else body + "\n")
+            jar = MozillaCookieJar(path)
+            jar.load(ignore_discard=True, ignore_expires=True)
     except Exception as e:
         print(f"\u26a0\ufe0f  Static probe could not read YOUTUBE_COOKIES ({type(e).__name__}); "
               f"probing anonymously, which YouTube bot-checks.")
@@ -556,8 +618,8 @@ def _watch_targets():
 async def _probe_one(proxy):
     """(ok, detail) for one request through one proxy.
 
-    The paid proxy keeps the plain-HTTP 204 probe (HTTPS through DataImpulse
-    breaks in httpx even when healthy). A static IP is probed against a real
+    The paid proxy keeps the plain-HTTP 204 probe (HTTPS through some per-GB
+    proxies breaks in httpx even when healthy). A static IP is probed against a real
     YouTube watch page: answering is not enough, the page must carry a
     playable player response, or the IP is flagged and every download is
     about to fall through to per-GB billing.
@@ -643,8 +705,8 @@ async def _watch_update(name, ok, detail):
                     from . import static_proxy_budget
                     static_proxy_budget.reset()
                     note = " The fair-usage cap is lifted: the period counter restarts now."
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"⚠️  Static proxy period not restarted: {type(e).__name__}: {e}")
         if _watch_down.get(name):
             mins = int((now - _watch_down[name]) / 60)
             await send_admin_alert(
@@ -708,8 +770,8 @@ async def proxy_watch_tick():
     try:
         from . import proxy_ledger
         await proxy_ledger.flush_alerts()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️  Paid proxy alert flush failed: {type(e).__name__}: {e}")
     _session_seen["logged_in"] = None
     for name, urls in _watch_targets():
         ok, detail = False, "no urls"

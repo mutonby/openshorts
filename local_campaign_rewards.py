@@ -386,7 +386,9 @@ class Rewards:
                 raise HTTPException(404, "Native post not found")
             if decision == "approved" and (post.get("paid_views_detected") or not post.get("public", True) or post.get("view_correction_pending")):
                 raise HTTPException(409, "A paid, private, or deleted post cannot be approved for rewards")
-            post.update(eligibility=decision, review_note=note, reviewed_at=iso(now))
+            # The owner's decision is kept apart from what observations derive:
+            # an explicit hold stays until the owner lifts it (audit F-10).
+            post.update(eligibility=decision, review_note=note, reviewed_at=iso(now), owner_decision=decision)
             submission = Store.read(connection, "submissions", post_id)
             submission.update(status="changes_requested" if decision == "held" else decision, review_note=note, reviewed_at=iso(now))
             for row in connection.execute("SELECT id,data FROM records WHERE collection='earnings'").fetchall():
@@ -441,7 +443,8 @@ class Rewards:
                     # could not supply one at registration. No retroactive views.
                     post["baseline_views"] = body.total_views
                 verified = body.method in ("trusted_provider_organic", "owner_reviewed") and body.eligible_organic_views is not None
-                if verified and not post.get("paid_views_detected") and post["public"] and post["eligibility"] != "rejected":
+                if (verified and not post.get("paid_views_detected") and post["public"] and post["eligibility"] != "rejected"
+                        and post.get("owner_decision") != "held"):
                     post["eligibility"] = "approved"
                 counted = max(0, (body.eligible_organic_views or 0) - (post["baseline_views"] or 0))
                 if verified and counted < post.get("eligible_views", 0):
@@ -649,13 +652,17 @@ class Runner:
                 except HTTPException as error:
                     entry.update(status="failed" if 400 <= error.status_code < 500 else "unconfirmed",
                                  message="The source submission needs owner review before retrying")
-                except Exception:
+                except Exception as error:
+                    print(f"⚠️ Campaign clip request {entry['id']}: submission answer uncertain "
+                          f"({type(error).__name__}: {str(error)[:200]}); owner reconciliation required.")
                     entry.update(status="unconfirmed", message="The submission response was uncertain; owner reconciliation is required")
                 self.store.put("campaign_clip_requests", entry["id"], entry)
             if entry["status"] == "processing":
                 try:
                     result = await self.job_status(entry["job_id"])
-                except Exception:
+                except Exception as error:
+                    print(f"⚠️ Campaign clip request {entry['id']}: job status unavailable "
+                          f"({type(error).__name__}: {str(error)[:200]}); checked again next pass.")
                     continue
                 if not result or result.get("status") not in ("completed", "failed", "cancelled"):
                     continue

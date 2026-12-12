@@ -5,6 +5,7 @@ import { creatorMarketplaceRequest as request, marketplaceMoney as money, market
 import { marketplaceRequestId } from '../lib/creatorMarketplace';
 import CreatorNativeCampaign from './CreatorNativeCampaign';
 import { BRAND } from '../lib/brand';
+import { plainError } from '../lib/errors';
 
 const REVIEW_LABELS = { pending: 'Pending review', approved: 'Approved', rejected: 'Rejected', changes_requested: 'Changes requested' };
 const EARNING_LABELS = { owed: 'Reward owed', transferring: 'Transfer in progress', transferred: 'Transferred to creator balance',
@@ -258,7 +259,7 @@ export default function CreatorMarketplacePortal() {
         } catch (failure) {
             if (!signal?.aborted && current === sequence.current && mounted.current) {
                 if (failure.status === 404) { setOverview({ campaigns: [], capabilities: { enabled: false } }); setError(''); }
-                else setError(failure.message);
+                else setError(plainError(failure, 'Could not load the campaigns.'));
             }
         }
     }, []);
@@ -296,7 +297,7 @@ export default function CreatorMarketplacePortal() {
             if (path.startsWith('/native/')) setNotice('Campaign request saved. Its status will update here.');
             return result;
         } catch (failure) {
-            if (mounted.current) setError(failure.message);
+            if (mounted.current) setError(plainError(failure, 'Something went wrong. Please try again.'));
             return null;
         } finally { if (mounted.current) setBusy(false); }
     }

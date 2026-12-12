@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from local_store import Store, require_local_admin
@@ -129,6 +129,9 @@ def public_url(value):
     return value
 
 
+OVERVIEW_PAGE = 500
+
+
 def build_router(output_dir):
     router = APIRouter(prefix="/api/local/marketplace")
 
@@ -136,17 +139,38 @@ def build_router(output_dir):
         return Store(output_dir())
 
     @router.get("")
-    async def overview(request: Request):
+    async def overview(request: Request, limit: int = Query(OVERVIEW_PAGE, ge=1, le=OVERVIEW_PAGE),
+                       offset: int = Query(0, ge=0, le=10_000_000),
+                       campaign_id: str | None = Query(None, pattern=r"^[a-f0-9]{32}$")):
+        """Each collection newest first, ``limit`` records from ``offset``.
+        ``campaign_id`` narrows campaigns, submissions, earnings, funding and
+        payouts to one campaign. ``totals`` and ``truncated`` tell the page
+        when a collection holds more than it received (audit F-19)."""
         require_local_admin(request)
         from local_marketplace_payments import configured, public_record, settings, test_mode, FUNDING_CURRENCIES
         from local_marketplace_public import creator_view
         records = store()
         config = settings(output_dir())
         payment_ready = configured(output_dir())
-        return {"campaigns": [public_record(value) for value in records.all("campaigns")], "submissions": records.all("submissions"),
-                "earnings": records.all("earnings"), "payouts": [public_record(value) for value in records.all("payouts")],
-                "funding": [public_record(value) for value in records.all("funding")], "settings": config,
-                "creators": [creator_view(value) for value in records.all("creators")],
+        filters = {name: (None, ()) for name in ("campaigns", "submissions", "earnings", "payouts", "funding", "creators")}
+        if campaign_id:
+            by_campaign = ("json_extract(data, '$.campaign_id')=?", (campaign_id,))
+            filters.update(campaigns=("id=?", (campaign_id,)), submissions=by_campaign, earnings=by_campaign,
+                           funding=by_campaign,
+                           payouts=("json_extract(data, '$.campaign_id')=? OR "
+                                    "json_extract(data, '$.campaign_allocations.\"' || ? || '\"') IS NOT NULL",
+                                    (campaign_id, campaign_id)))
+        listed, totals = {}, {}
+        for name, (where, params) in filters.items():
+            listed[name] = records.all(name, limit, where=where, params=params, offset=offset)
+            totals[name] = records.count(name, where=where, params=params)
+        return {"campaigns": [public_record(value) for value in listed["campaigns"]], "submissions": listed["submissions"],
+                "earnings": listed["earnings"], "payouts": [public_record(value) for value in listed["payouts"]],
+                "funding": [public_record(value) for value in listed["funding"]], "settings": config,
+                "creators": [creator_view(value) for value in listed["creators"]],
+                "page": {"limit": limit, "offset": offset, "campaign_id": campaign_id},
+                "totals": totals,
+                "truncated": {name: totals[name] > offset + len(listed[name]) for name in totals},
                 "capabilities": {"local": True, "manual_settlement": True, "manual_metrics": True,
                                  "public_enabled": config["public_enabled"], "funding": payment_ready,
                                  "test_mode": test_mode(output_dir()),
@@ -154,7 +178,7 @@ def build_router(output_dir):
                                  "transfers": payment_ready, "auto_transfers_supported": True,
                                  "native_enabled": config["native_enabled"],
                                  "automatic_payouts": bool(payment_ready and config["native_enabled"] and config["auto_transfers_enabled"]),
-                                 "notice": "Budgets are limits, not escrow. Provider funding is verified before public rewards; transfers reach connected balances, while bank settlement is separate. Manual receipts record transfers made outside OpenShorts."}}
+                                 "notice": "Budgets are limits, not escrow. Provider funding is verified before public rewards; transfers reach connected balances, while bank settlement is separate. Manual receipts record transfers made outside Klipperz."}}
 
     @router.post("/campaigns")
     async def campaign(body: Campaign, request: Request):

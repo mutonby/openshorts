@@ -55,6 +55,10 @@ import { rememberTabAfterLogin } from './lib/tabAfterLogin';
 import { JOB_POLL_TIMEOUT, JobPollError, pollFailureAction, waitForPoll } from './lib/jobPoll';
 import { captionStylePayload } from './lib/captionStyle';
 import { createProjectEdits, mergeProjectEdits } from './lib/projectEdits';
+import { plainError, plainServerText } from './lib/errors';
+import { createSubmissionTracker, plainJobId } from './lib/submissions';
+import { bulkCaptionInput } from './lib/bulkCaptions';
+import { useFocusTrap } from './lib/focusTrap';
 
 // Obfuscation, NOT encryption: XOR with a key compiled into the public bundle,
 // then Base64. It only keeps the keys from being readable at a glance in
@@ -284,16 +288,9 @@ const SESSION_KEY = 'openshorts_session';
 // answers {"detail": "..."} or {"detail": {"message": ...}}. Showing the raw
 // JSON (or a generic "failed") hid actionable reasons such as "this video is
 // only 30s long", and new users in the tutorial saw only "That run failed".
-const readableError = (raw) => {
-  const text = String(raw || '').trim();
-  try {
-    const body = JSON.parse(text);
-    const d = body?.detail ?? body;
-    if (typeof d === 'string' && d) return d.slice(0, 300);
-    if (d && typeof d.message === 'string') return d.message.slice(0, 300);
-  } catch (_) { /* not JSON */ }
-  return text.replace(/^Error:\s*/, '').slice(0, 300) || 'Something went wrong.';
-};
+// A failed job's Python exception is put in plain words without server
+// paths (lib/errors.plainServerText).
+const readableError = (raw) => plainServerText(raw, 'Something went wrong.');
 // Matches the self-host JOB_RETENTION_SECONDS default. A restore whose job was
 // already purged server-side (Cloud keeps it 1 h) gets a 404 from the status
 // poll, which clears the saved session (see lib/jobPoll.js).
@@ -388,6 +385,7 @@ function App() {
     return '';
   });
 
+  const [uploadPostKeyCommitted, setUploadPostKeyCommitted] = useState(uploadPostKey);
   const [uploadUserId, setUploadUserId] = useState(() => localStorage.getItem('uploadUserId') || '');
   const [localProviders, setLocalProviders] = useState({ items: [], loading: true, error: '' });
   const [localRetention, setLocalRetention] = useState(null);
@@ -404,6 +402,11 @@ function App() {
     localProviders.items.find((provider) => provider.id === 'postiz')?.configured,
   );
   const localUploadProfile = uploadPostProvider?.fields?.find((field) => field.name === 'profile')?.value;
+  // An ElevenLabs key saved under Settings → Server providers: /api/translate
+  // uses it when the browser sends none (self-host only).
+  const localElevenLabsConfigured = localMode && Boolean(
+    localProviders.items.find((provider) => provider.id === 'elevenlabs')?.configured,
+  );
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
   // Post-generation social nudge: shown at the results peak until the user
   // either connects a network or dismisses it. Only 2.7% of cloud users who
@@ -445,6 +448,12 @@ function App() {
   const [repairingClip, setRepairingClip] = useState(null);
   const [repairError, setRepairError] = useState('');
   const [replaceError, setReplaceError] = useState('');
+  // A submission answered after the user opened another project (or started
+  // over): its job runs on, offered here instead of taking the screen over.
+  // { jobId } when it started, { error } when it could not.
+  const [backgroundJob, setBackgroundJob] = useState(null);
+  const submissions = useRef(null);
+  if (!submissions.current) submissions.current = createSubmissionTracker();
   // Best clips first. The backend hands them back in transcript order, which
   // buries the strongest one wherever it happens to fall in the video — and
   // the first card is the one people actually watch and publish.
@@ -644,11 +653,12 @@ function App() {
         await new Promise((r) => setTimeout(r, delay));
         if (cancelled || jobIdRef.current !== jobId) return;
         let data;
-        try { data = await pollJob(jobId); } catch { continue; }
+        try { data = await pollJob(jobId); } catch (e) { console.error('Clean-twin chase: status read failed, retrying', e); continue; }
         if (cancelled || jobIdRef.current !== jobId) return;
         if (data?.result) setResults(data.result);
         if (!(data?.result?.clips || []).some(isMarked)) {
-          fetchDurableMap().then((m) => { if (!cancelled) setDurableClips(m); }).catch(() => {});
+          fetchDurableMap().then((m) => { if (!cancelled) setDurableClips(m); })
+            .catch((e) => console.error('Clean-twin chase: archived clip list read failed', e));
           return;
         }
       }
@@ -663,7 +673,7 @@ function App() {
       await new Promise((r) => setTimeout(r, delay));
       if (jobIdRef.current !== forJob) return;
       let map;
-      try { map = await fetchDurableMap(); } catch { return; }
+      try { map = await fetchDurableMap(); } catch (e) { console.error('Archived clip lookup after an edit failed', e); return; }
       // A new job started mid-chase: this map describes the old one, so dropping
       // it here keeps it from overwriting the new job's URLs.
       if (jobIdRef.current !== forJob) return;
@@ -672,7 +682,22 @@ function App() {
     }
   };
 
+  // The server file each card holds now (a hook, dub or auto-edit makes a
+  // newer one than results' video_url): "apply to all" captions from it.
+  const reportedClipFiles = useRef({ jobId: null, files: {} });
+  // Mounted cards caption themselves for "apply to all" (ResultCard
+  // captionOnServer), keeping their own file and browser layers.
+  const bulkCaptioners = useRef(new Map());
+  const registerBulkCaption = useCallback((index, caption, previous) => {
+    if (caption) bulkCaptioners.current.set(index, caption);
+    else if (bulkCaptioners.current.get(index) === previous) bulkCaptioners.current.delete(index);
+  }, []);
+
   const handleClipStateChange = (index, state) => {
+    if (jobId && typeof state?.serverVideoFile === 'string' && state.serverVideoFile) {
+      if (reportedClipFiles.current.jobId !== jobId) reportedClipFiles.current = { jobId, files: {} };
+      reportedClipFiles.current.files[index] = state.serverVideoFile;
+    }
     const restored = restoredCompletion.current;
     if (restored?.jobId === jobId) {
       // Cards normalize their saved layers on mount (a baked end card clears
@@ -782,12 +807,17 @@ function App() {
   // Reopen an archived project from the History tab: the backend re-downloads
   // its files from R2 into the server's working dir and returns the full state.
   const restoreProject = async (projectJobId) => {
+    // A submission still uploading must not take this project's screen over.
+    submissions.current.abandon();
     if (jobId && jobId !== projectJobId) void projectEdits.flush(jobId);
     projectEdits.load(projectJobId);
     await projectEdits.flush(projectJobId, true);
     const data = await apiJson(`/api/projects/${projectJobId}/restore`, { method: 'POST' });
     setProjectState(mergeProjectEdits(data.project_state || null, projectEdits.pending(projectJobId)));
     setNoSource(true);
+    // Nothing of the job that was on screen before belongs to this one
+    // (a range start would shift every clip's source seek).
+    resetPerJobState();
     setJobId(data.job_id);
     setResults(data.result || null);
     syncFirstPreview(data, data.job_id);
@@ -821,21 +851,41 @@ function App() {
         return;
       }
       setBulkSub({ running: true, current: i + 1, total, errors });
+      const clipIndex = clipIndexAt(clips[i], i);
       try {
-        const res = await apiFetch('/api/subtitle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            job_id: forJob,
-            clip_index: clipIndexAt(clips[i], i),
-            ...captionStylePayload(options),
-            // Chain from the clip's current server file (its video_url basename).
-            input_filename: (clips[i].video_url || '').split('/').pop(),
-          }),
-        });
-        if (!res.ok) errors++;
-      } catch {
+        const viaCard = bulkCaptioners.current.get(clipIndex);
+        if (viaCard) {
+          // The card captions from its own latest file and keeps its layers,
+          // exactly like its own subtitle action.
+          await viaCard(options);
+        } else {
+          const reported = reportedClipFiles.current.jobId === forJob ? reportedClipFiles.current.files : {};
+          const res = await apiFetch('/api/subtitle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              job_id: forJob,
+              clip_index: clipIndex,
+              ...captionStylePayload(options),
+              // Chain from the clip's latest server file (hook, dub, auto-edit
+              // included), not the one the results list was first given.
+              input_filename: bulkCaptionInput(clips[i], clipIndex, { reportedFiles: reported, projectClips: projectState?.clips }),
+            }),
+          });
+          if (!res.ok) {
+            errors++;
+            console.error(`Apply captions to all: clip ${clipIndex + 1} refused (${res.status})`);
+          }
+        }
+      } catch (e) {
         errors++;
+        console.error(`Apply captions to all: clip ${clipIndex + 1} failed`, e);
+        if (e instanceof QuotaError) {
+          // Out of minutes: the rest would fail the same way.
+          openQuotaWall(e, 'bulk_captions');
+          errors += total - i - 1;
+          break;
+        }
       }
     }
     setBulkSub({ running: false, current: total, total, errors });
@@ -844,7 +894,10 @@ function App() {
     try {
       const data = await pollJob(forJob);
       if (data.result && jobIdRef.current === forJob) setResults(data.result);
-    } catch { /* keep current results */ }
+    } catch (e) {
+      // The cards already show their new files; the list catches up on the next read.
+      console.error('Apply captions to all: could not refresh the results', e);
+    }
   };
 
   const handleDownloadAll = async () => {
@@ -852,7 +905,7 @@ function App() {
     setDownloadingAll(true);
     try {
       const res = await apiFetch(`/api/jobs/${jobId}/download-all`);
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(readableError(await res.text()));
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -863,7 +916,8 @@ function App() {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (e) {
-      alert(`Download failed: ${e.message}`);
+      console.error('Download all clips failed', e);
+      alert(`Download failed: ${plainError(e, 'the server did not send the clips.')}`);
     } finally {
       setDownloadingAll(false);
     }
@@ -922,6 +976,7 @@ function App() {
         setTimeout(() => setSessionRecovered(false), 5000);
       }
     } catch (e) {
+      console.error('The saved session could not be restored; it was cleared', e);
       localStorage.removeItem(sessionKey);
     }
     // The parent remounts this component when its authenticated owner changes.
@@ -940,8 +995,9 @@ function App() {
         setResults((current) => current === restored.results ? data.result : current);
         syncFirstPreview(data, jobId);
       }
-    }).catch(() => {
+    }).catch((e) => {
       // An expired server copy may still have playable clips in the library.
+      if (!controller.signal.aborted) console.error('Checking the restored job for newer edits failed', e);
     }).finally(() => {
       if (!controller.signal.aborted && restoredCompletion.current === restored) restoredCompletion.current = null;
     });
@@ -973,7 +1029,9 @@ function App() {
       };
       localStorage.setItem(sessionKey, JSON.stringify(sessionData));
     } catch (e) {
-      // localStorage full or serialization error - ignore
+      // localStorage full or serialization error: the session is not saved,
+      // the screen itself is unaffected.
+      console.error('Saving the session for recovery failed', e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, status, results, activeTab, noSource, projectState, sessionKey]);
@@ -1020,12 +1078,14 @@ function App() {
     if (localMode) refreshLocalProviders();
   }, [localMode, refreshLocalProviders]);
 
+  // Looked up with a finished key only (loaded from storage, the field left,
+  // or Connect pressed): every keystroke used to send a partial key upstream.
   useEffect(() => {
-    if ((uploadPostKey || localUploadPostConfigured || isManaged) && userProfiles.length === 0) {
+    if ((uploadPostKeyCommitted || localUploadPostConfigured || isManaged) && userProfiles.length === 0) {
       fetchUserProfiles({ silent: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uploadPostKey, localUploadPostConfigured, isManaged, userProfiles.length]);
+  }, [uploadPostKeyCommitted, localUploadPostConfigured, isManaged, userProfiles.length]);
 
   // For managed users, fetch the durable R2 URLs of the current job's clips. The
   // preview player prefers them (free egress, edge-served, and not competing with
@@ -1038,7 +1098,8 @@ function App() {
     let cancelled = false;
     fetchDurableMap()
       .then((map) => { if (!cancelled) setDurableClips(map); })
-      .catch(() => {});
+      // Background: the cards stream from /videos meanwhile.
+      .catch((e) => { if (!cancelled) console.error('Archived clip list read failed', e); });
     return () => { cancelled = true; };
     // Keyed on the clip COUNT, not on results: the status poll hands back a new
     // results object every couple of seconds while the job runs, and this used to
@@ -1059,7 +1120,7 @@ function App() {
         if (delay) await new Promise((r) => setTimeout(r, delay));
         if (cancelled) return;
         let map;
-        try { map = await fetchDurableMap(); } catch { return; }
+        try { map = await fetchDurableMap(); } catch (e) { console.error('Archived clip list read failed', e); return; }
         if (cancelled) return;
         setDurableClips(map);
         if (Object.keys(map).length >= count) return;
@@ -1124,6 +1185,7 @@ function App() {
 
           if (data.status === 'completed') {
             setQueueInfo(null);
+            setDiscoveryAction('');
             setStatus('complete');
             stop();
             refreshMe();
@@ -1135,6 +1197,7 @@ function App() {
             setDiscoveryAction('');
             stop();
           } else if (data.status === 'failed') {
+            setDiscoveryAction('');
             setStatus('error');
             setJobError(readableError(data.error || lastJobError(data.logs || [])));
             stop();
@@ -1158,7 +1221,7 @@ function App() {
         inFlight = false;
         schedule();
     };
-    if ((status === 'processing' || status === 'completed') && jobId) {
+    if (status === 'processing' && jobId) {
       document.addEventListener('visibilitychange', onVisible);
       timer = setTimeout(tick, 2000);
     }
@@ -1202,9 +1265,9 @@ function App() {
       const res = await apiFetch('/api/social/user', {
         headers: uploadPostKey ? { 'X-Upload-Post-Key': uploadPostKey } : {}
       });
-      if (!res.ok) throw new Error("Failed to fetch");
+      if (!res.ok) throw new Error(`Upload-Post profiles answered ${res.status}`);
       const data = await res.json();
-      if (data.profiles && data.profiles.length > 0) {
+      if (Array.isArray(data?.profiles) && data.profiles.length > 0) {
         setUserProfiles(data.profiles);
         setUploadUserId((selected) => (
           [selected, localUploadProfile].find((id) => data.profiles.some((profile) => profile.username === id))
@@ -1215,7 +1278,7 @@ function App() {
       }
     } catch (e) {
       if (!silent) alert("Error fetching User Profiles. Please check key.");
-      console.error(e);
+      console.error('Upload-Post profile lookup failed', e);
     }
   };
 
@@ -1395,7 +1458,7 @@ function App() {
     autopilotCheckedRef.current = true;
     apiJson('/api/autopilot')
       .then((d) => { if (d?.settings?.enabled) setAutopilotOn(true); })
-      .catch(() => { /* keep the nudge */ });
+      .catch((e) => console.error('Autopilot status read failed; keeping the nudge', e));
   }, [status, showAutopilotNudge, plan]);
 
   const dismissAutopilotNudge = (event) => {
@@ -1450,6 +1513,9 @@ function App() {
     // Past every gate, so this request is really running: nothing left to resume.
     restoredCompletion.current = null;
     clearPendingJob();
+    // This submission owns the screen until the user opens something else.
+    const submission = submissions.current.begin();
+    const superseded = () => !submissions.current.isCurrent(submission);
     // The previous job's id must go with it: the status poll restarts on
     // 'processing' + jobId, and would otherwise poll the old job (showing its
     // clips again, or resetting the screen on its 404) until this one's id arrives.
@@ -1465,8 +1531,7 @@ function App() {
     setQualityGate(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
+    resetPerJobState();
 
     try {
       let body;
@@ -1556,6 +1621,25 @@ function App() {
       if (!res.ok) throw new Error(await res.text());
       const resData = await res.json();
 
+      // The user opened another project or started over while this was
+      // uploading: their screen stays theirs, the job runs on aside.
+      if (superseded()) {
+        const startedId = plainJobId(resData?.job_id);
+        if (resData?.needs_confirmation) {
+          setBackgroundJob({ error: 'Your earlier video is below the usual quality and was not started. Submit it again to choose.' });
+        } else if (startedId) {
+          setBackgroundJob({ jobId: startedId });
+          refreshMe();
+        } else {
+          console.error('Earlier submission answered without a job id', resData);
+          setBackgroundJob({ error: 'Your earlier video could not start: the server gave no job.' });
+        }
+        return;
+      }
+      if (!resData?.needs_confirmation && !plainJobId(resData?.job_id)) {
+        throw new Error('The server accepted the video but gave no job to follow.');
+      }
+
       // Quality gate: the source is below the min resolution — ask before burning
       // 20 min on it. On confirm we resend with force_low_quality.
       if (resData.needs_confirmation) {
@@ -1580,6 +1664,11 @@ function App() {
       refreshMe();
 
     } catch (e) {
+      if (superseded()) {
+        console.error('An earlier submission failed after the screen moved on', e);
+        setBackgroundJob({ error: `Your earlier video could not start: ${e instanceof QuotaError ? plainError(e) : readableError(e.message)}` });
+        return;
+      }
       if (e instanceof QuotaError && e.code === 'free_queue_full') {
         // The free queue is full: nothing was reserved or spent. Same plan
         // wall, its own copy and source so the funnel is measured apart.
@@ -1615,7 +1704,8 @@ function App() {
         }
         return;
       }
-      const reason = readableError(e.message);
+      console.error('Starting the job failed', e);
+      const reason = e instanceof TypeError ? plainError(e) : readableError(e.message);
       setJobError(reason);
       setStatus('error');
       setLogs(l => [...l, `Error starting job: ${reason}`]);
@@ -1634,7 +1724,8 @@ function App() {
         setStatus('processing');
       }
     } catch (error) {
-      setDiscoveryActionError(error.message || 'Could not change discovery status.');
+      console.error('Pause/resume discovery failed', error);
+      setDiscoveryActionError(plainError(error, 'Could not change discovery status.'));
       setDiscoveryAction('');
     }
   };
@@ -1661,7 +1752,8 @@ function App() {
       setResults(updated.result);
       setStatus(updated.status === 'completed' ? 'complete' : 'error');
     } catch (error) {
-      setRepairError(error.message || 'Could not render the repaired clip.');
+      console.error('Repairing the clip failed', error);
+      setRepairError(plainError(error, 'Could not render the repaired clip.'));
     } finally {
       setRepairingClip(null);
     }
@@ -1692,7 +1784,8 @@ function App() {
       });
       setStatus('processing');
     } catch (error) {
-      setReplaceError(error.detail || error.message || 'The clip could not be replaced.');
+      console.error('Replacing the clip failed', error);
+      setReplaceError(plainError(error, 'The clip could not be replaced.'));
     }
   };
 
@@ -1741,9 +1834,26 @@ function App() {
     handleProcessRef.current(pending.data);
   }, [billingEnabled, isSignedIn]);
 
+  // State that belongs to one job and must never leak into the next one
+  // (G-09, G-14): range start, first-video grant, queue place, discovery and
+  // repair/replace messages.
+  const resetPerJobState = () => {
+    setPartialJob(null);
+    setFirstVideoJob(false);
+    setQueueInfo(null);
+    setJobGone(false);
+    setJobError('');
+    setCanPauseDiscovery(false);
+    setDiscoveryAction('');
+    setDiscoveryActionError('');
+    setRepairError('');
+    setReplaceError('');
+  };
+
   const handleReset = () => {
     restoredCompletion.current = null;
-    setJobGone(false);
+    // A submission still uploading no longer owns the screen.
+    submissions.current.abandon();
     // Flush any pending edit-state sync before dropping the project: the clips
     // themselves are already archived to R2 as they were edited.
     if (jobId) void projectEdits.flush(jobId);
@@ -1755,10 +1865,7 @@ function App() {
     setProcessingMedia(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
-    setQueueInfo(null);
-    setJobError('');
+    resetPerJobState();
     localStorage.removeItem(sessionKey);
   };
   useEffect(() => {
@@ -1776,8 +1883,8 @@ function App() {
     handleReset();
   };
 
-  const handleOpenObsReplay = async (id) => {
-    await apiJson(`/api/local/obs-replays/${id}/review`, { method: 'POST' });
+  // Put a job that is not finished on screen, as its own status reads.
+  const showJob = async (id) => {
     const data = await pollJob(id);
     if (data.status === 'completed') {
       await restoreProject(id);
@@ -1786,12 +1893,31 @@ function App() {
     handleReset();
     setJobId(id);
     setResults(data.result || null);
-    setLogs(data.logs || []);
-    setLogTimes(data.log_times || []);
+    setLogs(Array.isArray(data.logs) ? data.logs : []);
+    setLogTimes(Array.isArray(data.log_times) ? data.log_times : []);
     setProcessingMedia({ type: 'server', payload: `/api/source/${id}` });
     setQualityGate(null);
+    // Anything but review is followed by the status poll, which settles it
+    // (paused, failed with its reason, or done).
     setStatus(data.status === 'review' ? 'review' : 'processing');
     setActiveTab('dashboard');
+  };
+
+  const handleOpenObsReplay = async (id) => {
+    await apiJson(`/api/local/obs-replays/${id}/review`, { method: 'POST' });
+    await showJob(id);
+  };
+
+  // "Open it" on the notice of a submission that finished uploading after the
+  // user had moved on (G-01).
+  const openBackgroundJob = async (id) => {
+    setBackgroundJob(null);
+    try {
+      await showJob(id);
+    } catch (e) {
+      console.error('Opening the earlier submission failed', e);
+      setBackgroundJob({ jobId: id, error: plainError(e, 'Could not open it here. Look for it in History.') });
+    }
   };
 
   // --- UI Components ---
@@ -1817,7 +1943,10 @@ function App() {
   const activeNav = navItems.find((n) => n.id === activeTab);
 
   // Escape closes the mobile drawer. The shell itself is overflow-hidden, so
-  // there is no body scroll to lock behind it.
+  // there is no body scroll to lock behind it. It is a modal dialog: focus
+  // moves into it, Tab stays inside, and returns to the menu button.
+  const navDrawerRef = useRef(null);
+  useFocusTrap(navDrawerRef, navOpen);
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
@@ -1917,8 +2046,12 @@ function App() {
   );
 
   // Mobile drawer: the complete nav, reachable from the header's menu button.
+  // Called as a function, not mounted as <MobileNavDrawer />: a component
+  // defined in here is a new type on every render, so the drawer was rebuilt
+  // (and lost keyboard focus) each time the job poll re-rendered the app.
   const MobileNavDrawer = () => (
     <div
+      ref={navDrawerRef}
       className="md:hidden fixed inset-0 z-[90] flex"
       role="dialog"
       aria-modal="true"
@@ -2032,7 +2165,7 @@ function App() {
        the browser chrome until the user scrolls. */
     <div className="flex h-screen supports-[height:100dvh]:h-[100dvh] bg-paper overflow-hidden">
       <Sidebar />
-      {navOpen && <MobileNavDrawer />}
+      {navOpen && MobileNavDrawer()}
 
       <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden relative">
         {/* Top Header */}
@@ -2119,7 +2252,7 @@ function App() {
               <KeyRound size={16} className="shrink-0 text-warn mt-0.5 sm:mt-0" />
               <div className="min-w-0">
                 <span className="text-muted">
-                  Set up a local language model or Gemini for automatic highlight selection. You can export a chosen range with Export one clip.
+                  Set up a local language model or Gemini for automatic highlight selection. You can still export a chosen range: choose Advanced, then Export one clip.
                 </span>
               </div>
             </div>
@@ -2164,6 +2297,36 @@ function App() {
             </div>
             <button
               onClick={() => setJobGone(false)}
+              aria-label="dismiss"
+              className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
+        {/* A submission that finished uploading after the user had moved on. */}
+        {backgroundJob && (
+          <div role={backgroundJob.error ? 'alert' : 'status'} className="mx-3 sm:mx-6 mt-2 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex items-start justify-between gap-3 animate-fade shrink-0">
+            <div className="flex items-start sm:items-center gap-2 text-sm text-ink2 flex-wrap min-w-0">
+              {backgroundJob.error
+                ? <AlertTriangle size={16} className="text-warn shrink-0 mt-0.5 sm:mt-0" />
+                : <Activity size={16} className="text-brass shrink-0 mt-0.5 sm:mt-0" />}
+              {backgroundJob.jobId && !backgroundJob.error && (
+                <>
+                  <span className="font-medium">Your earlier video started as its own project</span>
+                  <span className="text-muted text-xs">It keeps running while you work here. When it finishes, it is also in History.</span>
+                </>
+              )}
+              {backgroundJob.error && <span>{backgroundJob.error}</span>}
+              {backgroundJob.jobId && (
+                <button type="button" className="btn-quiet text-xs" onClick={() => openBackgroundJob(backgroundJob.jobId)}>
+                  Open it
+                </button>
+              )}
+            </div>
+            <button
+              onClick={() => setBackgroundJob(null)}
               aria-label="dismiss"
               className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
             >
@@ -2263,16 +2426,19 @@ function App() {
                   Connect <strong>Upload-Post</strong> to publish clips to your social accounts.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">Upload-Post API Key</label>
+                  <label htmlFor="settings-upload-post-key" className="block text-sm text-muted">Upload-Post API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-upload-post-key"
                       type="password"
                       value={uploadPostKey}
                       onChange={(e) => setUploadPostKey(e.target.value)}
+                      onBlur={() => setUploadPostKeyCommitted(uploadPostKey)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="ey..."
                     />
-                    <button onClick={fetchUserProfiles} className="btn-quiet py-2 px-4 text-sm">
+                    <button onClick={() => { setUploadPostKeyCommitted(uploadPostKey); fetchUserProfiles(); }} className="btn-quiet py-2 px-4 text-sm">
                       Connect
                     </button>
                     {(uploadPostKey || localUploadPostConfigured) && uploadUserId && (
@@ -2323,28 +2489,32 @@ function App() {
                   languages using <strong>ElevenLabs</strong> AI dubbing (billed by ElevenLabs). Not covered by your plan.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">ElevenLabs API Key</label>
+                  <label htmlFor="settings-elevenlabs-key" className="block text-sm text-muted">ElevenLabs API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-elevenlabs-key"
                       type="password"
                       value={elevenLabsKey}
                       onChange={(e) => setElevenLabsKey(e.target.value)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="sk_..."
                     />
+                    {/* The key is kept in this browser as it is typed (and
+                        removed when emptied); the button confirms it. */}
                     <button
                       onClick={() => {
-                        if (elevenLabsKey) {
-                          localStorage.setItem('elevenLabsKey_v1', encrypt(elevenLabsKey));
-                          setElevenLabsSaved(true);
-                          setTimeout(() => setElevenLabsSaved(false), 2000);
-                        }
+                        setElevenLabsSaved(true);
+                        setTimeout(() => setElevenLabsSaved(false), 2000);
                       }}
                       className={elevenLabsSaved ? 'badge-ok px-4' : 'btn-quiet py-2 px-4 text-sm'}
                     >
-                      {elevenLabsSaved ? <><Check size={12} /> saved</> : 'Save'}
+                      {elevenLabsSaved ? <><Check size={12} /> {elevenLabsKey ? 'saved' : 'removed'}</> : 'Save'}
                     </button>
                   </div>
+                  {localElevenLabsConfigured && !elevenLabsKey && (
+                    <p className="text-xs text-ok">Dubbing uses the ElevenLabs key saved under Server providers.</p>
+                  )}
                   <div className="text-xs text-muted leading-relaxed">
                     Get your API key from ElevenLabs to enable video translation.
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -2381,26 +2551,25 @@ function App() {
                   providers, ~$0.65-2 per video). Your plan still covers the AI script &amp; orchestration.
                 </p>
                 <div className="space-y-4">
-                  <label className="block text-sm text-muted">fal.ai API Key</label>
+                  <label htmlFor="settings-fal-key" className="block text-sm text-muted">fal.ai API Key</label>
                   <div className="flex flex-col sm:flex-row gap-2">
                     <input
+                      id="settings-fal-key"
                       type="password"
                       value={falKey}
                       onChange={(e) => setFalKey(e.target.value)}
+                      autoComplete="off"
                       className="input-field"
                       placeholder="fal_..."
                     />
                     <button
                       onClick={() => {
-                        if (falKey) {
-                          localStorage.setItem('falKey_v1', encrypt(falKey));
-                          setFalSaved(true);
-                          setTimeout(() => setFalSaved(false), 2000);
-                        }
+                        setFalSaved(true);
+                        setTimeout(() => setFalSaved(false), 2000);
                       }}
                       className={falSaved ? 'badge-ok px-4' : 'btn-quiet py-2 px-4 text-sm'}
                     >
-                      {falSaved ? <><Check size={12} /> saved</> : 'Save'}
+                      {falSaved ? <><Check size={12} /> {falKey ? 'saved' : 'removed'}</> : 'Save'}
                     </button>
                   </div>
                   <div className="text-xs text-muted leading-relaxed">
@@ -2490,7 +2659,7 @@ function App() {
                     </div>
                     <h3 className="font-medium text-ink lowercase">2. AI clippers work</h3>
                     <p className="text-xs text-muted leading-relaxed">
-                      Whisper transcribes, Gemini 3 Flash spots viral beats, FFmpeg cuts each clip and adds a hook overlay.
+                      Whisper transcribes, Gemini 3.1 Flash-Lite spots viral beats, FFmpeg cuts each clip and adds a hook overlay.
                     </p>
                   </div>
 
@@ -2546,7 +2715,7 @@ function App() {
                     </div>
                     <div className="flex items-start gap-2 text-ink2">
                       <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Gemini 3 Flash multimodal moment detection</span>
+                      <span>Gemini 3.1 Flash-Lite multimodal moment detection</span>
                     </div>
                     <div className="flex items-start gap-2 text-ink2">
                       <Check size={16} className="text-brass shrink-0 mt-0.5" />
@@ -2662,7 +2831,9 @@ function App() {
                   </p>
                 </div>
 
-                <CreateClips onProcess={handleProcess} isProcessing={status === 'processing'} />
+                {/* Shown only while idle: a running job replaces this view, so
+                    there is no "processing" state to pass down here. */}
+                <CreateClips onProcess={handleProcess} />
 
                 {!tutorialLock && (
                   <p className="text-xs text-muted text-center">
@@ -3125,12 +3296,14 @@ function App() {
                           uploadUserId={uploadUserId}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
+                          elevenLabsServerKey={localElevenLabsConfigured}
                           isManaged={isManaged}
                           connectedPlatforms={(userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected ?? null}
                           onConnectSocials={isManaged ? handleConnectSocials : null}
                           onPlay={(time) => handleClipPlay(time)}
                           onPause={handleClipPause}
                           onBulkSubtitle={handleBulkSubtitles}
+                          registerBulkCaption={registerBulkCaption}
                           clipCount={results.clips.length}
                           bulkProgress={bulkSub}
                         />

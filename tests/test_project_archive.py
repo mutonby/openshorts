@@ -77,8 +77,9 @@ def test_new_revision_preserves_old_snapshot_media(archive):
     assert objects[commits[0][2]]
 
 
-def test_lazy_clean_twin_keeps_complete_recipe_without_encoding(archive):
+def test_lazy_clean_twin_keeps_complete_recipe_without_encoding(archive, monkeypatch):
     import clean_twin
+    monkeypatch.setenv("JWT_SECRET", "archive-test-secret-0123456789")
     directory, objects, commits = archive
     served = "wm_subtitled_12_video_clip_1.mp4"
     (directory / served).write_bytes(b"marked")
@@ -96,8 +97,12 @@ def test_lazy_clean_twin_keeps_complete_recipe_without_encoding(archive):
     assert "users/owner/job/" + clean not in objects
     json_path, ass_path = clean_twin.recipe_paths(directory, clean)
     from pathlib import Path
-    assert objects["users/owner/job/" + Path(json_path).name]
-    assert objects["users/owner/job/" + Path(ass_path).name]
+    # A free clip's clean recipe lives in the job's private directory (E-02):
+    # never at a flat key the public domain serves to whoever guesses it.
+    private = videos.storage.private_job_key("owner", "job", "")
+    assert objects[private + Path(json_path).name]
+    assert objects[private + Path(ass_path).name]
+    assert "users/owner/job/" + Path(json_path).name not in objects
     # Even if the first snapshot exists, a new incomplete local recipe cannot
     # be published into storage that does not already contain its inputs.
     objects.clear()

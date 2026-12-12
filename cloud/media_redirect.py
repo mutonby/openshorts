@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 from sqlalchemy import select
 
-from . import database
+from . import database, storage
 from .config import settings
 from .models import UserVideo
 
@@ -91,8 +91,21 @@ async def _served_files(owner, job_id):
     for key, size in rows:
         # Only an object of this owner's own job: the row is trusted for the
         # name, not for where it points.
-        if isinstance(key, str) and key.startswith(prefix) and "/" not in key[len(prefix):]:
-            files[key[len(prefix):]] = (key, size)
+        if not isinstance(key, str) or not key.startswith(prefix):
+            continue
+        rest = key[len(prefix):]
+        if "/" not in rest:
+            files[rest] = (key, size)
+            continue
+        # A clean twin served after an upgrade lives in the job's private
+        # directory (storage.private_job_key): accepted only at the exact key
+        # the server itself would build for that name.
+        name = rest.rsplit("/", 1)[-1]
+        try:
+            if name and key == storage.private_job_key(owner, job_id, name):
+                files[name] = (key, size)
+        except Exception as e:
+            print(f"⚠️  Private storage key check failed for {job_id}: {type(e).__name__}: {e}")
     if len(_served) >= _MAX_JOBS:
         _served.clear()
     _served[(owner, job_id)] = (now, files)
@@ -127,6 +140,5 @@ async def storage_url(owner, job_id, filename, local_path=None, download=False) 
                 return None
             version = f"{version}-{int(st.st_mtime)}"
     if download:
-        from . import storage
         return storage.presigned_get(key, expires=3600, download_name=filename, use_public_base=False)
     return f"{settings.r2_public_base}/{quote(key, safe='/')}?v={version}"

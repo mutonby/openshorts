@@ -10,15 +10,16 @@ Two producers:
   probe with :func:`drain_probe_events`.
 
 Both persist a ``proxy_usage`` row (best effort) and page the admin. The
-alert has a short cooldown that folds a burst into one message: on a day like
-28-aug-2026, when every job fell to the paid proxy, one Telegram line per
-job would have been 180 messages saying the same thing.
+alert has a short cooldown that folds a burst into one message: on a day
+when every job falls to the paid proxy, one Telegram line per job would be
+a flood of messages saying the same thing.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime as _dt
 import json
+import math
 import os
 import time
 from typing import Optional
@@ -29,16 +30,40 @@ ALERT_COOLDOWN_SECONDS = 300
 
 # Hard ceiling on paid-proxy traffic per UTC day. Above it the paid proxy is
 # taken out of every chain until midnight: jobs that need it fail with a clear
-# message instead of bleeding money. 28-aug-2026 was $14 in one day because
-# nothing capped the fallback while the static IPs were being refused by
-# YouTube for hours. 0 disables the cap.
-DAILY_BUDGET_MB = float(os.environ.get("PAID_PROXY_DAILY_MB", "500"))
+# message instead of bleeding money: nothing else caps the fallback while the
+# static IPs are being refused by YouTube. 0 disables the cap.
+_DEFAULT_BUDGET_MB = 500.0
 
-_budget_cache = {"at": 0.0, "bytes": -1}
-_budget_alerted = {"day": None}
+
+def _budget_from_env() -> float:
+    raw = os.environ.get("PAID_PROXY_DAILY_MB", "").strip()
+    if not raw:
+        return _DEFAULT_BUDGET_MB
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value < 0:
+        print(f"⚠️ PAID_PROXY_DAILY_MB={raw[:20]!r} is not a number of MB >= 0; "
+              f"using {_DEFAULT_BUDGET_MB:.0f}")
+        return _DEFAULT_BUDGET_MB
+    return value
+
+
+DAILY_BUDGET_MB = _budget_from_env()
+
+# ``bytes`` -1 = never read. ``day`` = the UTC day the reading is for: a
+# reading from yesterday is no fallback for today. ``failed`` = the last read
+# failed (the sync view then keeps the paid route off too).
+_budget_cache = {"at": 0.0, "bytes": -1, "day": None, "failed": False}
+_budget_alerted = {"day": None, "unknown_day": None}
 
 _pending = {"count": 0, "bytes": 0, "lines": [], "last_sent": 0.0}
 _lock = asyncio.Lock()
+
+
+def _utc_day() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
 
 
 def host_of(url: Optional[str]) -> Optional[str]:
@@ -105,7 +130,8 @@ async def _alert(line: str, nbytes: int):
     """Page the admin, folding events inside the cooldown into one message."""
     try:
         from . import alerts
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ Paid proxy alert skipped, alerts unavailable: {type(e).__name__}: {e}")
         return
     async with _lock:
         _pending["count"] += 1
@@ -118,7 +144,7 @@ async def _alert(line: str, nbytes: int):
         count, total = _pending["count"], _pending["bytes"]
         lines = list(_pending["lines"])
         _pending.update(count=0, bytes=0, lines=[], last_sent=now)
-    head = ("💸 Paid proxy (DataImpulse) used"
+    head = ("💸 Paid proxy used"
             + (f": {count} events, {total / 1e6:.1f} MB in the last {ALERT_COOLDOWN_SECONDS // 60} min"
                if count > 1 else ""))
     await alerts.notify(head + "\n" + "\n".join(lines))
@@ -135,15 +161,19 @@ async def flush_alerts():
     try:
         from . import alerts
         await alerts.notify(
-            f"💸 Paid proxy (DataImpulse) used: {count} events, {total / 1e6:.1f} MB\n" + "\n".join(lines))
-    except Exception:
-        pass
+            f"💸 Paid proxy used: {count} events, {total / 1e6:.1f} MB\n" + "\n".join(lines))
+    except Exception as e:
+        print(f"⚠️ Paid proxy alert flush failed: {type(e).__name__}: {e}")
 
 
 async def paid_bytes_today() -> int:
-    """Paid bytes recorded since UTC midnight (60 s cache; -1 -> unknown)."""
+    """Paid bytes recorded since UTC midnight (60 s cache; -1 -> unknown).
+
+    A failed read answers today's last good reading when there is one, else
+    -1, which ``budget_exceeded`` treats as spent: the ceiling fails closed."""
     now = time.time()
-    if now - _budget_cache["at"] < 60 and _budget_cache["bytes"] >= 0:
+    if (now - _budget_cache["at"] < 60 and _budget_cache["bytes"] >= 0
+            and _budget_cache["day"] == _utc_day()):
         return _budget_cache["bytes"]
     try:
         from sqlalchemy import func, select
@@ -155,46 +185,70 @@ async def paid_bytes_today() -> int:
             total = (await sess.execute(
                 select(func.coalesce(func.sum(ProxyUsage.paid_bytes), 0))
                 .where(ProxyUsage.created_at >= day_start))).scalar_one()
-        _budget_cache.update(at=now, bytes=int(total or 0))
+        _budget_cache.update(at=now, bytes=int(total or 0), day=day_start.strftime("%Y-%m-%d"),
+                             failed=False)
         return _budget_cache["bytes"]
     except Exception as e:
-        print(f"⚠️ paid_bytes_today failed ({e}); treating budget as not exceeded")
-        return 0
+        _budget_cache["failed"] = True
+        last = _budget_cache["bytes"] if _budget_cache["day"] == _utc_day() else -1
+        print(f"⚠️ paid_bytes_today failed: {type(e).__name__}: {e}; "
+              + (f"using today's last reading ({last / 1e6:.1f} MB)" if last >= 0
+                 else "usage unknown, paid proxy off until it can be read"))
+        return last
 
 
 async def budget_exceeded() -> bool:
     """True when today's paid traffic is over PAID_PROXY_DAILY_MB.
 
-    Fails open (False) when the DB is unreachable: refusing every YouTube job
-    because the accounting query broke would be the worse failure. Alerts
-    once per UTC day when the cap trips.
+    Fails closed: when today's usage cannot be read (the DB is unreachable
+    and there is no reading from today), the paid proxy is off. The free
+    routes still run, so a job loses only the per-GB fallback, and a hard
+    ceiling that opens on a DB error would not be one (E-05). Alerts once per
+    UTC day when the cap trips, and once when the usage is unknown.
     """
     if DAILY_BUDGET_MB <= 0:
         return False
     used = await paid_bytes_today()
+    day = _utc_day()
+    if used < 0:
+        if _budget_alerted["unknown_day"] != day:
+            _budget_alerted["unknown_day"] = day
+            try:
+                from . import alerts
+                await alerts.notify(
+                    "⚠️ Paid proxy usage for today cannot be read (database error): "
+                    "the paid proxy is off until it can be, so the daily ceiling holds.")
+            except Exception as e:
+                print(f"⚠️ Paid proxy unknown-usage alert failed: {type(e).__name__}: {e}")
+        return True
     if used < DAILY_BUDGET_MB * 1e6:
         return False
-    day = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
     if _budget_alerted["day"] != day:
         _budget_alerted["day"] = day
         try:
             from . import alerts
             await alerts.notify(
                 f"⛔ Paid proxy daily budget hit: {used / 1e6:.0f} MB of "
-                f"{DAILY_BUDGET_MB:.0f} MB used today. DataImpulse is disabled "
+                f"{DAILY_BUDGET_MB:.0f} MB used today. The paid proxy is disabled "
                 "until UTC midnight; jobs that need it will fail with a clear error. "
                 "Raise PAID_PROXY_DAILY_MB if this is expected.", urgent=True)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️ Paid proxy budget alert failed: {type(e).__name__}: {e}")
     return True
 
 
 def budget_exceeded_sync() -> bool:
     """Non-blocking view for sync callers (the resume scan): last cached
-    value only, unknown counts as not exceeded."""
+    value only. A last read that failed with no good reading from today
+    counts as exceeded (fail closed); never read yet (boot, before any async
+    check) counts as not exceeded: there is no error to fail closed on, and
+    the first async check decides for the jobs after it."""
     if DAILY_BUDGET_MB <= 0:
         return False
-    cached = _budget_cache["bytes"]
+    today = _budget_cache["day"] == _utc_day()
+    if _budget_cache["failed"] and not today:
+        return True
+    cached = _budget_cache["bytes"] if today else -1
     return cached >= 0 and cached >= DAILY_BUDGET_MB * 1e6
 
 
@@ -206,6 +260,10 @@ async def record_download(job_id: str, route: Optional[dict], source_url: Option
     paid = used_paid(route)
     await _persist("download", job_id, host_of(source_url), str(route.get("winner") or "none"),
                    nbytes if paid else 0, route)
+    if paid and nbytes > 0 and _budget_cache["day"] == _utc_day() and _budget_cache["bytes"] >= 0:
+        # Count it now, not at the next read in up to 60 s: the jobs that
+        # start meanwhile see the ceiling with these bytes in it.
+        _budget_cache["bytes"] += nbytes
     if paid:
         why = describe_failures(route)
         await _alert(f"download job {job_id[:8]}: {nbytes / 1e6:.1f} MB via '{route.get('winner')}'"
@@ -230,7 +288,8 @@ async def drain_probe_events():
     try:
         from . import metering
         events = metering.pop_paid_probe_events()
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ Paid probe events not drained: {type(e).__name__}: {e}")
         return
     for ev in events:
         await record_probe(ev)

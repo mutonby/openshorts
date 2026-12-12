@@ -51,6 +51,10 @@ def seconds(value):
     match = _CLOCK.match(value)
     if match:
         hours, minutes, secs = match.groups()
+        # A clock field past its range ("4:75", "1:75:00") is a misread time,
+        # not 5:15: refused like any other unreadable value.
+        if float(secs) >= 60 or (hours is not None and int(minutes) >= 60):
+            return None
         return int(hours or 0) * 3600 + int(minutes) * 60 + float(secs)
     try:
         number = float(value)
@@ -114,7 +118,9 @@ def proposals(moments, offset, length, peaks=()):
     """The model's answer as scored clips in source seconds. Anything that does
     not read as a moment of this stretch is left out."""
     out = []
-    for moment in moments or []:
+    for moment in moments if isinstance(moments, (list, tuple)) else []:
+        if not isinstance(moment, dict):
+            continue
         start, payoff, end = (seconds(moment.get(key)) for key in ("start", "payoff", "end"))
         if start is None or end is None or not 0 <= start < end or start >= length:
             continue

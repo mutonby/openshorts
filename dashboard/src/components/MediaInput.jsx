@@ -320,33 +320,38 @@ export default function MediaInput({ onProcess, isProcessing, automatic = false 
         color_filter: colorFilter,
     };
 
+    // A saved entry may lack a field (older presets, hand-edited data): that
+    // field keeps its current value instead of becoming undefined, which hid
+    // the form's controls. Fields with an explicit default reset to it.
     function applyRecipe(settings) {
-        setOutputFormat(settings.output_format);
+        if (!settings || typeof settings !== 'object') return;
+        if (settings.output_format !== undefined) setOutputFormat(settings.output_format);
         setExportResolution(settings.export_resolution ?? '');
-        setExportDetail(settings.export_detail);
-        setFramingMethod(settings.framing_method);
-        setFramingFocus(settings.framing_focus);
-        setLayout(settings.speaker_layout);
+        if (settings.export_detail !== undefined) setExportDetail(settings.export_detail);
+        if (settings.framing_method !== undefined) setFramingMethod(settings.framing_method);
+        if (settings.framing_focus !== undefined) setFramingFocus(settings.framing_focus);
+        if (settings.speaker_layout !== undefined) setLayout(settings.speaker_layout);
         setTargetClips(settings.target_clips?.toString() ?? '');
         setClipMinSeconds(settings.clip_min_seconds?.toString() ?? '');
         setClipMaxSeconds(settings.clip_max_seconds?.toString() ?? '');
-        setMomentBrief(settings.moment_brief);
+        if (settings.moment_brief !== undefined) setMomentBrief(settings.moment_brief);
         setContentType(settings.content_type ?? '');
-        setVisualDiscovery(settings.visual_discovery);
-        setViralEdit(settings.viral_edit);
-        setSoundEffects(settings.sound_effects);
+        if (settings.visual_discovery !== undefined) setVisualDiscovery(settings.visual_discovery);
+        if (settings.viral_edit !== undefined) setViralEdit(settings.viral_edit);
+        if (settings.sound_effects !== undefined) setSoundEffects(settings.sound_effects);
     }
 
     function applyBrand(settings) {
-        setCaptions(settings.captions);
+        if (!settings || typeof settings !== 'object') return;
+        if (settings.captions !== undefined) setCaptions(settings.captions);
         setCaptionPreset(settings.caption_preset ?? '');
         setCaptionAccent(settings.caption_accent ?? '');
-        setAutoHook(settings.auto_hook);
-        setAutoHookStyle(settings.hook_style);
+        if (settings.auto_hook !== undefined) setAutoHook(settings.auto_hook);
+        if (settings.hook_style !== undefined) setAutoHookStyle(settings.hook_style);
         if (settings.hook_design) setHookDesign(settings.hook_design);
-        setIntroId(settings.intro_id);
-        setEndcard(settings.end_card);
-        setColorFilter(settings.color_filter);
+        if (settings.intro_id !== undefined) setIntroId(settings.intro_id);
+        if (settings.end_card !== undefined) setEndcard(settings.end_card);
+        if (settings.color_filter !== undefined) setColorFilter(settings.color_filter);
         setShowAdvanced(true);
     }
 

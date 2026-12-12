@@ -41,6 +41,9 @@ def _canonical_name(base_name, clip_index):
 def _twins_to_archive(served, base_name, clip_index):
     """The files that must ride to R2 next to a served clip file, in order.
 
+    For a ``wm_`` copy these are clean pictures the owner is not served yet:
+    ``_snapshot_dependencies`` sends them to the job's private directory.
+
     * its clean twin when it is a free-plan ``wm_`` copy (an upgrade re-points
       at it: ``unmark_user_library``), unless that twin is the canonical,
       which the caller archives on its own;
@@ -108,22 +111,51 @@ def register_clean_render(fn):
     _clean_render = fn
 
 
-async def _clean_size(user_id, proj, clean):
-    """Size of ``clean`` in R2, encoding it from its recipe first if it is
-    not there (a free clip from CLEAN_LAZY); None when it cannot be had."""
-    clean_key = storage.job_key(user_id, proj.job_id, clean)
+def _clean_candidates(user_id, job_id, clean):
+    """Where a clean twin may sit in R2: the job's private directory (archives
+    since E-02), then the flat key (older archives, and a twin encoded after
+    the upgrade, when the owner is entitled to it anyway)."""
+    keys = []
     try:
-        size = await asyncio.to_thread(storage.object_size, clean_key)
+        keys.append(storage.private_job_key(user_id, job_id, clean))
     except Exception as e:
-        print(f"⚠️  R2 head failed for {clean_key}: {e}")
+        print(f"⚠️  Private R2 key for {job_id} unavailable: {type(e).__name__}: {e}")
+    keys.append(storage.job_key(user_id, job_id, clean))
+    return keys
+
+
+async def find_archived(user_id, job_id, name):
+    """``(key, size)`` of a job file archived under either layout, or None.
+    Raises when storage cannot be asked (the caller decides what that means)."""
+    for key in _clean_candidates(user_id, job_id, name):
+        size = await asyncio.to_thread(storage.object_size, key)
+        if size is not None:
+            return key, size
+    return None
+
+
+async def _clean_located(user_id, proj, clean):
+    """``(key, size)`` of ``clean`` in R2, encoding it from its recipe first
+    if it is not there (a free clip from CLEAN_LAZY); None when it cannot be
+    had."""
+    try:
+        hit = await find_archived(user_id, proj.job_id, clean)
+    except Exception as e:
+        print(f"⚠️  R2 head failed for {clean} of {proj.job_id}: {type(e).__name__}: {e}")
         return None
-    if size is None and _clean_render is not None and await _clean_render(user_id, proj, clean):
+    if hit is None and _clean_render is not None and await _clean_render(user_id, proj, clean):
         try:
-            size = await asyncio.to_thread(storage.object_size, clean_key)
+            hit = await find_archived(user_id, proj.job_id, clean)
         except Exception as e:
-            print(f"⚠️  R2 head failed for {clean_key}: {e}")
+            print(f"⚠️  R2 head failed for {clean} of {proj.job_id}: {type(e).__name__}: {e}")
             return None
-    return size
+    return hit
+
+
+async def _clean_size(user_id, proj, clean):
+    """Size of ``clean`` in R2 (see ``_clean_located``); None when it cannot be had."""
+    hit = await _clean_located(user_id, proj, clean)
+    return hit[1] if hit else None
 
 
 async def unmark_user_library(user_id, job_id=None) -> int:
@@ -155,11 +187,10 @@ async def unmark_user_library(user_id, job_id=None) -> int:
             continue
         applied = []
         for index, wm_name, clean in changes:
-            size = await _clean_size(user_id, proj, clean)
-            if size is None:
+            hit = await _clean_located(user_id, proj, clean)
+            if hit is None:
                 continue
-            applied.append((index, wm_name, clean,
-                            storage.job_key(user_id, proj.job_id, clean), size))
+            applied.append((index, wm_name, clean, hit[0], hit[1]))
         if not applied:
             continue
         # The pristine original of an edited clip is a free clip's served file
@@ -233,26 +264,37 @@ def _clip_filename(job_id, url):
 
 def _snapshot_dependencies(job_id, metadata_name, snapshot):
     base_name = _archive_filename(metadata_name, ("_metadata.json",)).removesuffix("_metadata.json")
-    rows, dependency_names = [], {}
+    rows, dependency_names, served_names = [], {}, set()
     suffixes = (".mp4", ".png", ".m4a", ".json")
     for index, clip in enumerate(snapshot["shorts"]):
         if not clip.get("video_url") or (clip.get("quality") or {}).get("valid") is False:
             continue
         filename = _clip_filename(job_id, clip["video_url"])
         rows.append((index, filename, _clip_title(clip)))
-        dependency_names[filename] = None
+        served_names.add(filename)
+        before = clip.get("pro_before") or {}
+        prior_refs = [r for r in (before.get("base"), before.get("served")) if r]
+        # A free clip's clean pictures (canonical, twin, chain) are not the
+        # owner's to fetch yet: they go to the private directory (E-02). A
+        # marked copy is public like any served file.
+        hidden = PRIVATE if any(watermarked.is_marked(n) for n in (filename, *prior_refs)
+                                    if isinstance(n, str)) else None
+
+        def add(name):
+            _add_dependency(dependency_names, name,
+                            None if watermarked.is_marked(name) else hidden)
+
+        dependency_names.setdefault(filename, None)
         canonical = _canonical_name(base_name, index)
         if canonical:
-            dependency_names[_archive_filename(canonical, suffixes)] = None
+            add(_archive_filename(canonical, suffixes))
         for twin in _twins_to_archive(filename, base_name, index):
-            dependency_names[_archive_filename(twin, suffixes)] = None
-        before = clip.get("pro_before") or {}
-        for reference in (before.get("base"), before.get("served")):
-            if reference:
-                prior = _archive_filename(reference, (".mp4",))
-                dependency_names[prior] = None
-                for twin in _twins_to_archive(prior, base_name, index):
-                    dependency_names[_archive_filename(twin, suffixes)] = None
+            add(_archive_filename(twin, suffixes))
+        for reference in prior_refs:
+            prior = _archive_filename(reference, (".mp4",))
+            add(prior)
+            for twin in _twins_to_archive(prior, base_name, index):
+                add(_archive_filename(twin, suffixes))
 
         # Editor assets can outlive the local output directory. A saved cut
         # still needs its original videos, music and card image after restore.
@@ -269,9 +311,29 @@ def _snapshot_dependencies(job_id, metadata_name, snapshot):
         for kind, ident, extension in references:
             if not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
                 raise ValueError("The project snapshot contains an invalid editor asset ID.")
-            dependency_names[f"{kind}_asset_{ident}.{extension}"] = None
-            dependency_names[f"{kind}_asset_{ident}.json"] = None
+            dependency_names.setdefault(f"{kind}_asset_{ident}.{extension}", None)
+            dependency_names.setdefault(f"{kind}_asset_{ident}.json", None)
+    # A file some clip serves is the owner's anyway, and its UserVideo row
+    # needs the flat key (media_redirect).
+    for name in served_names:
+        dependency_names[name] = None
     return rows, dependency_names
+
+
+# Value of a ``_snapshot_dependencies`` entry archived in the private directory.
+PRIVATE = "private"
+
+
+def _add_dependency(names, name, visibility):
+    """Record ``name``; private wins when two clips disagree."""
+    if names.get(name) != PRIVATE:
+        names[name] = visibility
+
+
+def _dependency_key(user_id, job_id, name, visibility):
+    if visibility == PRIVATE:
+        return storage.private_job_key(user_id, job_id, name)
+    return storage.job_key(user_id, job_id, name)
 
 
 def _ensure_archive_object(directory, name, key):
@@ -384,8 +446,8 @@ async def _archive_snapshot(user_id, job_id, output_dir, metadata_name, metadata
     if not rows:
         return
     uploaded_sizes = {}
-    for name in dependencies:
-        key = storage.job_key(user_id, job_id, name)
+    for name, visibility in dependencies.items():
+        key = _dependency_key(user_id, job_id, name, visibility)
         uploaded_sizes[name] = await asyncio.to_thread(
             _ensure_archive_object, output_dir, name, key)
     metadata_key = storage.job_key(
@@ -522,6 +584,8 @@ async def save_project_state(job_id: str, request: Request):
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
     clips_in = body.get("clips") or []
+    if not isinstance(clips_in, list) or not all(isinstance(c, dict) for c in clips_in):
+        raise HTTPException(status_code=400, detail="clips must be a list of objects")
     async with database.session() as s:
         async with s.begin():
             proj = (await s.execute(
@@ -530,11 +594,11 @@ async def save_project_state(job_id: str, request: Request):
             if proj is None or str(proj.user_id) != str(user.id):
                 raise HTTPException(status_code=404, detail="Project not found")
             state = dict(proj.state or {"v": 1, "clips": []})
-            clips_state = [dict(c) for c in state.get("clips", [])]
+            clips_state = [dict(c) for c in state.get("clips", []) if isinstance(c, dict)]
             by_index = {c.get("index"): c for c in clips_state}
             for c in clips_in:
                 idx = c.get("index")
-                if not isinstance(idx, int):
+                if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < 10000:
                     continue
                 entry = by_index.get(idx)
                 if entry is None:
@@ -747,7 +811,7 @@ async def warn_free_expiring():
             print(f"⚠️  Could not record expiry warning for {user_id}: {e}")
             continue
         try:
-            await send_clips_expiring_email(user.email, len(vids))
+            await send_clips_expiring_email(user.email, len(vids), user_id=user_id)
             print(f"⏳ Expiry warning sent: {len(vids)} clip(s), user {user_id}")
         except Exception as e:
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")

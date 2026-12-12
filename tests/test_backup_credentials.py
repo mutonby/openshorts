@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -10,8 +11,12 @@ SCRIPT = Path(__file__).resolve().parents[1] / "ops" / "pg_backup.sh"
 
 
 def test_legacy_backup_uri_moves_password_out_of_the_command_and_dry_run_files(tmp_path):
+    # A shebang cannot hold a path with spaces: a tiny sh wrapper runs this
+    # interpreter (quoted) on the fixture script instead.
     dump = tmp_path / "pg_dump"
-    dump.write_text(f"#!{sys.executable}\n" + """
+    fixture = tmp_path / "pg_dump_fixture.py"
+    dump.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " + shlex.quote(str(fixture)) + ' "$@"\n')
+    fixture.write_text("""
 import json, os, stat, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit

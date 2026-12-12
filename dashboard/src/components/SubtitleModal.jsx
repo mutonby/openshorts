@@ -11,6 +11,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { captionStyleOptions, captionStylePayload } from '../lib/captionStyle';
 import { editCaptionText } from '../lib/captionLines';
 import { captionLuminance } from '../remotion/lib/captions';
+import { plainError } from '../lib/errors';
 
 const FONT_OPTIONS = [
     { value: 'Anton', label: 'Anton' },
@@ -299,7 +300,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
             setCaptionLanguage(original ? null : data.language);
         } catch (error) {
             if (!controller.signal.aborted) {
-                setTranslationError(error.detail || error.message || 'Could not translate these captions.');
+                setTranslationError(plainError(error, 'Could not translate these captions.'));
             }
         } finally {
             if (!controller.signal.aborted) setTranslationBusy(false);

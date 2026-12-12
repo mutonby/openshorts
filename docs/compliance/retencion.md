@@ -87,8 +87,8 @@ vídeo se copia al directorio del trabajo y sigue el plazo de ese directorio.
   depende del demonio de Docker del host.
 - **Programar `ops/pg_backup.sh`** en el host de la base de datos y hacer **una
   restauración de prueba**.
-- **Retención en OpenPanel**: confirmar en la instancia
-  (`openpanel.fotoexamen.com`) que los perfiles caducan a 13 meses y los eventos
+- **Retención en OpenPanel**: confirmar en la instancia configurada en
+  `OPENPANEL_API_URL` que los perfiles caducan a 13 meses y los eventos
   a 25, y borrar el perfil por `profileId` cuando llega el evento
   `AccountDeleted`.
 - **Purga de cuentas gratuitas inactivas** (p. ej. 24 meses sin acceso, con

@@ -54,6 +54,15 @@ def cloud(tmp_path, monkeypatch):
             monkeypatch.setattr(route.app, "all_directories", [str(out)])
     monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
     monkeypatch.setattr(app_module, "_media_secret", lambda: SECRET)
+    # A media token works only while its account is active (E-13): no
+    # database here, so every account is; banned ones are tested apart.
+    import cloud.auth as _cloud_auth
+    banned = set()
+
+    async def account_active(uid):
+        return str(uid) not in banned
+    monkeypatch.setattr(_cloud_auth, "media_token_account_active", account_active)
+    app_module._test_banned_accounts = banned
 
     async def fake_user(request):
         auth = request.headers.get("authorization", "")
@@ -103,6 +112,12 @@ class TestCloudMedia:
         token = media_auth.mint_user_token(OWNER, SECRET)
         resp = _get(CLIP, cookies={media_auth.MEDIA_COOKIE_NAME: token})
         assert resp.status_code == 200
+
+    def test_a_banned_accounts_token_stops_working(self, cloud):
+        token = media_auth.mint_user_token(OWNER, SECRET)
+        app_module._test_banned_accounts.add(OWNER)
+        assert _get(CLIP, cookies={media_auth.MEDIA_COOKIE_NAME: token}).status_code != 200
+        assert _get(f"{CLIP}?mt={token}").status_code != 200
 
     def test_stale_query_token_falls_back_to_the_cookie(self, cloud):
         stale = media_auth.mint_user_token(OWNER, "another-secret")

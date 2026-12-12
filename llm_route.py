@@ -53,6 +53,7 @@ import contextlib
 import datetime as _dt
 import fcntl
 import json
+import math
 import os
 import time
 from typing import Callable, Iterable, List, Optional, Tuple, Type
@@ -512,10 +513,14 @@ def record_job(stage: str, costs: Iterable[dict]) -> str:
 
 # ---------------------------------------------------------------------- call
 class XaiError(Exception):
-    def __init__(self, reason: str, detail: str = ""):
+    """``cost``: what xAI billed for the call when it answered (HTTP 200) but
+    the answer could not be used; such a call still counts against the budget."""
+
+    def __init__(self, reason: str, detail: str = "", cost: Optional[dict] = None):
         super().__init__(f"{reason}: {detail}")
         self.reason = reason
         self.detail = detail
+        self.cost = cost
 
 
 def _client(**kwargs) -> httpx.Client:
@@ -552,7 +557,19 @@ def _cost(model: str, usage: dict, latency: float) -> dict:
     output_cost = (output + reasoning) * p_out / 1_000_000
     ticks = usage.get("cost_in_usd_ticks")
     billed = ticks is not None
-    total = float(ticks) * USD_PER_TICK if billed else input_cost + output_cost
+    total = input_cost + output_cost
+    if billed:
+        try:
+            total = float(ticks) * USD_PER_TICK
+        except (TypeError, ValueError):
+            total = float("nan")
+        if not math.isfinite(total) or total < 0:
+            print(f"⚠️ [llm_route] xAI billed cost unreadable ({str(ticks)[:40]!r}); "
+                  "using the price-list estimate")
+            billed = False
+            total = input_cost + output_cost
+    if not math.isfinite(total) or total < 0:
+        raise ValueError("unusable xAI token counts")
     return {
         "input_tokens": prompt,
         "cached_tokens": cached,
@@ -611,25 +628,39 @@ def xai_generate(prompt: str, schema: Optional[Type] = None, *, stage: str = "te
         raise XaiError(_classify_http(resp.status_code, resp.text), f"HTTP {resp.status_code}: {resp.text[:200]}")
     try:
         data = resp.json()
+    except Exception as e:
+        raise XaiError("invalid_body", type(e).__name__)
+    # xAI bills every 200, usable or not: price it before anything can refuse
+    # the answer, so a refused one still reaches the ledger (budget guard).
+    cost = None
+    try:
+        usage = data.get("usage") if isinstance(data, dict) else None
+        cost = _cost(model, usage if isinstance(usage, dict) else {}, latency)
+    except Exception as e:
+        print(f"⚠️ [llm_route] xAI {stage} usage unreadable ({type(e).__name__}: {e}); "
+              "priced at 0 for the ledger")
+    try:
         choice = (data.get("choices") or [{}])[0]
         text = (choice.get("message") or {}).get("content") or ""
     except Exception as e:
-        raise XaiError("invalid_body", type(e).__name__)
+        raise XaiError("invalid_body", type(e).__name__, cost)
     if choice.get("finish_reason") == "length":
-        raise XaiError("truncated", "finish_reason=length")
+        raise XaiError("truncated", "finish_reason=length", cost)
     import gemini_worker  # local: keeps this module importable without the google SDK
     try:
         parsed = gemini_worker._parse_json_response_text(text)
     except Exception as e:
-        raise XaiError("invalid_json", str(e)[:200])
+        raise XaiError("invalid_json", str(e)[:200], cost)
     if not isinstance(parsed, dict):
-        raise XaiError("invalid_json", "not a JSON object")
+        raise XaiError("invalid_json", "not a JSON object", cost)
     if schema is not None:
         try:
             parsed = schema.model_validate(parsed).model_dump()
         except Exception as e:
-            raise XaiError("schema", str(e)[:200])
-    return parsed, _cost(model, data.get("usage") or {}, latency)
+            raise XaiError("schema", str(e)[:200], cost)
+    if cost is None:
+        raise XaiError("invalid_body", "usage unreadable")
+    return parsed, cost
 
 
 def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[], Tuple[dict, Optional[dict]]],
@@ -643,6 +674,7 @@ def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[
         return gemini_call()
     ok, why = allowed(stage, refresh=refresh)
     fallback = None
+    failed_cost = None
     if ok:
         try:
             parsed, cost = xai_generate(prompt, schema, stage=stage)
@@ -650,6 +682,10 @@ def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[
             return parsed, cost
         except XaiError as e:
             fallback = e.reason
+            if e.cost:
+                # Billed but unusable: it counts against the xAI budgets.
+                failed_cost = e.cost
+                _record_xai(stage, e.cost)
             _trip_breaker(e.reason, e.detail)
             print(f"   ↩️ xAI {stage} call failed ({e.reason}: {e.detail[:150]}); "
                   "answering it with Gemini.")
@@ -665,6 +701,8 @@ def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[
     cost.setdefault("provider", "gemini")
     if fallback:
         cost["fallback_reason"] = fallback
+        if failed_cost:
+            cost["xai_failed"] = failed_cost
     else:
         cost["gated_reason"] = why
     return parsed, cost
@@ -713,6 +751,18 @@ def summarize(costs: Iterable[dict]) -> dict:
         rec["total_cost"] += float(c.get("total_cost") or 0)
         if c.get("model") and c["model"] not in rec["models"]:
             rec["models"].append(c["model"])
+        failed = c.get("xai_failed")
+        if isinstance(failed, dict):
+            # xAI billed a call whose answer was refused before Gemini answered it.
+            x = out.setdefault("xai", {"calls": 0, "input_tokens": 0, "cached_tokens": 0,
+                                       "output_tokens": 0, "total_cost": 0.0, "models": []})
+            x["calls"] += 1
+            for k in ("input_tokens", "cached_tokens", "output_tokens"):
+                x[k] += int(failed.get(k) or 0)
+            x["total_cost"] += float(failed.get("total_cost") or 0)
+            x["failed_calls"] = int(x.get("failed_calls") or 0) + 1
+            if failed.get("model") and failed["model"] not in x["models"]:
+                x["models"].append(failed["model"])
         why = c.get("fallback_reason") or c.get("gated_reason")
         if why:
             fallbacks[why] = fallbacks.get(why, 0) + 1

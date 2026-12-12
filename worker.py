@@ -596,8 +596,10 @@ def run_job(job_id, claim):
             _call("POST", f"/internal/worker/jobs/{job_id}/done", claim, tries=1,
                   json={"returncode": -15,
                         "stopping": isinstance(e, Stopping) or _stop.is_set()})
-        except Exception:
-            pass
+        except Exception as report_error:
+            # The API takes the job back when we go quiet; still say why here.
+            log(f"{job_id}: could not report the failure to the API "
+                f"({type(report_error).__name__}: {report_error})")
     finally:
         if proc is not None and proc.poll() is None:
             # The whole group: main.py's ffmpeg and downloads would otherwise

@@ -215,7 +215,8 @@ def detect_faces(video_path, window_start=0.0, window_end=None, samples=SAMPLES)
     try:
         import cv2
         from frame_sampler import read_at
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ Hook placement: face check unavailable ({type(e).__name__}: {e}); keeping the default spot")
         return None
     cap = cv2.VideoCapture(video_path)
     try:

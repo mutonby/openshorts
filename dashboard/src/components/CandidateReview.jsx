@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Loader2, Play } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
 import HighlightTimeline from './HighlightTimeline';
 import ReviewMomentSearch from './ReviewMomentSearch';
 import CandidateBoundsEditor from './CandidateBoundsEditor';
@@ -114,7 +115,8 @@ export default function CandidateReview({ jobId, results, onApprove, onReviewCha
         try {
             await addDraft({ kind: point.kind, time: point.time }, 'marker');
         } catch (error) {
-            setMarkerError(error.detail || 'Could not add this marker to the review.');
+            console.error('Adding a review marker failed', error);
+            setMarkerError(plainError(error, 'Could not add this marker to the review.'));
         }
     };
 
@@ -156,7 +158,8 @@ export default function CandidateReview({ jobId, results, onApprove, onReviewCha
         let cancelled = false;
         apiJson(`/api/source-url/${jobId}`).then(({ url }) => {
             if (!cancelled) setSourceUrl(getApiUrl(url));
-        }).catch(() => {
+        }).catch((error) => {
+            if (!cancelled) console.error('Loading the review source preview failed', error);
             if (!cancelled) setSourceError('The retained source preview could not be loaded.');
         });
         return () => { cancelled = true; };
@@ -171,7 +174,8 @@ export default function CandidateReview({ jobId, results, onApprove, onReviewCha
                 .map(candidate => [candidate.id, candidate.revision ?? 0]));
             await onApprove(selected, revisions);
         } catch (error) {
-            setSubmitError(error.message || 'Could not queue these clips.');
+            console.error('Queueing the approved clips failed', error);
+            setSubmitError(plainError(error, 'Could not queue these clips.'));
         } finally {
             setWorking(false);
         }

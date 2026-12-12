@@ -4,6 +4,7 @@ import { apiJson } from '../lib/api';
 import LocalAutomationForm from './LocalAutomationForm';
 import GeneratedAutomationPanel from './GeneratedAutomationPanel';
 import Modal from './ui/Modal';
+import { plainError } from '../lib/errors';
 
 const AUTOMATION = '/api/local/automation';
 const EMPTY = { workflows: [], runs: [], queue: [], templates: [] };
@@ -103,7 +104,7 @@ export default function SelfHostedAutomationTab({ canPublish, publishProfile, on
             if (refreshAfter) await refresh();
             return response || true;
         } catch (failure) {
-            setError(failure.detail || failure.message || 'Could not update this workflow.');
+            setError(plainError(failure, 'Could not update this workflow.'));
             return null;
         } finally {
             setBusy('');

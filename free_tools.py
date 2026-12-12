@@ -30,6 +30,8 @@ popular video is fetched once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import json
 import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import os
@@ -105,8 +107,41 @@ def client_ip(request: Request) -> str:
     return (request.client.host if request.client else "") or "unknown"
 
 
+def limit_key(ip: str) -> str:
+    """The rate-limit bucket of an address: an IPv6 client counts by its /64
+    (one subscriber's whole prefix), or rotating addresses inside it would
+    each get a fresh window and spend the global cap alone."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if address.version == 6:
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+
+def _refuse_cross_site(request: Request):
+    """Self-host: the tools run with the owner's own accounts and keys, so a
+    page of another site must not make the server run them (CORS would only
+    hide the answer). Clients without browser headers (curl, scripts) and the
+    owner's own dashboard pass."""
+    if os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes"):
+        return
+    import local_origin
+    origin = request.headers.get("origin", "")
+    if request.headers.get("sec-fetch-site", "") == "cross-site" or (
+            origin and not local_origin.origin_allowed(origin, request.headers.get("host", ""),
+                                                       request.headers.get("x-forwarded-host", ""))):
+        raise HTTPException(status_code=403, detail={
+            "code": "cross_site",
+            "message": "This tool only answers this server's own pages."})
+
+
 def _enforce(tool: str, request: Request):
-    reason = _limiter.check(tool, client_ip(request))
+    _refuse_cross_site(request)
+    reason = _limiter.check(tool, limit_key(client_ip(request)))
     if reason == "ip":
         raise HTTPException(status_code=429, detail={
             "code": "rate_limited",
@@ -173,6 +208,9 @@ class TranscriptError(Exception):
     def __init__(self, code: str, message: str, status: int):
         super().__init__(message)
         self.code, self.message, self.status = code, message, status
+        # A verdict about the video itself is cached for the day; False for
+        # one that a single route gave (it may be that route degraded).
+        self.cacheable = True
 
 
 _UNAVAILABLE = re.compile(
@@ -233,22 +271,36 @@ class _QuietLogger:
     def error(self, msg): pass
 
 
+def _cookie_attempt_ok(session) -> bool:
+    """Whether this route may also try the account cookies: an account is
+    configured and still has budget for this video (not cooling down, not
+    every account resting). Every cookie extraction goes through the
+    account's ``yt_account.Session`` and its ``request()``."""
+    import yt_account
+    return bool(session is not None and session.path and not session.spent
+                and yt_account.all_resting() <= 0)
+
+
 def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
     """Blocking: resolve the caption track and download it. Raises
     TranscriptError with a user-facing message."""
     import yt_dlp
+    import ssrf_guard
+    import yt_account
 
     url = f"https://www.youtube.com/watch?v={video_id}"
-    cookies_env = os.environ.get("YOUTUBE_COOKIES")
-    ck_path = None
+    session = yt_account.Session() if yt_account.accounts() else None
     errors = []
+    # Routes that answered with a duration but no formats and no captions:
+    # either a video without captions (a finished live stream) or a degraded
+    # route (CLAUDE.md "Free tools"). The other routes are asked before the
+    # answer counts, and one route alone is never cached.
+    empty_answers = 0
     try:
-        if cookies_env:
-            fd, ck_path = tempfile.mkstemp(prefix="tool_ck_", suffix=".txt")
-            with os.fdopen(fd, "w") as f:
-                f.write(cookies_env)
         for proxy in transcript_routes():
-            for use_cookies in ([False, True] if ck_path else [False]):
+            for use_cookies in (False, True):
+                if use_cookies and not _cookie_attempt_ok(session):
+                    continue
                 opts = {"skip_download": True, "quiet": True, "no_warnings": True,
                         "noplaylist": True, "logger": _QuietLogger(),
                         "socket_timeout": 15,
@@ -260,10 +312,20 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                 if proxy:
                     opts["proxy"] = proxy
                 if use_cookies:
-                    opts["cookiefile"] = ck_path
+                    opts["cookiefile"] = session.path
                 try:
-                    with yt_dlp.YoutubeDL(opts) as ydl:
+                    with contextlib.ExitStack() as stack:
+                        if use_cookies:
+                            stack.enter_context(session.request())
+                        # Caption URLs come out of YouTube's answer: every
+                        # connection is checked at resolve time.
+                        stack.enter_context(ssrf_guard.guarded())
+                        ydl = stack.enter_context(yt_dlp.YoutubeDL(opts))
                         info = ydl.extract_info(url, download=False)
+                        if not isinstance(info, dict):
+                            raise ValueError("yt-dlp returned no video information")
+                        if use_cookies:
+                            session.ok()
                         kind, key, languages = choose_track(info, lang)
                         meta = {
                             "video_id": video_id,
@@ -282,6 +344,12 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                             # not the video: try the next attempt.
                             errors.append("empty player response")
                             continue
+                        if not kind and not info.get("formats"):
+                            # Zero formats and zero captions: degraded or a
+                            # finished stream; let the other routes answer.
+                            empty_answers += 1
+                            errors.append("no formats and no captions")
+                            continue
                         if not kind:
                             raise TranscriptError(
                                 "no_captions",
@@ -289,7 +357,8 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                                 404)
                         pool = (info.get("subtitles") if kind == "manual"
                                 else info.get("automatic_captions")) or {}
-                        fmt = next((f for f in pool.get(key, []) if f.get("ext") == "json3"), None)
+                        fmt = next((f for f in pool.get(key, []) if isinstance(f, dict)
+                                    and f.get("ext") == "json3" and f.get("url")), None)
                         if not fmt:
                             raise TranscriptError(
                                 "no_captions",
@@ -307,21 +376,30 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                 except Exception as e:  # noqa: BLE001 — classified below
                     msg = str(e)
                     errors.append(msg[:300])
+                    if use_cookies and yt_account.is_rate_limit(msg):
+                        session.limited()
                     if _UNAVAILABLE.search(msg) and not re.search(r"not a bot", msg, re.I):
                         raise TranscriptError(
                             "unavailable",
                             "YouTube says this video is private, removed, age-restricted or not "
                             "available, so its captions cannot be read.", 422)
+        if empty_answers:
+            error = TranscriptError(
+                "no_captions",
+                "This video has no captions on YouTube, not even automatic ones.", 404)
+            # One route's empty answer may be that route degraded: cached only
+            # when two answers agree.
+            error.cacheable = empty_answers >= 2
+            raise error
+        print(f"[free_tools] transcript {video_id}: every route failed: "
+              f"{'; '.join(errors[-3:])[:600]}")
         raise TranscriptError(
             "youtube_blocked",
             "YouTube is not answering our servers right now. Try again in a minute, or open "
             "the video on YouTube and use \"Show transcript\" under the description.", 503)
     finally:
-        if ck_path:
-            try:
-                os.remove(ck_path)
-            except OSError:
-                pass
+        if session is not None:
+            session.close()
 
 
 def _fetch_with_slot(video_id, lang):
@@ -356,7 +434,7 @@ async def youtube_transcript(request: Request, url: str = "", lang: str = ""):
         raise HTTPException(status_code=504, detail={
             "code": "timeout", "message": "YouTube took too long to answer. Try again."})
     except TranscriptError as e:
-        if e.code in ("no_captions", "unavailable"):
+        if e.code in ("no_captions", "unavailable") and e.cacheable:
             # Cache the verdict about the video itself (not a blocked route):
             # it will not change within the day, and a retry loop on it would
             # spend the static pool for nothing.
@@ -747,8 +825,10 @@ def _gemini_key():
         key = managed_keys.gemini_key()
         if key:
             return key
-    except Exception:
-        pass
+    except ImportError:
+        pass                    # self-host: no Cloud package, the environment key
+    except Exception as e:  # noqa: BLE001 - fall back to the environment key, logged
+        print(f"⚠️ [free_tools] managed Gemini key unavailable ({type(e).__name__}); using GEMINI_API_KEY.")
     return os.environ.get("GEMINI_API_KEY", "").strip() or None
 
 

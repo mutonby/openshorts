@@ -28,9 +28,13 @@ function Asset({ kind, label, hint, accept, value, files, onPick, onUploaded, te
             const body = new FormData();
             body.append('file', file);
             const record = await apiJson(`/api/local/clip-campaigns/files/${kind}${testFile ? '?test=true' : ''}`, { method: 'POST', body });
+            // The box speaks of the *next* file only: the sponsor's real file
+            // uploaded after a test one must not be stored as a test file too.
+            setTestFile(false);
             await onUploaded();
             onPick(record.id);
         } catch (e) {
+            console.error(`Campaign ${kind} upload failed`, e);
             setError(e.detail || 'This file could not be added.');
         } finally { setBusy(false); }
     };
@@ -74,7 +78,7 @@ function Asset({ kind, label, hint, accept, value, files, onPick, onUploaded, te
                     {chosen && kind === 'ending' && (
                         <div className="flex items-center gap-3">
                             <video src={FILE_URL(chosen.id)} className="max-h-28 rounded" controls preload="metadata" />
-                            <p className="text-xs text-muted">{chosen.duration.toFixed(1)}s · {chosen.width}×{chosen.height}{chosen.audio ? '' : ' · no sound'}</p>
+                            <p className="text-xs text-muted">{Number.isFinite(Number(chosen.duration)) ? `${Number(chosen.duration).toFixed(1)}s · ` : ''}{chosen.width}×{chosen.height}{chosen.audio ? '' : ' · no sound'}</p>
                         </div>
                     )}
                     {children}
@@ -90,12 +94,15 @@ export default function CampaignEditor({ campaign, library, onClose, onSaved, on
     const [name, setName] = useState(campaign.name || '');
     const [settings, setSettings] = useState(() => ({ ...BLANK, ...(campaign.settings || {}) }));
     const [texts, setTexts] = useState(() => ({
-        required_text: settings.required_text.join('\n'), hashtags: settings.hashtags.join(' '), manual_checks: settings.manual_checks.join('\n'),
+        required_text: (Array.isArray(settings.required_text) ? settings.required_text : []).join('\n'),
+        hashtags: (Array.isArray(settings.hashtags) ? settings.hashtags : []).join(' '),
+        manual_checks: (Array.isArray(settings.manual_checks) ? settings.manual_checks : []).join('\n'),
     }));
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const set = (change) => setSettings((current) => ({ ...current, ...change }));
-    // undefined = the campaign has none, null = wanted but no file yet.
+    // onPick(undefined) = the campaign has none (stored as null); onPick(null)
+    // = wanted but no file yet (stored as { asset_id: null }).
     const pick = (kind) => (id) => setSettings((current) => ({ ...current, [kind]: id === undefined ? null : { ...(current[kind] || {}), asset_id: id } }));
     const number = (value) => (value === '' ? null : Number(value));
 
@@ -111,6 +118,7 @@ export default function CampaignEditor({ campaign, library, onClose, onSaved, on
                 method: saved ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body,
             }));
         } catch (e) {
+            console.error('Campaign save failed', e);
             setError(e.detail || 'The campaign could not be saved.');
             setBusy(false);
         }
@@ -121,7 +129,10 @@ export default function CampaignEditor({ campaign, library, onClose, onSaved, on
         try {
             await apiJson(`/api/local/clip-campaigns/${saved.id}`, { method: 'DELETE' });
             onSaved(null);
-        } catch (e) { setError(e.detail || 'The campaign could not be deleted.'); }
+        } catch (e) {
+            console.error('Campaign delete failed', e);
+            setError(e.detail || 'The campaign could not be deleted.');
+        }
     };
 
     return (

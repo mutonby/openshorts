@@ -5,7 +5,16 @@ users/<user_id>/<job_id>/source/<random>.<ext> (cloud/source_archive.py), kept
 out of project restores. Presigned URLs give private,
 time-limited view/download links. Delete-by-prefix wipes a user's whole library
 when their subscription's grace period ends.
+
+With ``R2_PUBLIC_BASE`` the whole bucket is readable on the custom domain by
+key, so a flat key is only for a file its owner is already served (the
+``UserVideo`` rows). The clean pictures behind a free clip's ``wm_`` copy
+(canonical, clean twin, its recipe) go one level down, in a per-job directory
+whose name is an HMAC of the job (``private_job_key``): the server can always
+rebuild it, a user who knows their own uid, job id and file names cannot.
 """
+import hashlib
+import hmac
 from urllib.parse import quote
 
 import boto3
@@ -36,6 +45,33 @@ def user_prefix(user_id) -> str:
 
 def job_key(user_id, job_id, filename) -> str:
     return f"users/{user_id}/{job_id}/{filename}"
+
+
+PRIVATE_DIR_PREFIX = "private-"
+
+
+def _private_dir(user_id, job_id) -> str:
+    secret = settings.jwt_secret
+    if not secret:
+        # Without a secret the name would be guessable, which is the whole
+        # point of it. cloud.config.validate_required refuses to boot a cloud
+        # instance without JWT_SECRET, so this is a misconfiguration.
+        raise RuntimeError("JWT_SECRET is not set: cannot name a private storage directory")
+    digest = hmac.new(secret.encode(), f"r2-private-dir:{user_id}:{job_id}".encode(),
+                      hashlib.sha256).hexdigest()[:32]
+    return PRIVATE_DIR_PREFIX + digest
+
+
+def private_job_key(user_id, job_id, filename) -> str:
+    """Key of a job file that must not be readable on the public domain by a
+    key its owner can work out (a free clip's clean pictures)."""
+    return f"users/{user_id}/{job_id}/{_private_dir(user_id, job_id)}/{filename}"
+
+
+def is_private_key(key) -> bool:
+    """``users/<uid>/<job>/private-<hmac>/<name>``: the shape private_job_key writes."""
+    parts = str(key or "").split("/")
+    return len(parts) == 5 and parts[0] == "users" and parts[3].startswith(PRIVATE_DIR_PREFIX)
 
 
 def upload_file(local_path, key, content_type="video/mp4"):
@@ -149,6 +185,11 @@ def presigned_get(key, expires=3600, download_name=None, *, use_public_base=True
     cannot reliably fetch (see settings.r2_public_base). The custom domain has no
     equivalent of ResponseContentDisposition, so a download keeps the object's
     own name, which is already the clip filename.
+
+    A plain custom-domain URL never expires: callers that promise an expiry or
+    guard the object behind an owner check (the paid source archive) pass
+    ``use_public_base=False``. Keys from ``private_job_key`` are handed out
+    only once they are the owner's served file (after an upgrade).
     """
     base = settings.r2_public_base if use_public_base else None
     if base:

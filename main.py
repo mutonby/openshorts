@@ -781,15 +781,49 @@ RANGED_FETCH_WINDOW_SECONDS = 60.0
 RANGED_FETCH_GRACE_SECONDS = 90.0
 
 
+_GUARD_BLIND_WARNED = False
+
+
+def _own_ffmpeg_portable(marker):
+    """``_own_ffmpeg`` where there is no ``/proc`` (macOS, Windows): through
+    psutil. Without psutil the guard cannot see ffmpeg: said once, loudly."""
+    global _GUARD_BLIND_WARNED
+    try:
+        import psutil
+    except ImportError:
+        if not _GUARD_BLIND_WARNED:
+            _GUARD_BLIND_WARNED = True
+            print("⚠️ Ranged fetch guard: no /proc and no psutil on this system, so a slow or "
+                  "overlong ranged fetch cannot be stopped. Install psutil to enforce "
+                  "RANGED_FETCH_MAX_SECONDS / RANGED_FETCH_MIN_KBPS.", flush=True)
+        return []
+    found = []
+    try:
+        children = psutil.Process(os.getpid()).children(recursive=True)
+    except psutil.Error as e:
+        print(f"⚠️ Ranged fetch guard: could not list this process's children ({type(e).__name__}: {e})")
+        return found
+    for child in children:
+        try:
+            argv = child.cmdline()
+        except psutil.Error:
+            continue                     # gone, or not ours to read
+        if (argv and os.path.basename(argv[0]).lower().startswith("ffmpeg")
+                and any(marker in a for a in argv)):
+            found.append(child.pid)
+    return found
+
+
 def _own_ffmpeg(marker):
     """Pids of this process's ffmpeg children whose command line holds
-    ``marker`` (the job's directory). Linux only: [] anywhere else."""
+    ``marker`` (the job's directory). Read from ``/proc`` on Linux, through
+    psutil elsewhere (``_own_ffmpeg_portable``)."""
     found = []
     me = os.getpid()
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return found
+        return _own_ffmpeg_portable(marker)
     for name in entries:
         if not name.isdigit():
             continue
@@ -858,9 +892,13 @@ class RangedFetchGuard:
         pids = _own_ffmpeg(self.directory)
         for pid in pids:
             try:
+                # On Windows os.kill with SIGINT terminates the process: the
+                # attempt then fails like one that ignored the interrupt.
                 os.kill(pid, signal.SIGINT)
-            except OSError:
-                pass
+            except ProcessLookupError:
+                pass                     # it ended on its own meanwhile
+            except OSError as e:
+                print(f"⚠️ Ranged fetch guard could not interrupt ffmpeg {pid} ({type(e).__name__}: {e})")
         return pids
 
     def _run(self):
@@ -878,9 +916,11 @@ class RangedFetchGuard:
             if not self._done.wait(30.0):
                 for pid in _own_ffmpeg(self.directory):
                     try:
-                        os.kill(pid, signal.SIGKILL)
-                    except OSError:
+                        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except ProcessLookupError:
                         pass
+                    except OSError as e:
+                        print(f"⚠️ Ranged fetch guard could not kill ffmpeg {pid} ({type(e).__name__}: {e})")
             return
 
     def __enter__(self):
@@ -900,6 +940,39 @@ def exit_refused(err) -> bool:
     says nothing about the video and another exit may open the tunnel."""
     e = str(err or "").lower()
     return "tunnel connection failed" in e
+
+
+# What another exit IP can fix, and what it cannot (the video itself). The
+# same lists as cloud/metering.py's probe (``static_failure_warrants_paid``),
+# kept here because job processes do not import the Cloud package; a test
+# (tests/test_fix_c_downloads.py) holds the two copies equal.
+PAID_IP_HINTS = (
+    "sign in to confirm you", "not a bot", "http error 403", "http error 429",
+    "http error 407", "http error 502", "http error 503", "proxyerror",
+    "tunnel connection failed", "connection reset", "timed out", "timeout",
+    "unable to download webpage", "unable to download api page",
+    "video unavailable",
+    "remote end closed", "connection refused", "network is unreachable",
+    "name or service not known", "eof occurred",
+)
+PAID_CONTENT_HINTS = (
+    "private video", "has been removed", "members-only",
+    "join this channel", "not available on this app", "is not a valid url",
+    "unsupported url", "no video formats found", "premieres in", "will begin in",
+    "this live event", "no duration in metadata", "requested format is not available",
+    "account has been terminated", "video is age", "confirm your age", "age-restricted",
+    "available in your country", "in your country", "geo-restricted", "geoblock",
+    "blocked it in your country",
+)
+
+
+def static_failure_warrants_paid(err) -> bool:
+    """Does this failure on a free route justify the per-GB proxy? Only one
+    another IP can fix (CLAUDE.md); a removed or private video is not."""
+    e = str(err or "").lower()
+    if any(h in e for h in PAID_CONTENT_HINTS):
+        return False
+    return any(h in e for h in PAID_IP_HINTS)
 
 
 def transient_connection(err) -> bool:
@@ -1027,10 +1100,22 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
         fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
         duration = (int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) / fps) if fps else 0.0
         cap.release()
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ Could not read the source duration before cutting it ({type(e).__name__}: {e})")
         duration = 0.0
     if not start and duration and duration <= secs + (30.0 if safety else 0.001 if exact else 1.0):
         return input_video
+    # ffmpeg answers a seek past the end with an empty file (re-encode) or the
+    # last keyframe's stretch (copy), which then replaced the source: an
+    # upload was lost. The source stays as it is. Its end from ffprobe when
+    # OpenCV could not read it.
+    known_end = duration
+    if start and not known_end:
+        probed = _media_seconds(input_video)
+        known_end = probed if probed and math.isfinite(probed) else 0.0
+    if start and known_end and start >= known_end:
+        raise RuntimeError(f"The chosen start ({start / 60:.1f} min) is past the end of the source "
+                           f"({known_end / 60:.1f} min). Pick a part inside the video.")
     if safety and not duration:
         return input_video
     root, ext = os.path.splitext(input_video)
@@ -1046,14 +1131,23 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
                "-t", f"{secs:.3f}", *codec_args, "-movflags", "+faststart", tmp]
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=3600)
+            # Never replace the source with a cut that holds nothing (a seek
+            # past the end when the duration could not be read above).
+            if shutil.which("ffprobe"):
+                got = _media_seconds(tmp)
+                if not got or not math.isfinite(got) or got <= 0:
+                    raise RuntimeError(f"the cut from {start:.1f}s holds no video (past the end of the source?)")
+            elif not os.path.exists(tmp) or os.path.getsize(tmp) < 4096:
+                raise RuntimeError(f"the cut from {start:.1f}s is empty (past the end of the source?)")
             os.replace(tmp, input_video)
             shown = f"{int(math.ceil(duration / 60))}" if duration else "?"
             if start > 0 or exact:
                 try:
                     with open(range_stamp, "w") as f:
                         json.dump(_file_stamp(input_video), f)
-                except OSError:
-                    pass
+                except OSError as e:
+                    # Without the stamp a resumed job would cut the cut again.
+                    print(f"⚠️ Could not save the cut's range stamp ({type(e).__name__}: {e})")
             if start:
                 print(f"✂️ Clipping {start / 60:.1f}-{(start + secs) / 60:.1f} min of {shown}: "
                       f"the part picked in the dashboard.")
@@ -1718,6 +1812,15 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             with (yt_session.request() if (cookies and cookies_path) else contextlib.nullcontext()):
                 with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
                     info = ydl.extract_info(url, download=False, process=False)
+        if (cookies and cookies_path and isinstance(info, dict)
+                and info.get('_type') in ('url', 'url_transparent')):
+            # A link that points at another video (a YouTube /clip/ is a
+            # url_transparent to its video) needs a second extraction. It
+            # sends the account's cookies, so it takes a slot of the account
+            # like the first one, instead of running inside the download.
+            with yt_session.request():
+                with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
+                    info = ydl.process_ie_result(info, download=False)
         # The answer this attempt downloads from: a light copy's windows come
         # from the same links, through the same exit, asking nobody again.
         _extracted.update(info=info, proxy=proxy)
@@ -1793,6 +1896,11 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             with (guard or contextlib.nullcontext()), ssrf_guard.guarded_downloader(yt_dlp.YoutubeDL, dl_opts) as ydl:
                 if info.get('_type', 'video') == 'video' and info.get('formats'):
                     ydl.process_ie_result(info, download=True)
+                elif cookies and cookies_path:
+                    # Extracts again with the account's cookies: inside one of
+                    # its slots, like every cookie-bearing extraction.
+                    with yt_session.request():
+                        ydl.download([url])
                 else:
                     ydl.download([url])
         except Exception:
@@ -1928,6 +2036,18 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             account_limited = True
             attempt_log.append({"label": label, "ok": False, "bytes": 0, "paid": False,
                                 "error": "skipped: the YouTube account is cooling down"})
+            continue
+        if (proxy is not None and proxy == _proxy and last_err is not None
+                and not isinstance(last_err, (RangedDownloadCutShort, youtube_io.SourceAudioUnavailable))
+                and not static_failure_warrants_paid(last_err)):
+            # The free routes failed for a reason another IP cannot fix (a
+            # removed video, a country block): the per-GB proxy would only pay
+            # to hear the same answer. A cut-short range or a missing audio
+            # track depends on the route, so those still go on.
+            print(f"⏭️  Not trying the paid proxy ({label}): the last failure is not one another "
+                  f"IP can fix ({str(last_err)[:160]}).")
+            attempt_log.append({"label": label, "ok": False, "bytes": 0, "paid": False,
+                                "error": "skipped: a failure another IP cannot fix"})
             continue
         # A 403 on the media fetch is usually transient: the googlevideo URL is
         # bound to the IP that extracted it, and the residential proxy rotates
@@ -3075,8 +3195,13 @@ def _asr_identity():
     import transcribe_backends
     names = ("TRANSCRIBE_BACKEND", "WHISPER_MODEL", "WHISPER_DEVICE", "WHISPER_COMPUTE", "WHISPER_CPU_FALLBACK_MODEL",
              "WHISPER_CHUNK_SECONDS", "ASR_LANGUAGE_PROBE", "ASR_LANGUAGE_PROBE_MIN", "ASR_LANGUAGE_PROBE_MODEL")
-    return {"env": {name: os.environ.get(name, "") for name in names}, "default_model": DEFAULT_WHISPER_MODEL,
-            "params": WHISPER_TRANSCRIBE_PARAMS, "parakeet": transcribe_backends.PARAKEET_MODEL_ID}
+    identity = {"env": {name: os.environ.get(name, "") for name in names}, "default_model": DEFAULT_WHISPER_MODEL,
+                "params": WHISPER_TRANSCRIBE_PARAMS, "parakeet": transcribe_backends.PARAKEET_MODEL_ID}
+    # Batched decoding can segment differently. Only when set, so the
+    # transcripts already cached under the default stay valid.
+    if os.environ.get("WHISPER_BATCH_SIZE", "").strip():
+        identity["env"]["WHISPER_BATCH_SIZE"] = os.environ["WHISPER_BATCH_SIZE"].strip()
+    return identity
 
 
 def transcribe_video(video_path, slot_timeout=None):
@@ -3214,6 +3339,23 @@ def ai_usage_refusal():
     return ai_usage.BudgetExceeded
 
 
+def _stage_cache_hit(model_name, prompt, schema, checkpoint=None, cache_key=None):
+    """``(parsed, cost)`` of a stage answer kept in ai_cache, or None."""
+    import ai_cache
+    if not ai_cache.enabled():
+        return None
+    cache_key = cache_key or ai_cache.key("stage", model_name, prompt, _schema_identity(schema))
+    kept = ai_cache.get("stage", cache_key)
+    if kept is None:
+        return None
+    try:
+        checked = schema.model_validate(kept).model_dump()
+    except Exception as e:
+        print(f"⚠️ A cached stage answer no longer fits its schema ({type(e).__name__}); asking again.")
+        return None
+    return (checked if checkpoint else kept), ai_cache_cost(model_name)
+
+
 def _run_gemini_stage(client, model_name, prompt, schema, checkpoint=None):
     """One schema-enforced model call with transient-error backoff.
     Returns (parsed_dict, cost_analysis).
@@ -3222,6 +3364,11 @@ def _run_gemini_stage(client, model_name, prompt, schema, checkpoint=None):
     xAI and, if that gives no valid answer or the spending guard says no,
     answered by the Gemini code below with the same prompt and schema."""
     if not llm_backend.active() and llm_route.wants("clips"):
+        # An answer Gemini already gave to this very request (ai_cache) costs
+        # nothing: taken before paying xAI for it.
+        kept = _stage_cache_hit(model_name, prompt, schema, checkpoint)
+        if kept is not None:
+            return kept
         # The analysis budget counts the xAI request as well; a Gemini
         # fallback is charged per attempt below like any other call.
         if checkpoint:
@@ -3248,13 +3395,9 @@ def _model_stage_call(client, model_name, prompt, schema, checkpoint=None):
         # before (another job on this footage): its answer, not a new charge.
         import ai_cache
         cache_key = ai_cache.key("stage", model_name, prompt, _schema_identity(schema))
-        kept = ai_cache.get("stage", cache_key)
+        kept = _stage_cache_hit(model_name, prompt, schema, checkpoint, cache_key)
         if kept is not None:
-            try:
-                checked = schema.model_validate(kept).model_dump()
-                return (checked if checkpoint else kept), ai_cache_cost(model_name)
-            except Exception:
-                pass
+            return kept
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         if checkpoint:
@@ -3520,7 +3663,11 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         if not shortlist:
             if editorial or brief:
                 return None
-            shortlist = windows[:target]  # preserve the compatibility path for legacy callers
+            # Compatibility path for legacy callers. Not silent: these are
+            # windows in source order, not ranked ones.
+            print(f"⚠️ The scoring pass named no usable window; detailing the first "
+                  f"{min(target, len(windows))} window(s) in source order instead.")
+            shortlist = windows[:target]
         if heat and not brief:
             before = {w["id"] for w in shortlist}
             ranked = [by_id[w["id"]] for w in scored if w.get("id") in by_id] or windows
@@ -3643,6 +3790,15 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
                                             min_duration=min_secs, max_duration=max_secs)
                 if video_duration:
                     ne = min(ne, float(video_duration))
+                # The snap gives the model's own span back when it cannot
+                # repair the length band (no word end in reach, near the end of
+                # the source): the user's band still holds. Too long is cut to
+                # the maximum; too short is lengthened inside the source (later
+                # first, then earlier), and dropped when the source has no room.
+                banded = _fit_length_band(ns, ne, video_duration, min_secs, max_secs)
+                if banded is None:
+                    continue
+                ns, ne = banded
                 if ne - ns < 1.0:
                     continue
                 clip["start"], clip["end"] = ns, ne
@@ -3724,6 +3880,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, editor
         return result
     except AnalysisBudgetExceeded:
         raise
+    except ai_usage_refusal():
+        raise  # a spending limit: reported as such, never as "no usable clips"
     except gemini_worker.GeminiBlockedError as e:
         # Content-policy rejection: propagate so the job fails with the real
         # reason instead of a generic "no clips found".
@@ -3879,6 +4037,30 @@ def _watch_file(client, model_name, video_path, prompt, schema):
                 pass
 
 
+def _fit_length_band(start, end, total, min_secs, max_secs):
+    """``(start, end)`` held to the user's clip length band, or None. A span
+    over the maximum is cut to it; one under the minimum is lengthened inside
+    ``[0, total]`` (later first, then earlier). None when the source has no
+    room for the minimum (a source shorter than it gives its whole length)."""
+    start, end = float(start), float(end)
+    if end - start > max_secs + 0.5:
+        end = start + max_secs
+    if end - start < min_secs - 0.5:
+        if total:
+            total = float(total)
+            end2 = min(total, start + min_secs)
+            start2 = max(0.0, min(start, end2 - min_secs))
+            if end2 - start2 >= min_secs - 0.5 or (start2 <= 0.0 and end2 >= total):
+                print(f"   Clip {start:.1f}-{end:.1f}s was under the {min_secs:.0f}s minimum; "
+                      f"lengthened to {start2:.1f}-{end2:.1f}s.")
+                start, end = start2, end2
+        if end - start < min_secs - 0.5 and not (total and start <= 0.0 and end >= float(total)):
+            print(f"   Dropped a {end - start:.1f}s clip: under the {min_secs:.0f}s minimum "
+                  "and no room in the source to lengthen it.")
+            return None
+    return round(start, 3), round(end, 3)
+
+
 def _visual_pass(client, model_name, video_path, duration, language,
                  min_clips, max_clips, min_secs, max_secs, hint=""):
     """One vision call over one file. Returns ``(shorts, cost)``; ``shorts``
@@ -3892,12 +4074,72 @@ def _visual_pass(client, model_name, video_path, duration, language,
     if parsed is None:
         return None, None
     clean = []
-    for s in parsed.get("shorts") or []:
-        s["start"] = max(0.0, float(s.get("start", 0)))
-        s["end"] = min(float(duration), float(s.get("end", 0)))
-        if s["end"] - s["start"] >= 1.0:
-            clean.append(s)
+    shorts = parsed.get("shorts") if isinstance(parsed, dict) else None
+    for s in shorts if isinstance(shorts, list) else []:
+        if not isinstance(s, dict):
+            continue
+        # The model's numbers, checked like the transcript path's: not finite,
+        # reversed or past the end is dropped (NaN once became the whole
+        # stretch), and the clip is held to the user's length band.
+        try:
+            start, end = float(s.get("start")), float(s.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start) and math.isfinite(end)) or end <= start or start >= float(duration):
+            continue
+        banded = _fit_length_band(max(0.0, start), min(float(duration), end), duration, min_secs, max_secs)
+        if banded is None or banded[1] - banded[0] < 1.0:
+            continue
+        s["start"], s["end"] = banded
+        clean.append(s)
     return clean, cost
+
+
+def _mark_render_failed(clip):
+    """A clip whose render failed, recorded so: ``quality.valid`` False is
+    what makes the API leave it out of the result (``_clips_actually_rendered``)
+    whatever a failed attempt left on disk under its name."""
+    quality = clip.get("quality") if isinstance(clip.get("quality"), dict) else {}
+    issues = [str(x) for x in quality.get("issues") or [] if isinstance(x, str)] \
+        if isinstance(quality.get("issues"), list) else []
+    if quality.get("valid") is not False:
+        issues.append("The clip could not be rendered.")
+    clip["quality"] = {**quality, "valid": False, "issues": issues}
+    return clip
+
+
+def auto_replace_failed(shorts, failed, pool, check, render):
+    """Replace each clip of ``failed`` (indexes into ``shorts``) that could not
+    be rendered with the next moment of ``pool`` (the job's reserve) that
+    holds up, rendered with ``render(i, clip)``. A replacement that fails too
+    leaves the original record in place, still failed, so the job reports the
+    clip as missing instead of naming a moment whose file is not on disk (or
+    is the failed original's). Returns the indexes replaced."""
+    import regenerate
+
+    replaced = []
+    for i in failed:
+        candidate, _refused = regenerate.next_candidate(pool, check, candidate_review.holds)
+        if candidate is None:
+            print(f"   ℹ️ No other moment held up to replace clip {i+1}.")
+            break
+        original = shorts[i]
+        candidate["replaced"] = regenerate.replaced(original, "render_failed")
+        print(f"   🔁 Clip {i+1} could not be rendered: replacing it with the next moment.")
+        shorts[i] = candidate
+        try:
+            ok = render(i, shorts[i])
+            if not ok:
+                print(f"   ❌ The replacement for clip {i+1} failed too.")
+        except Exception as e:
+            ok = False
+            print(f"   ❌ The replacement for clip {i+1} failed too: {type(e).__name__}: {e}")
+        if ok:
+            replaced.append(i)
+        else:
+            shorts[i] = _mark_render_failed(original)
+            print(f"   Clip {i+1} is reported as not rendered.")
+    return replaced
 
 
 def _replacement(index, output_dir, input_video):
@@ -3977,6 +4219,7 @@ def _gameplay_clips(client, model_name, video_path, duration, *, transcript, lan
     print(f"🎮  Watching the gameplay with {model_name}: {len(parts)} stretch(es), "
           f"{len(peaks)} loud moment(s) as leads.")
     found, costs, watched = [], [], 0
+    limit_hit = None
     tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)), f".vision_{uuid.uuid4().hex[:8]}")
     os.makedirs(tmp_dir, exist_ok=True)
 
@@ -4000,11 +4243,24 @@ def _gameplay_clips(client, model_name, video_path, duration, *, transcript, lan
                       + gaming_moments.leads(transcript, peaks, s0, s1))
             saved, moments, shared = None, None, None
             if cache_dir:
-                key = hashlib.sha256(json.dumps([model_name, prompt, s0, s1, os.path.getsize(video_path)]).encode()).hexdigest()
+                # The source's size and modification time: a source cut or
+                # replaced in place (same size, other bytes) is watched again.
+                key = hashlib.sha256(json.dumps([model_name, prompt, s0, s1, _file_stamp(video_path)]).encode()).hexdigest()
                 saved = os.path.join(cache_dir, f"gameplay-{key[:24]}.json")
-                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                try:
                     with open(saved) as f:
-                        moments = list(json.load(f)["moments"])
+                        kept = json.load(f)
+                    # Read as data: a list of objects, each checked again by
+                    # gaming_moments.proposals like a fresh answer.
+                    if not (isinstance(kept, dict) and isinstance(kept.get("moments"), list)):
+                        raise ValueError("no list of moments")
+                    moments = [m for m in kept["moments"] if isinstance(m, dict)]
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError) as e:
+                    print(f"⚠️ Saved answer for stretch {i + 1} unreadable ({type(e).__name__}: {e}); "
+                          "watching it again.")
+                    moments = None
             # Another job on the same footage (same bytes, model, prompt and
             # stretch) watched this already: ai_cache, not a new charge.
             source_digest = ai_cache.digest(video_path) if ai_cache.enabled() else None
@@ -4034,7 +4290,10 @@ def _gameplay_clips(client, model_name, video_path, duration, *, transcript, lan
                     print(f"⚠️ Stretch {label} was refused: {e}")
                     continue
                 except ai_usage_refusal() as e:
-                    print(f"⚠️ {e}")
+                    # Every later stretch would be refused too: none is cut or
+                    # uploaded, and with nothing watched the job says why.
+                    limit_hit = e
+                    print(f"❌ {e} The remaining stretches were not watched.")
                     break
                 except Exception as e:
                     print(f"⚠️ Stretch {label} could not be watched ({type(e).__name__}).")
@@ -4044,7 +4303,10 @@ def _gameplay_clips(client, model_name, video_path, duration, *, transcript, lan
                         os.remove(proxy)
                 if answer is None:
                     continue
-                moments = answer.get("moments") or []
+                moments = answer.get("moments") if isinstance(answer, dict) else None
+                if not isinstance(moments, list):
+                    print(f"⚠️ Stretch {label}: the answer held no list of moments.")
+                    moments = []
                 if saved:
                     os.makedirs(cache_dir, exist_ok=True)
                     write_json_atomic(saved, {"moments": moments})
@@ -4061,6 +4323,8 @@ def _gameplay_clips(client, model_name, video_path, duration, *, transcript, lan
         ahead.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(tmp_dir, ignore_errors=True)
     if not watched:
+        if limit_hit is not None:
+            raise limit_hit
         return None
     words = sorted(({"s": float(w["start"]), "e": float(w["end"])}
                     for segment in (transcript or {}).get("segments") or [] for w in segment.get("words") or []),
@@ -4146,6 +4410,7 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
             per_min = 0
         clean, costs = [], []
         answered = False
+        limit_hit = None
         tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)),
                                f".vision_{uuid.uuid4().hex[:8]}")
         os.makedirs(tmp_dir, exist_ok=True)
@@ -4162,6 +4427,14 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
                     answered = answered or shorts is not None
                 except gemini_worker.GeminiBlockedError:
                     raise
+                except ai_usage_refusal() as e:
+                    # A spending limit refuses every later stretch too: stop
+                    # cutting and uploading them.
+                    limit_hit = e
+                    left = len(segments) - i
+                    print(f"❌ {e} {left} stretch{'es' if left != 1 else ''} of the video "
+                          f"{'were' if left != 1 else 'was'} not watched.")
+                    break
                 except Exception as e:
                     # One bad stretch must not sink the other hours.
                     print(f"⚠️ Vision stretch {i + 1}/{len(segments)} failed: {e}")
@@ -4181,6 +4454,8 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
         clean = trim_to_best(dedupe_overlapping(clean), v_max_clips)
 
         if not clean:
+            if limit_hit is not None:
+                raise limit_hit
             print("⚠️ Vision pass returned no usable clips.")
             return {"shorts": []} if editorial and answered else None
         cost = _sum_costs(costs, model_name)
@@ -4193,6 +4468,8 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
     except gemini_worker.GeminiBlockedError as e:
         print(f"🚫 {e}")
         raise
+    except ai_usage_refusal():
+        raise  # a spending limit: reported as such by the caller
     except Exception as e:
         print(f"❌ Gemini vision error: {e}")
         return None
@@ -4453,6 +4730,8 @@ if __name__ == '__main__':
                     sys.exit(f"❌ {exc}")
                 except (AnalysisUnavailable, AnalysisBudgetExceeded) as exc:
                     sys.exit(f"ANALYSIS_RESUMABLE {exc}")
+                except ai_usage_refusal() as exc:
+                    sys.exit(f"❌ {exc}")
                 print(f"Candidate review ready. {len(data['shorts'])} moment(s) to review.")
                 sys.exit(0)
             print("A full-quality source is cached. Reusing it for highlight review.")
@@ -4763,14 +5042,22 @@ if __name__ == '__main__':
                                 transcript = json.load(f)
                             if not isinstance(transcript, dict) or not transcript.get("segments"):
                                 transcript = None
-                        except (OSError, ValueError):
-                            pass
+                        except (OSError, ValueError) as e:
+                            print(f"⚠️ The supplied transcript could not be read ({type(e).__name__}: {e}); "
+                                  "transcribing instead.")
+                            transcript = None
                     if transcript is None:
                         try:
                             transcript = transcribe_video(input_video)
                             save_transcript_checkpoint(output_dir, transcript, input_video, duration)
                         except NoAudioError as e:
                             print(f"🔇 {e}")
+                        except Exception as e:
+                            # Captions are optional on an exact range: the clip
+                            # is still made, without them, and the log says why.
+                            transcript = None
+                            print(f"⚠️ Captions skipped: the speech could not be transcribed "
+                                  f"({type(e).__name__}: {str(e)[:200]}).")
                 clips_data = {"shorts": [{"start": 0.0, "end": duration,
                                           "video_title_for_youtube_short": video_title[:100]}],
                               "exact_range": True}
@@ -4847,34 +5134,39 @@ if __name__ == '__main__':
                         metadata={"title": video_title, "duration": duration}, replay=source_evidence.get("replay"),
                         viewer_clips=viewer_clips)
                 # 4. Gemini Analysis (transcript-driven, or vision for silent videos)
-                early_clips = (early_state or {}).get("clips") if early_state else None
-                clips_data = None
-                if visual_scan:
-                    clips_data = get_visual_clips(
-                        input_video, duration, language=(transcript or {}).get("language") or "en",
-                        viewer_clips=viewer_clips, editorial=editorial, transcript=transcript,
-                        pool=moment_pool, cache_dir=os.path.join(output_dir, ".analysis"))
-                    if clips_data is None and gaming and transcript is not None:
-                        print("⚠️ The footage could not be watched. Choosing from what is said instead.")
-                if clips_data is not None or (visual_scan and not (gaming and transcript is not None)):
-                    pass
-                elif (transcript is not None and early_clips
-                        and transcript is early_state["transcript"]):
-                    print("♻️ Using the clips Gemini picked while the video downloaded.")
-                    clips_data = early_clips
-                elif transcript is not None:
-                    analysis_duration = duration
-                    if early_state and transcript is early_state["transcript"]:
-                        early_duration = early_state.get("analysis_duration")
-                        if early_duration and abs(early_duration - duration) <= 1.0:
-                            analysis_duration = early_duration
-                    clips_data = get_viral_clips(
-                        transcript, analysis_duration, viewer_clips=viewer_clips,
-                        editorial=editorial, checkpoint_dir=output_dir,
-                        signals=highlight_signals, avoid_segments=sponsor_marks, pool=moment_pool)
-                else:
-                    clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips,
-                                                  editorial=editorial, pool=moment_pool)
+                try:
+                    early_clips = (early_state or {}).get("clips") if early_state else None
+                    clips_data = None
+                    if visual_scan:
+                        clips_data = get_visual_clips(
+                            input_video, duration, language=(transcript or {}).get("language") or "en",
+                            viewer_clips=viewer_clips, editorial=editorial, transcript=transcript,
+                            pool=moment_pool, cache_dir=os.path.join(output_dir, ".analysis"))
+                        if clips_data is None and gaming and transcript is not None:
+                            print("⚠️ The footage could not be watched. Choosing from what is said instead.")
+                    if clips_data is not None or (visual_scan and not (gaming and transcript is not None)):
+                        pass
+                    elif (transcript is not None and early_clips
+                            and transcript is early_state["transcript"]):
+                        print("♻️ Using the clips Gemini picked while the video downloaded.")
+                        clips_data = early_clips
+                    elif transcript is not None:
+                        analysis_duration = duration
+                        if early_state and transcript is early_state["transcript"]:
+                            early_duration = early_state.get("analysis_duration")
+                            if early_duration and abs(early_duration - duration) <= 1.0:
+                                analysis_duration = early_duration
+                        clips_data = get_viral_clips(
+                            transcript, analysis_duration, viewer_clips=viewer_clips,
+                            editorial=editorial, checkpoint_dir=output_dir,
+                            signals=highlight_signals, avoid_segments=sponsor_marks, pool=moment_pool)
+                    else:
+                        clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips,
+                                                      editorial=editorial, pool=moment_pool)
+                except ai_usage_refusal() as e:
+                    # A spending limit is not a model failure: the user is told
+                    # which limit stopped the job, not "no usable clips".
+                    sys.exit(f"❌ {e}")
 
         if not clips_data or 'shorts' not in clips_data:
             # Deliberately fail instead of reframing the whole video: that path
@@ -5426,19 +5718,8 @@ if __name__ == '__main__':
                     return entry and candidate_review.assess_clip(input_video, entry, transcript, gemini_key,
                                                                   gameplay=True)
 
-                for i in still_failed[:regenerate.AUTO_REPLACE_MAX]:
-                    candidate, _refused = regenerate.next_candidate(pool_left, _check_reserve, candidate_review.holds)
-                    if candidate is None:
-                        print(f"   ℹ️ No other moment held up to replace clip {i+1}.")
-                        break
-                    candidate["replaced"] = regenerate.replaced(shorts[i], "render_failed")
-                    print(f"   🔁 Clip {i+1} could not be rendered: replacing it with the next moment.")
-                    shorts[i] = candidate
-                    try:
-                        if not _process_one_clip(i, shorts[i]):
-                            print(f"   ❌ The replacement for clip {i+1} failed too.")
-                    except Exception as e:
-                        print(f"   ❌ The replacement for clip {i+1} failed too: {type(e).__name__}: {e}")
+                auto_replace_failed(shorts, still_failed[:regenerate.AUTO_REPLACE_MAX], pool_left,
+                                    _check_reserve, _process_one_clip)
                 clips_data["reserve"] = pool_left
 
             if stashed is not None:

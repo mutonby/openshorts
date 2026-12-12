@@ -120,9 +120,11 @@ def pkce_matches(code_verifier: str, code_challenge: str) -> bool:
         return False
     if not (43 <= len(code_verifier) <= 128):
         return False
+    if not code_verifier.isascii():
+        return False  # RFC 7636: unreserved ASCII only; never a 500
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    return secrets.compare_digest(expected, code_challenge)
+    return secrets.compare_digest(expected.encode(), str(code_challenge).encode("utf-8", "replace"))
 
 
 def add_query(uri: str, **params) -> str:
@@ -379,6 +381,8 @@ async def token(request: Request):
             form = json.loads(await request.body() or b"{}")
         except ValueError:
             return _oauth_error(400, "invalid_request", "Malformed JSON body.")
+        if not isinstance(form, dict):
+            return _oauth_error(400, "invalid_request", "The body must be a JSON object.")
     else:
         form = dict(await request.form())
     grant = form.get("grant_type")
@@ -452,7 +456,18 @@ async def _refresh(form: dict):
         key.key_hash, key.prefix = key_hash, prefix
         rt.last_used_at = _now()
         granted = scopes.effective(key.scope, key.name) or scopes.MCP_SCOPE
+        user_id = getattr(rt, "user_id", None) or getattr(key, "user_id", None)
         await session.commit()
+    # The old access token is dead now: drop what any process remembers of
+    # it, or it keeps passing owner checks for the cache TTL (E-07).
+    try:
+        from . import owner_cache
+        if user_id is None:
+            raise ValueError("the token names no user")
+        owner_cache.forget_user(user_id)
+    except Exception as e:
+        print(f"⚠️  OAuth refresh: cache forget failed for user "
+              f"{str(user_id).replace('-', '')[:8]}: {type(e).__name__}: {e}")
     return _token_response(raw, refresh, granted)
 
 

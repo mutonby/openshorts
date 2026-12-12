@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useReducer, useRef, useCallback, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useReducer, useRef, useCallback, useMemo, useDeferredValue, useId } from 'react';
 import {
     X, Loader2, Plus, Trash2, ChevronUp, ChevronDown, Scissors,
     AlertCircle, Undo2, Redo2, ChevronsRight, ChevronsLeft,
@@ -7,6 +7,7 @@ import {
 import { getApiUrl, withParam } from '../config';
 import { apiFetch, apiJson, QuotaError, openQuotaWall } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
+import { controlOwnsKey, useFocusTrap } from '../lib/focusTrap';
 import BrollEditor from './BrollEditor';
 import MusicEditor from './MusicEditor';
 import CueEffectsEditor from './CueEffectsEditor';
@@ -16,6 +17,7 @@ import MediaLibraryPicker from './MediaLibraryPicker';
 import SpeechCleanup from './SpeechCleanup';
 import ContextualGraphics from './ContextualGraphics';
 import { brollSpans } from '../lib/brollTimeline';
+import { plainError } from '../lib/errors';
 
 // Full-screen clip editor: shows WHICH source segments a clip was cut from,
 // lets the user trim/extend/split/reorder them (word-snapped), and re-renders
@@ -124,6 +126,11 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     const { refreshMe } = useAuth();
     const [edl, setEdl] = useState(null);
     const [loadError, setLoadError] = useState(null);
+    // The editor covers the page: it is a modal dialog for keyboard and
+    // screen-reader users too (focus moves in, stays in, and goes back).
+    const rootRef = useRef(null);
+    const titleId = useId();
+    useFocusTrap(rootRef, Boolean(edl || loadError));
     const [state, dispatch] = useReducer(editorReducer, { segments: [], broll: [], colorFilter: 'original', music: null,
         bottomVideoAssetId: null, introId: null, endcard: null, cueEffects: [], selected: 0, past: [], future: [], pendingBase: null });
     const { segments, selected, broll, colorFilter, music, bottomVideoAssetId, introId, endcard, cueEffects } = state;
@@ -230,6 +237,12 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             try {
                 const data = await apiJson(`/api/clip/${jobId}/${clipIndex}/edl`);
                 if (cancelled) return;
+                // A recipe without segments cannot be edited: say so instead of
+                // failing on it below.
+                if (!Array.isArray(data?.segments) || data.segments.length === 0
+                    || !data.segments.every((s) => Number.isFinite(s?.start) && Number.isFinite(s?.end))) {
+                    throw new Error('This clip has no recipe that can be edited.');
+                }
                 setEdl(data);
                 dispatch({ type: 'init', segments: data.segments.map((s) => ({ ...s })), broll: data.broll,
                     colorFilter: data.color_filter, music: data.music, bottomVideoAssetId: data.bottom_video_asset_id,
@@ -256,7 +269,10 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setCanUndoGraphics(data.can_undo_contextual_graphics === true);
                 setPreviewUrl(getApiUrl(`/videos/${jobId}/${data.current_file}`));
             } catch (e) {
-                if (!cancelled) setLoadError(e.detail || e.message || 'could not load the clip recipe');
+                if (!cancelled) {
+                    console.error(`Clip editor: loading the recipe of clip ${clipIndex + 1} failed`, e);
+                    setLoadError(plainError(e, 'could not load the clip recipe'));
+                }
             }
         })();
         return () => { cancelled = true; };
@@ -917,7 +933,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
                 e.preventDefault();
                 dispatch({ type: e.shiftKey ? 'redo' : 'undo' });
-            } else if (e.key === ' ') {
+            } else if (e.key === ' ' && !controlOwnsKey(e.target)) {
+                // Space on a focused button presses that button.
                 e.preventDefault();
                 const v = videoRef.current;
                 if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); }
@@ -1020,7 +1037,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                 setRenderError(`not enough minutes left (needs ${e.minutesRequired ?? '?'}, ${e.minutesRemaining ?? 0} remaining)`);
                 openQuotaWall(e, 'clip_editor');
             } else {
-                setRenderError(e.message || 're-render failed');
+                setRenderError(plainError(e, 're-render failed'));
             }
         } finally {
             setRendering(false);
@@ -1170,7 +1187,8 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     // ---- render -------------------------------------------------------------
     if (loadError) {
         return (
-            <div className="fixed inset-0 z-[110] bg-black/70 flex items-center justify-center p-4 animate-fade" onMouseDown={onClose}>
+            <div ref={rootRef} role="alertdialog" aria-modal="true" aria-label={`Clip ${clipIndex + 1} editor could not open`}
+                className="fixed inset-0 z-[110] bg-black/70 flex items-center justify-center p-4 animate-fade" onMouseDown={onClose}>
                 <div className="card p-6 max-w-md" onMouseDown={(e) => e.stopPropagation()}>
                     <p className="eyebrow mb-2">EDITOR · CLIP {clipIndex + 1}</p>
                     <div className="flex items-center gap-2 text-danger text-sm"><AlertCircle size={16} /> {loadError}</div>
@@ -1182,8 +1200,9 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
 
     if (!edl) {
         return (
-            <div className="fixed inset-0 z-[110] bg-paper/90 flex items-center justify-center animate-fade">
-                <div className="flex items-center gap-3 text-muted text-sm lowercase">
+            <div ref={rootRef} role="dialog" aria-modal="true" aria-busy="true" aria-label={`Clip ${clipIndex + 1} editor`}
+                className="fixed inset-0 z-[110] bg-paper/90 flex items-center justify-center animate-fade">
+                <div className="flex items-center gap-3 text-muted text-sm lowercase" role="status">
                     <Loader2 size={18} className="animate-spin text-brass" /> loading clip recipe…
                 </div>
             </div>
@@ -1310,12 +1329,15 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
     );
 
     return (
-        <div className="fixed inset-0 z-[110] bg-paper flex flex-col animate-fade">
+        <div ref={rootRef} role="dialog" aria-modal="true" aria-labelledby={titleId}
+            className="fixed inset-0 z-[110] bg-paper flex flex-col animate-fade">
             {/* header */}
             <div className="px-4 sm:px-6 pt-4 pb-3 border-b border-rule flex items-start justify-between gap-4 shrink-0">
                 <div className="min-w-0">
                     <p className="eyebrow mb-1">EDITOR · CLIP {clipIndex + 1}</p>
-                    <h2 className="font-display lowercase text-xl sm:text-2xl text-ink truncate">edit clip</h2>
+                    <h2 id={titleId} className="font-display lowercase text-xl sm:text-2xl text-ink truncate">
+                        edit clip<span className="sr-only"> {clipIndex + 1}</span>
+                    </h2>
                     {clipTitle && <p className="text-xs text-muted truncate mt-0.5">{clipTitle}</p>}
                     {/* Phone: the readouts move under the title — as a third
                         column they squeezed the title to two characters. */}
@@ -1393,16 +1415,21 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                         {/* Two steps, shown as two: pick a range on the source, then
                             put it in the clip. Six controls in one undifferentiated
                             row read as six unrelated buttons. */}
-                        <div className="shrink-0 rounded-input border border-rule bg-paper2 p-2 flex items-stretch gap-3">
-                            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                        {/* Wraps instead of overlapping: in a narrow source column
+                            (1280-1400 px windows) the SEND step sat on top of the
+                            in/out buttons and swallowed their clicks. */}
+                        <div className="shrink-0 rounded-input border border-rule bg-paper2 p-2 flex flex-wrap items-stretch gap-x-3 gap-y-2">
+                            <div className="flex flex-wrap items-center gap-1.5 grow basis-64 min-w-0">
                                 <span className="readout shrink-0 text-muted">1 · MARK</span>
-                                <button onClick={() => markHere('in')} className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
-                                    <ChevronsRight size={12} /> in <span className="text-muted">i</span>
+                                <button onClick={() => markHere('in')} aria-keyshortcuts="i" aria-label="mark in at the source playhead"
+                                    className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
+                                    <ChevronsRight size={12} aria-hidden="true" /> in <span className="text-muted" aria-hidden="true">i</span>
                                 </button>
-                                <button onClick={() => markHere('out')} className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
-                                    <ChevronsLeft size={12} /> out <span className="text-muted">o</span>
+                                <button onClick={() => markHere('out')} aria-keyshortcuts="o" aria-label="mark out at the source playhead"
+                                    className="btn-quiet text-[11px] py-1 px-2 flex items-center gap-1 shrink-0">
+                                    <ChevronsLeft size={12} aria-hidden="true" /> out <span className="text-muted" aria-hidden="true">o</span>
                                 </button>
-                                <p className={`readout px-1 truncate ${markRange ? 'text-ink' : ''}`}>
+                                <p className={`readout px-1 truncate min-w-0 max-w-full ${markRange ? 'text-ink' : ''}`}>
                                     {markIn === null ? '—:——' : fmt(markIn)}
                                     {' → '}{markOut === null ? '—:——' : fmt(markOut)}
                                     {markRange && ` · ${fmt(markRange.end - markRange.start)}`}
@@ -1419,9 +1446,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
                                 </button>
                             </div>
 
-                            <div className="w-px bg-[color:var(--color-rule-2)] shrink-0" />
-
-                            <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0 border-l border-[color:var(--color-rule-2)] pl-3">
                                 <span className="readout text-muted">2 · SEND</span>
                                 <button
                                     onClick={() => sendToClip('replace')}

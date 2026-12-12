@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getApiUrl } from '../config';
 import { apiFetch, apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
 
 const LIBRARY = '/api/local/layout-presets';
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -65,7 +66,7 @@ export default function LayoutPresetEditor({ jobId, clipIndex, data, layout, onC
                 const captionY = Number.parseFloat(response.headers.get('X-OpenShorts-Caption-Y'));
                 setPreview({ url, captionY, layout, sampleIndex });
             } catch (err) {
-                if (!request.signal.aborted) setPreview({ error: err.message, layout, sampleIndex });
+                if (!request.signal.aborted) setPreview({ error: plainError(err, 'The preview failed.'), layout, sampleIndex });
             }
         }, 240);
         return () => {
@@ -117,7 +118,7 @@ export default function LayoutPresetEditor({ jobId, clipIndex, data, layout, onC
             setSelected('');
             setMessage('Preset removed from the library.');
         } catch (err) {
-            setError(err.message);
+            setError(plainError(err, 'Could not save the layout.'));
         } finally {
             setBusy(false);
         }

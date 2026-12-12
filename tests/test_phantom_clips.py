@@ -11,10 +11,9 @@ the Project row, so the job could not even be restored), and the dashboard
 offered clips whose only existence was a title — "download all" then answered
 404 "No clip files found for this job".
 
-Reported as ticket #4711 (job 89d76bbc, 6-sep-2026): two titles, two viral
-scores, blank players, and 404 on download. Measured over the R2 archive on
-7-sep-2026: 195 of 1687 archived jobs held a metadata file and not one clip,
-across 184 users.
+Reported by a user: two titles, two viral scores, blank players, and 404 on
+download. A sizeable share of archived jobs held a metadata file and not one
+clip.
 """
 import os
 
@@ -60,7 +59,7 @@ class TestPhantomClips:
         assert kept[0]["video_url"] == "/videos/job-1/MKG_clip_1.mp4"
 
     def test_a_job_that_rendered_nothing_keeps_nothing(self, tmp_path):
-        """The ticket #4711 shape: metadata on disk, not a single mp4."""
+        """The reported shape: metadata on disk, not a single mp4."""
         kept, missing = app._clips_actually_rendered(
             "89d76bbc", str(tmp_path), "89d76bbc_MKG ep 3 draft 4_6",
             [_clip("This Car Design Detail Is Perfection"),

@@ -3,6 +3,7 @@ import { Play, Plus, Trash2, Upload } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
 import { roundBrollTime as milliseconds } from '../lib/brollTimeline';
+import { plainError } from '../lib/errors';
 
 const DEFAULT_VOLUME = 0.35;
 const CUSTOM_SOUND = 'custom_sound';
@@ -84,7 +85,7 @@ export default function CueEffectsEditor({
             if (asset.duration >= MIN_SOUND_SECONDS) setSelectedKind(`${CUSTOM_SOUND}:${asset.id}`);
             else setError('Choose a sound at least 0.2 seconds long.');
         } catch (failure) {
-            setError(failure.detail || failure.message || 'Could not upload the sound.');
+            setError(plainError(failure, 'Could not upload the sound.'));
         } finally {
             setUploading(false);
         }

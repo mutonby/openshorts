@@ -250,6 +250,10 @@ def channel_videos(source_url):
 
 
 class Runner:
+    # Consecutive checks a processing run's job may be unknown before the
+    # run is marked for review (a restart re-adds resumed jobs first).
+    MISSING_CHECKS = 10
+
     def __init__(self, output_dir, *, submit, job_status, publish, render_generated, preview, templates,
                  list_channel=channel_videos, probe=None, is_active=lambda: True):
         self.output_dir = output_dir
@@ -435,7 +439,29 @@ class Runner:
             if run["status"] != "processing" or not run.get("job_id"):
                 continue
             job = await self.job_status(run["job_id"])
-            if not job or job.get("status") not in ("completed", "failed"):
+            if not job or job.get("status") in ("cancelled", "canceled"):
+                # A cancelled job, or one this API no longer knows (removed,
+                # or lost in a restart), never finishes: after a few checks
+                # the run says so instead of staying "processing" forever.
+                missing = int(run.get("missing_checks") or 0) + 1
+                if job or missing >= self.MISSING_CHECKS:
+                    with self.store.transaction() as connection:
+                        current = Store.read(connection, "runs", run["id"])
+                        if current is not None and current["status"] == "processing":
+                            current.update(status="unconfirmed", missing_checks=missing, message=(
+                                "The job was cancelled; no clips were published." if job else
+                                "The job is no longer known to this server. Check recent projects before running again."))
+                            Store.write(connection, "runs", run["id"], current)
+                    print(f"⚠️ Automation run {run['id']}: job {run['job_id']} "
+                          f"{'was cancelled' if job else 'is no longer known'}; marked for review.")
+                else:
+                    with self.store.transaction() as connection:
+                        current = Store.read(connection, "runs", run["id"])
+                        if current is not None and current["status"] == "processing":
+                            current["missing_checks"] = missing
+                            Store.write(connection, "runs", run["id"], current)
+                continue
+            if job.get("status") not in ("completed", "failed"):
                 continue
             clips = (job.get("result") or {}).get("clips") or []
             with self.store.transaction() as connection:

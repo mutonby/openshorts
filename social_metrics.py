@@ -19,14 +19,14 @@ page can say how fresh the numbers are.
 from datetime import datetime, timedelta, timezone
 
 # The cache only fills when a post's metrics are read LIVE (Upload-Post dropped
-# its daily sweep: it cost hundreds of thousands of platform calls a day), and
+# its daily sweep: it cost far too many platform calls), and
 # nothing here read them live, so a profile's numbers froze at whatever day
 # someone last looked. The account page now asks for a live read of its own
 # recent posts when the newest snapshot is older than this.
 REFRESH_AFTER = timedelta(hours=20)
 
-# Live reads share one rate budget for the whole managed account (100 per 5
-# minutes across every OpenShorts user), so one refresh reads at most this many
+# Live reads share one rate budget for the whole managed account (the
+# provider's per-account limit, across every user), so one refresh reads at most this many
 # posts. Newest first: the ones still gaining views.
 MAX_LIVE_READS = 40
 

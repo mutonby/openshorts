@@ -11,7 +11,7 @@ import { readPendingPlan } from './lib/pendingPlan'
 import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
 import CookieBanner from './components/CookieBanner'
-import { BRAND, LOGO } from './lib/brand'
+import { BRAND, LOGO, isUpstreamHost } from './lib/brand'
 
 const App = lazy(() => import('./App.jsx'))
 const Legal = lazy(() => import('./Legal.jsx'))
@@ -136,9 +136,11 @@ function Root() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  // On its owner's computer the address without a hash is the app: the landing
-  // page sells the hosted edition.
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  // On a self-host install the address without a hash is the app: the landing
+  // page sells the hosted edition. Any host but the upstream domain counts
+  // (localhost, a LAN name or IP opened from a phone, the owner's domain);
+  // billing off is what makes it a self-host.
+  const local = !isUpstreamHost(window.location.hostname);
   const shown = view === 'landing' && local && !window.location.hash && !authLoading && !billingEnabled ? 'app' : view;
   useEffect(() => {
     if (shown !== 'app') return;

@@ -6,11 +6,22 @@ services:
       - "${OPENSHORTS_BIND_IP:-127.0.0.1}:8000:8000"
     environment:
       - RENDER_SERVICE_TOKEN=${RENDER_SERVICE_TOKEN:-}
+      # The dashboard container's proxy reaches the API as "frontend" with
+      # Host "backend:8000": both count as this computer for owner routes.
+      # Ports bind 127.0.0.1 by default, so no other machine is trusted.
+      - LOCAL_ADMIN_PEERS=${LOCAL_ADMIN_PEERS:-frontend}
+      - LOCAL_ADMIN_HOSTS=${LOCAL_ADMIN_HOSTS:-backend}
+      - LOCAL_ALLOW_PRIVATE_NETWORK=${LOCAL_ALLOW_PRIVATE_NETWORK:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
     volumes:
       - .:/app
       - /app/__pycache__
       - ./output:/app/output
     restart: unless-stopped
+    # Above DRAIN_TIMEOUT_SECONDS (840 s by default): `docker compose down` or
+    # an update lets running jobs finish (or hand over to the resume) instead
+    # of Docker's default 10 s cutting the drain short.
+    stop_grace_period: 900s
 
   frontend:
     build:

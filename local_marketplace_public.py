@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_store import Store, require_local_admin
-from local_marketplace_payments import Payments, Settings, FundingRequest, QuoteRequest, FundingReconcile, TransferReconcile, AccountReconcile, available, configured, fingerprint, key, public_record, settings, test_mode
+from local_marketplace_payments import Payments, Settings, FundingRequest, QuoteRequest, FundingReconcile, TransferReconcile, AccountReconcile, ReleaseRequest, available, configured, fingerprint, key, public_record, settings, test_mode
 
 COOKIE = "openshorts_creator"
 SESSION_SECONDS = 14 * 86400
@@ -55,7 +55,7 @@ def password_hash(password, salt):
 
 
 def creator_view(value):
-    return {name: value[name] for name in ("id", "username", "display_name", "created_at")}
+    return {name: value.get(name) for name in ("id", "username", "display_name", "created_at")}
 
 
 def timestamp():
@@ -63,9 +63,16 @@ def timestamp():
     return now()
 
 
-def rate_limit(store, request, kind, maximum, period):
+def rate_limit(store, request, kind, maximum, period, *, subject=None):
+    """Count one attempt of ``kind`` from the client's address, or against
+    ``subject`` (an account) when given. Behind a reverse proxy the address is
+    the client's only when uvicorn trusts that proxy (``--forwarded-allow-ips``
+    / ``FORWARDED_ALLOW_IPS``, see marketplace_public_service.py): otherwise
+    every creator shares the proxy's bucket, which the per-account limits
+    below keep from becoming the only brake on password guessing."""
     address = request.client.host if request.client else "unknown"
-    ident = hashlib.sha256((kind + ":" + address).encode()).hexdigest()
+    who = ("account:" + str(subject)) if subject is not None else address
+    ident = hashlib.sha256((kind + ":" + who).encode()).hexdigest()
     with store.transaction() as connection:
         value = Store.read(connection, "creator_rate_limits", ident)
         if not value or value["expires_at"] <= time.time():
@@ -208,6 +215,7 @@ def build_public_router(output_dir, *, gateway_factory=None):
         config = public_request(output_dir(), request)
         store = state()
         rate_limit(store, request, "login", 10, 600)
+        rate_limit(store, request, "login_account", 10, 600, subject=body.username)
         lookup = store.get("creator_names", body.username)
         creator = store.get("creators", lookup["creator_id"]) if lookup else None
         salt = creator["password_salt"] if creator else "0" * 32
@@ -260,6 +268,7 @@ def build_public_router(output_dir, *, gateway_factory=None):
         store = state()
         creator, _, _ = session(store, request, write=True)
         rate_limit(store, request, "password", 5, 600)
+        rate_limit(store, request, "password_account", 5, 600, subject=creator["id"])
         old = await asyncio.to_thread(password_hash, body.current_password, creator["password_salt"])
         if not hmac.compare_digest(old, creator["password_hash"]):
             raise HTTPException(401, "The current password did not match")
@@ -343,6 +352,19 @@ def build_owner_router(output_dir, *, gateway_factory=None):
         require_local_admin(request)
         if body.public_enabled and not body.public_base_url:
             raise HTTPException(400, "Configure the isolated creator site's origin before enabling it")
+        if body.public_base_url:
+            from local_public_boundary import public_authority_matches
+            public = urlsplit(body.public_base_url)
+            try:
+                own_origin = urlsplit(request.headers.get("origin", "")).netloc
+            except ValueError:
+                own_origin = ""
+            # The storefront on the owner's own address would lock the owner
+            # out of this API (OwnerSurfaceGuard refuses its host and origin).
+            if public_authority_matches(request.headers.get("host", ""), public) or (
+                    own_origin and public_authority_matches(own_origin, public)):
+                raise HTTPException(400, "The creator storefront needs its own address: this one is the "
+                                         "owner dashboard's. Use the separate storefront service's origin.")
         value = body.model_dump()
         Store(output_dir()).put("marketplace_settings", "public", value)
         return value
@@ -376,6 +398,16 @@ def build_owner_router(output_dir, *, gateway_factory=None):
     async def reconcile_transfer(ident: str, body: TransferReconcile, request: Request):
         require_local_admin(request)
         return await payments.reconcile_transfer(ident, body.transfer_id)
+
+    @router.post("/payouts/{ident}/release")
+    async def release_transfer(ident: str, body: ReleaseRequest, request: Request):
+        require_local_admin(request)
+        return await payments.release_payout(ident, body)
+
+    @router.post("/funding/{ident}/abandon")
+    async def abandon_funding(ident: str, body: ReleaseRequest, request: Request):
+        require_local_admin(request)
+        return payments.abandon_funding(ident, body)
 
     @router.post("/creators/{ident}/payout-account/reconcile")
     async def reconcile_account(ident: str, body: AccountReconcile, request: Request):

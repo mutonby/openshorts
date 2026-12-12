@@ -1,5 +1,6 @@
-"""Self-host: only this computer, the private network, the same site and
-ALLOWED_ORIGINS may use the API from a browser (local_origin.py)."""
+"""Self-host: only this computer, the private network once the owner opted
+in, the same site and ALLOWED_ORIGINS may use the API from a browser
+(local_origin.py)."""
 import asyncio
 
 import httpx
@@ -10,15 +11,26 @@ import local_origin
 
 @pytest.fixture(autouse=True)
 def no_extra_origins(monkeypatch):
-    monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+    for name in ("ALLOWED_ORIGINS", "ALLOWED_HOSTS", "LOCAL_ADMIN_HOSTS", "LOCAL_ALLOW_PRIVATE_NETWORK"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize("origin", [
-    "http://localhost:5175", "http://127.0.0.1:5176", "http://[::1]:8000",
-    "http://192.168.1.20:5175", "http://10.0.0.5", "https://172.20.3.4:443", "",
+    "http://localhost:5175", "http://127.0.0.1:5176", "http://[::1]:8000", "",
 ])
-def test_local_and_private_origins_are_allowed(origin):
+def test_local_origins_are_allowed(origin):
     assert local_origin.origin_allowed(origin)
+
+
+@pytest.mark.parametrize("origin", ["http://192.168.1.20:5175", "http://10.0.0.5", "https://172.20.3.4:443"])
+def test_private_network_origins_need_the_owner_opt_in(origin, monkeypatch):
+    # A router page, a captive portal or another device of a shared network
+    # must not drive the API by default (audit F-02).
+    assert not local_origin.origin_allowed(origin, host_header="localhost:8000")
+    assert not __import__("re").match(local_origin.LOCAL_ORIGIN_RE, origin)
+    monkeypatch.setenv("LOCAL_ALLOW_PRIVATE_NETWORK", "1")
+    assert local_origin.origin_allowed(origin)
+    assert __import__("re").match(local_origin.LOCAL_ORIGIN_RE, origin)
 
 
 @pytest.mark.parametrize("origin", [
@@ -30,6 +42,12 @@ def test_other_sites_are_refused(origin):
 
 
 def test_same_site_and_configured_origins(monkeypatch):
+    # Same site counts only for a name the API answers to: under DNS rebinding
+    # the page controls both the Origin and the Host (audit F-01).
+    assert not local_origin.origin_allowed("https://clips.example.org", "clips.example.org")
+    assert not local_origin.origin_allowed("https://clips.example.org", "backend:8000",
+                                           forwarded_host="clips.example.org")
+    monkeypatch.setenv("ALLOWED_HOSTS", "clips.example.org")
     assert local_origin.origin_allowed("https://clips.example.org", "clips.example.org")
     assert local_origin.origin_allowed("https://clips.example.org", "backend:8000",
                                        forwarded_host="clips.example.org")

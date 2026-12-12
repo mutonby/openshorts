@@ -21,6 +21,11 @@ Rules:
 * Logging must never break or block the API: every write and upload swallows
   its own errors, the stdout write always happens first, and when the local
   spool passes ``LOG_ARCHIVE_MAX_LOCAL_MB`` the oldest chunks are dropped.
+* No credential or address is archived: every spooled line goes through
+  ``scrub`` (email addresses, ``osk_`` keys and the query values that are
+  capabilities: media tokens, signatures, unsubscribe and OAuth tokens), and
+  ``install_access_scrubber`` cleans uvicorn's access lines before they reach
+  stdout at all, so the container's own log does not keep them either.
 
 Env: ``LOG_ARCHIVE_BUCKET``, ``LOG_ARCHIVE_PREFIX`` (``api``),
 ``LOG_ARCHIVE_CHUNK_MINUTES`` (10), ``LOG_ARCHIVE_DIR`` (temp dir),
@@ -45,6 +50,61 @@ _FILE_RE = re.compile(r"^(\d{10})-([A-Za-z0-9]+)\.log$")
 
 _state = {"sink": None, "thread": None, "orig_err": None}
 
+# Query parameters whose value is a capability or a credential: ``mt`` (media
+# token), ``sig`` (signed media/source link), ``t`` (unsubscribe token),
+# OAuth codes and tokens, keys. Their names stay so a line still reads.
+_SECRET_PARAMS = re.compile(
+    r"([?&;](?:mt|sig|t|token|code|code_verifier|access_token|refresh_token|"
+    r"id_token|api_key|key|ml|cc|client_secret|password)=)[^&#\s\"']*",
+    re.IGNORECASE)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_API_KEY = re.compile(r"\b(os[kr]_)[A-Za-z0-9_\-]{6,}")
+_BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE)
+
+
+def scrub(text):
+    """``text`` without email addresses, API keys, bearer tokens or secret
+    query values. Never raises: a value it cannot read is returned as is."""
+    if not text or not isinstance(text, str):
+        return text
+    try:
+        text = _SECRET_PARAMS.sub(r"\1[redacted]", text)
+        text = _API_KEY.sub(r"\1[redacted]", text)
+        text = _BEARER.sub(r"\1[redacted]", text)
+        return _EMAIL.sub("[email]", text)
+    except Exception:
+        return text
+
+
+class _AccessLogScrubber(logging.Filter):
+    """uvicorn.access logs ``(client, method, full_path, http_version,
+    status)``: the path keeps its query string, which carries media tokens,
+    signatures and unsubscribe tokens. Rewrite the args, never drop the line."""
+
+    def filter(self, record):
+        try:
+            args = record.args
+            if isinstance(args, tuple) and args:
+                record.args = tuple(scrub(a) if isinstance(a, str) else a for a in args)
+            elif isinstance(record.msg, str):
+                record.msg = scrub(record.msg)
+        except Exception as e:
+            _complain(f"access-log scrub failed: {type(e).__name__}")
+        return True
+
+
+def install_access_scrubber():
+    """Put the scrubber on uvicorn's access logger (and its handlers, which
+    are what a propagated record passes). Idempotent."""
+    logger = logging.getLogger("uvicorn.access")
+    targets = [logger, *logger.handlers]
+    added = False
+    for target in targets:
+        if not any(isinstance(f, _AccessLogScrubber) for f in target.filters):
+            target.addFilter(_AccessLogScrubber())
+            added = True
+    return added
+
 
 def _env_int(name, default):
     try:
@@ -64,7 +124,7 @@ def _complain(msg):
         stream.write(f"[log_archive] {msg}\n")
         stream.flush()
     except Exception:
-        pass
+        pass  # stderr itself is gone: there is nowhere left to say it
 
 
 class _Sink:
@@ -82,6 +142,7 @@ class _Sink:
         self.fh_start = None
         self.dropping = False
         self._flushed_at = 0.0
+        self._write_failing = False
         os.makedirs(self.dir, exist_ok=True)
 
     def chunk_start(self, now=None):
@@ -103,8 +164,8 @@ class _Sink:
         if self.fh is not None:
             try:
                 self.fh.close()
-            except Exception:
-                pass
+            except Exception as e:
+                _complain(f"closing a chunk failed: {type(e).__name__}: {e}")
         self.fh = None
         self.fh_start = None
 
@@ -124,14 +185,19 @@ class _Sink:
                 now = self.clock()
                 stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                 fh = self._open(self.chunk_start(now))
-                fh.write("".join(f"{stamp} {line}\n" for line in lines.split("\n")))
+                fh.write("".join(f"{stamp} {scrub(line)}\n" for line in lines.split("\n")))
                 # One flush a second at most, not one per line: the API logs
                 # every request. A crash loses under a second of the spool.
                 if now - self._flushed_at >= 1.0:
                     fh.flush()
                     self._flushed_at = now
-        except Exception:
-            pass
+                self._write_failing = False
+        except Exception as e:
+            # Once per failure streak: a full disk would otherwise complain
+            # on every line the API writes.
+            if not self._write_failing:
+                self._write_failing = True
+                _complain(f"spooling a line failed: {type(e).__name__}: {e}")
 
     def rotate(self):
         """Close the open chunk so the next upload pass takes it."""
@@ -176,7 +242,8 @@ class _Sink:
             names = sorted(n for n in os.listdir(self.dir)
                            if _FILE_RE.match(n) and _FILE_RE.match(n).group(2) == self.boot)
             sizes = [(n, os.path.getsize(os.path.join(self.dir, n))) for n in names]
-        except Exception:
+        except Exception as e:
+            _complain(f"could not measure the local spool: {type(e).__name__}: {e}")
             return
         total = sum(s for _, s in sizes)
         dropped = 0
@@ -187,8 +254,8 @@ class _Sink:
                 os.remove(os.path.join(self.dir, name))
                 total -= size
                 dropped += 1
-            except Exception:
-                pass
+            except Exception as e:
+                _complain(f"could not drop chunk {name}: {type(e).__name__}: {e}")
         self.dropping = total > self.max_bytes
         if dropped:
             _complain(f"local spool over cap: dropped {dropped} chunk(s)")
@@ -369,6 +436,6 @@ def flush():
     try:
         sys.stdout.flush()
         sys.stderr.flush()
-    except Exception:
-        pass
+    except Exception as e:
+        _complain(f"flushing stdout/stderr failed: {type(e).__name__}: {e}")
     return uploader.upload_ready(include_open=True)

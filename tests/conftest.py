@@ -12,6 +12,10 @@ os.environ["BILLING_ENABLED"] = "0"
 # Tests share a synthetic client address. The traffic-policy tests opt into
 # real limits with their own temporary store.
 os.environ["RATE_LIMIT_ENABLED"] = "0"
+# The self-host API answers only to its own host names (local_origin, against
+# DNS rebinding). Starlette's and httpx's test clients send "Host: testserver":
+# it is named here, as an owner names a reverse proxy's host.
+os.environ.setdefault("ALLOWED_HOSTS", "testserver,test,t,api")
 
 # The shared YouTube-account state (yt_account) lives in files: give the suite
 # its own directory and no pacing delay, so a test never waits on, or leaves a

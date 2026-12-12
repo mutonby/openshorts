@@ -22,7 +22,7 @@ from test_queue_saturation import (  # noqa: F401  (fixtures)
 def hooks(monkeypatch):
     calls = {"settle": [], "webhook": [], "autopilot": []}
 
-    async def settle(jid, job=None):
+    async def settle(jid, job=None, **_options):
         calls["settle"].append(jid)
 
     async def webhook(jid):
@@ -241,7 +241,7 @@ class TestTopUp:
 
     def test_topup_flag_travels_in_the_manifest(self, sat, out):
         (out / "t1").mkdir()
-        app_module._write_resume_manifest("t1", ["python"], qm.PAID_PRIORITY, "u", "r", True,
+        app_module._write_resume_manifest("t1", ["python", "main.py"], qm.PAID_PRIORITY, "u", "r", True,
                                           submitted_at=1.0, topup=True)
         m = json.loads((out / "t1" / app_module._RESUME_FILE).read_text())
         assert m["topup"] is True and m["priority"] == qm.PAID_PRIORITY

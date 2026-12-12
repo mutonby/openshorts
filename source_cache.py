@@ -365,7 +365,8 @@ def has(url) -> bool:
     vid = video_id(url)
     try:
         return bool(vid) and _entry(vid) is not None
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - a cache miss, logged
+        print(f"⚠️ source_cache: could not read the entry of {vid}: {type(e).__name__}: {e}")
         return False
 
 
@@ -597,7 +598,8 @@ def info_put(url, info, proxy, authed, extractor_args):
         os.makedirs(cache_dir(), exist_ok=True)
         _write_json(_info_path(vid), data)
         return True
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - not kept, the download extracts again
+        print(f"⚠️ source_cache: could not keep the extraction of {vid}: {type(e).__name__}: {e}")
         return False
 
 
@@ -686,7 +688,8 @@ def probe_put(url, seconds, max_height=None, audio_languages=None):
             facts["audio_languages"] = audio_languages
         _write_json(_probe_path(vid), facts)
         return True
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - not kept, the next probe asks again
+        print(f"⚠️ source_cache: could not keep the probe of {vid}: {type(e).__name__}: {e}")
         return False
 
 

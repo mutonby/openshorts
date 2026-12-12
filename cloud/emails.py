@@ -4,12 +4,30 @@ If SMTP isn't configured (local dev), messages are printed to the server log so
 the magic-link flow and alerts still work without a real mailbox.
 """
 import asyncio
+import hashlib
 import html as _html
+import re
 import smtplib
 import ssl
 from email.message import EmailMessage
 
 from .config import settings
+
+_ADDRESS = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+
+
+def addr_ref(address) -> str:
+    """How an address is named in the log: a short one-way hash, never the
+    address (the log is archived and outlives an account erasure)."""
+    text = str(address or "").strip().lower()
+    if not text:
+        return "mail:none"
+    return "mail:" + hashlib.sha256(text.encode()).hexdigest()[:10]
+
+
+def _scrub(text) -> str:
+    """An SMTP error names the recipient (``SMTPRecipientsRefused``)."""
+    return _ADDRESS.sub("[email]", str(text))
 
 
 def _send_sync(to: str, subject: str, html: str, headers: dict | None = None):
@@ -34,15 +52,21 @@ def _send_sync(to: str, subject: str, html: str, headers: dict | None = None):
             s.send_message(msg)
 
 
-async def send_email(to: str, subject: str, html: str, headers: dict | None = None):
-    """Send an email (async wrapper). Logs instead of sending if SMTP is unset."""
+async def send_email(to: str, subject: str, html: str, headers: dict | None = None,
+                     *, raise_errors: bool = False):
+    """Send an email (async wrapper). Logs instead of sending if SMTP is unset.
+
+    Best-effort by default (logged, never raised); ``raise_errors=True`` is
+    for callers with their own retry (the daily digest)."""
     if not settings.smtp_configured:
-        print(f"✉️  [DEV email → {to}] {subject}")
+        print(f"✉️  [DEV email → {addr_ref(to)}] {subject}")
         return
     try:
         await asyncio.to_thread(_send_sync, to, subject, html, headers)
     except Exception as e:
-        print(f"⚠️  Failed to send email to {to}: {e}")
+        print(f"⚠️  Failed to send email to {addr_ref(to)}: {type(e).__name__}: {_scrub(e)}")
+        if raise_errors:
+            raise RuntimeError(f"email not sent: {type(e).__name__}") from None
 
 
 async def send_commercial_email(user_id, to: str, subject: str, html: str) -> bool:
@@ -71,7 +95,9 @@ async def send_commercial_email(user_id, to: str, subject: str, html: str) -> bo
 
 async def send_magic_link_email(email: str, link: str):
     if not settings.smtp_configured:
-        print(f"✉️  [DEV magic link] {email} -> {link}")
+        # Local development only (no SMTP): the link is how a developer signs
+        # in. The address itself is not needed for that.
+        print(f"✉️  [DEV magic link] {addr_ref(email)} -> {link}")
         return
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
@@ -158,7 +184,7 @@ async def send_autopilot_clips_email(email: str, video_title: str, clip_count: i
     await send_email(email, f"Autopilot: {clip_count} new short{plural} from your video", html)
 
 
-async def send_clips_expiring_email(email: str, clip_count: int):
+async def send_clips_expiring_email(email: str, clip_count: int, user_id=None):
     """Free clips enter their last day before deletion — honest loss aversion.
 
     The deadline is real (FREE_CLIP_RETENTION_DAYS); this simply makes it
@@ -174,24 +200,45 @@ async def send_clips_expiring_email(email: str, clip_count: int):
     pricing = f"{settings.frontend_url}/#/pricing?src=email_expiring"
     n = clip_count
     clips = f"{n} clip" + ("s" if n != 1 else "")
-    html = f"""
-      <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
-        <h2>Your {clips} will be deleted tomorrow ⏳</h2>
-        <p>Free clips are stored for 7 days, and {('these' if n != 1 else 'this one')}
-           {'are' if n != 1 else 'is'} about to expire. Two ways to keep them:</p>
+    these = 'these' if n != 1 else 'this one'
+    are = 'are' if n != 1 else 'is'
+
+    def body(with_offer):
+        if with_offer:
+            ways = f"""Two ways to keep them:</p>
         <ul style="line-height:1.9;padding-left:20px">
           <li><strong>Download them now</strong> from your dashboard, or</li>
           <li><a href="{pricing}"><strong>Upgrade to Starter ($12/mo)</strong></a> &mdash; clips stored forever,
               no watermark, and 100 minutes every month.</li>
-        </ul>
+        </ul>"""
+        else:
+            ways = """To keep them, <strong>download them now</strong> from your
+           dashboard.</p>"""
+        return f"""
+      <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
+        <h2>Your {clips} will be deleted tomorrow ⏳</h2>
+        <p>Free clips are stored for 7 days, and {these}
+           {are} about to expire. {ways}
         <p><a href="{dash}" style="display:inline-block;background:#111;color:#fff;
            padding:12px 20px;border-radius:8px;text-decoration:none">Save my clips</a></p>
         <p style="color:#666;font-size:13px">After tomorrow they're gone for good
            &mdash; we can't recover deleted clips.</p>
       </div>
     """
-    print(f"⏳ Clips-expiring email → {email} ({clips})")
-    await send_email(email, f"Your {clips} will be deleted tomorrow", html)
+    subject = f"Your {clips} will be deleted tomorrow"
+    print(f"⏳ Clips-expiring email → {addr_ref(email)} ({clips})")
+    # The warning is a service notice and always goes out; the upgrade offer
+    # in it is a commercial communication (LSSI art. 21), so it only rides
+    # with the unsubscribe footer and header, and never to an account that
+    # opted out (E-19).
+    if user_id is not None:
+        try:
+            if await send_commercial_email(user_id, email, subject, body(True)):
+                return
+        except Exception as e:
+            # The opt-out could not be read: send the notice without the offer.
+            print(f"⚠️  Opt-out check failed for an expiry warning: {type(e).__name__}: {_scrub(e)}")
+    await send_email(email, subject, body(False))
 
 
 async def send_out_of_minutes_email(email: str, upgrade_url: str, user_id=None):
@@ -220,7 +267,7 @@ async def send_out_of_minutes_email(email: str, upgrade_url: str, user_id=None):
     """
     if await send_commercial_email(user_id, email,
                                    "Your video is waiting — you're out of free minutes", html):
-        print(f"✉️  Out-of-minutes upsell email → {email}")
+        print(f"✉️  Out-of-minutes upsell email → {addr_ref(email)}")
 
 
 async def send_account_deleted_email(email: str):
@@ -249,7 +296,8 @@ async def send_account_deleted_email(email: str):
            email straight away &mdash; info@openshorts.app.</p>
       </div>
     """
-    print(f"✉️  Account-deleted confirmation → {email}")
+    # The account is gone: no address may be left behind in the log (E-04).
+    print("✉️  Account-deleted confirmation sent")
     await send_email(email, "Your OpenShorts account has been deleted", html)
 
 

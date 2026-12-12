@@ -115,7 +115,14 @@ stuck in a loop. Agent upload slots (`POST /api/uploads`) are capped at
 
 `POST /api/process` takes `webhook_url` + optional `webhook_secret`
 (HMAC-SHA256, `X-OpenShorts-Signature`). Validated with
-`security_utils.assert_public_url` at submit AND at delivery (DNS rebinding).
+`security_utils.assert_public_url` at submit AND at delivery (DNS rebinding),
+and the POST itself runs inside `ssrf_guard.guarded()`, so a name that turns
+private between the check and the connect is refused at connect time and the
+delivery is dropped (logged), never retried. The failure text is the job's last
+visible log lines on Cloud and `_job_error_text` on self-host, scrubbed of
+credentials (`_scrub_secrets`) and capped at 500 characters. Cloud download
+links in the payload are signed R2 links that expire in 24 h
+(`use_public_base=False`), never the public base.
 Fired once per job from `run_job_wrapper` after the R2 archive so the payload can
 carry durable download links; survives redeploys via the resume manifest.
 `PUBLIC_API_URL` sets the absolute-URL base when behind a proxy.

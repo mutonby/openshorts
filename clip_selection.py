@@ -30,11 +30,11 @@ def lookup_model_prices(model_name):
 def clip_count_targets(n_windows):
     """How many clips to ask the detail pass for, given the shortlist size.
 
-    Measured on prod 3-ago-2026: 408 of 429 jobs (95%) delivered 3 clips or
-    fewer, the mode being ONE, while the prompt was free to return one per
-    shortlisted window. Users who received 1-3 clips came back a second day
-    0.4% of the time; those who received 4-9 came back 16.1% — so the clip
-    count, not the clip quality, is what the retention curve hangs on.
+    Nearly every job delivered 3 clips or fewer, most often ONE, while the
+    prompt was free to return one per shortlisted window, and users who
+    received only a few clips came back far less often than those who
+    received more: the clip count, not the clip quality, is what the
+    retention curve hangs on.
 
     The old prompt biased hard the other way ("prefer one great clip per
     candidate window") and handed the model two unbounded licences to drop
@@ -335,9 +335,13 @@ def clip_duration_bounds():
 
     def _read(name, default):
         try:
-            return float(os.environ.get(name, ""))
+            value = float(os.environ.get(name, ""))
         except ValueError:
             return default
+        if not math.isfinite(value):
+            print(f"⚠️ {name}={os.environ.get(name)!r} is not a finite number; using {default}")
+            return default
+        return value
 
     from recut import MAX_TOTAL_SECONDS
 

@@ -12,6 +12,8 @@ apart on any machine: inside the loop the stall would be the whole scan.
 import asyncio
 import itertools
 import json
+import os
+import threading
 import time
 
 import pytest
@@ -20,7 +22,19 @@ app_module = pytest.importorskip("app")
 
 N = 800                  # manifests
 READ_COST = 0.001        # seconds per manifest read -> ~0.8 s per full scan
-MAX_STALL = 0.15         # what the loop may be held, in seconds
+MAX_STALL = 0.15         # what the loop may be held, in seconds (idle machine)
+READ_THREADS = []        # threads the slow manifest reads ran on
+
+
+def _budget(seconds):
+    """Exact on an idle machine, stretched only by the load actually measured:
+    a busy box must not fail a test whose property (reads off the loop
+    thread) is checked directly as well."""
+    try:
+        per_cpu = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except (OSError, AttributeError):
+        per_cpu = 0.0
+    return seconds * max(1.0, per_cpu)
 
 
 def test_resume_registration_yields_during_large_batches(monkeypatch):
@@ -39,11 +53,11 @@ def test_resume_registration_yields_during_large_batches(monkeypatch):
     worst, _, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
     assert keep == {"reservation"}
     assert registered == [ident for ident, _ in picked]
-    assert worst < MAX_STALL, f"registration held the loop {worst * 1000:.0f} ms"
+    assert worst < _budget(MAX_STALL), f"registration held the loop {worst * 1000:.0f} ms"
 
 
 def test_resume_publishes_the_whole_batch_before_dispatch(monkeypatch, tmp_path):
-    picked = [(f"recovered-{index}", {"cmd": ["python"], "submitted_at": float(48-index)}) for index in range(48)]
+    picked = [(f"recovered-{index}", {"cmd": ["python", "main.py"], "submitted_at": float(48-index)}) for index in range(48)]
     queue = asyncio.PriorityQueue()
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "job_queue", queue)
@@ -90,7 +104,10 @@ def busy_disk(tmp_path, monkeypatch):
         app_module._enqueue_job(f"j{i}", 2)
     real = app_module._read_manifest
 
+    READ_THREADS.clear()
+
     def slow_read(job_id):
+        READ_THREADS.append(threading.get_ident())
         time.sleep(READ_COST)
         return real(job_id)
     monkeypatch.setattr(app_module, "_read_manifest", slow_read)
@@ -124,17 +141,20 @@ def test_reprioritize_keeps_the_loop_responsive(busy_disk):
     worst, took, moved = _worst_stall(lambda: app_module.reprioritize_user_jobs("u7", 1))
     assert moved == sum(1 for i in range(N) if i % 30 == 7)
     assert took > 0.5, "the slow reads did happen"
-    assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"
+    assert READ_THREADS and threading.get_ident() not in READ_THREADS, "a manifest read ran on the loop"
+    assert worst < _budget(MAX_STALL), f"loop held {worst * 1000:.0f} ms"
 
 
 def test_follow_keeps_the_loop_responsive(busy_disk):
     worst, took, _ = _worst_stall(app_module._follow_manifest_priorities)
     assert took > 0.5
-    assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"
+    assert READ_THREADS and threading.get_ident() not in READ_THREADS, "a manifest read ran on the loop"
+    assert worst < _budget(MAX_STALL), f"loop held {worst * 1000:.0f} ms"
 
 
 def test_live_reservations_keep_the_loop_responsive(busy_disk):
     worst, took, live = _worst_stall(app_module._live_reservation_ids)
     assert len(live) == N
     assert took > 0.5
-    assert worst < MAX_STALL, f"loop held {worst * 1000:.0f} ms"
+    assert READ_THREADS and threading.get_ident() not in READ_THREADS, "a manifest read ran on the loop"
+    assert worst < _budget(MAX_STALL), f"loop held {worst * 1000:.0f} ms"

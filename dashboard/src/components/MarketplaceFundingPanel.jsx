@@ -3,7 +3,8 @@ import { marketplaceMoney as money, marketplaceProviderUrl, marketplaceRequestId
 import MarketplaceReferenceRecovery from './MarketplaceReferenceRecovery';
 
 const FUNDING_LABELS = { creating: 'Creating checkout', open: 'Checkout awaiting payment', unconfirmed: 'Checkout creation needs reconciliation',
-    credited: 'Payment verified', expired: 'Checkout expired', refunded: 'Refund verified', partially_refunded: 'Partial refund verified' };
+    credited: 'Payment verified', expired: 'Checkout expired', refunded: 'Refund verified', partially_refunded: 'Partial refund verified',
+    abandoned: 'Abandoned after review (no checkout was created)' };
 
 export default function MarketplaceFundingPanel({ campaign, funding, enabled, disabledReason, busy, onUpdate }) {
     const outstanding = funding.filter((record) => ['creating', 'open', 'unconfirmed'].includes(record.status))

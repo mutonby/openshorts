@@ -7,6 +7,7 @@ import { waitForPoll } from '../lib/jobPoll';
 import ObsChatMarkers from './ObsChatMarkers';
 import ObsGameplayMarkers from './ObsGameplayMarkers';
 import ObsVoiceMarker from './ObsVoiceMarker';
+import { plainError } from '../lib/errors';
 
 export default function LiveReplaysTab({ onOpenReplay }) {
     const [inbox, setInbox] = useState(null);
@@ -44,7 +45,7 @@ export default function LiveReplaysTab({ onOpenReplay }) {
         try {
             await onOpenReplay(id);
         } catch (error) {
-            setOpenError(error.detail || error.message || 'Could not open this replay.');
+            setOpenError(plainError(error, 'Could not open this replay.'));
         } finally {
             setOpening(null);
         }

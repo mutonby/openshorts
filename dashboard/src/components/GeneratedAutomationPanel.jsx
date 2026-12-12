@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ChevronDown, ChevronUp, Clapperboard, Loader2, Plus } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
 
 const ROOT = '/api/local/automation/generated';
 const STATUSES = {
@@ -219,7 +220,7 @@ export default function GeneratedAutomationPanel({ workflow, templates, queue, o
             if (refresh) await onRefresh();
             return result || true;
         } catch (failure) {
-            setError(failure.detail || failure.message || 'Could not update generated videos.');
+            setError(plainError(failure, 'Could not update generated videos.'));
             return null;
         } finally {
             setBusy('');

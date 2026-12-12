@@ -126,8 +126,8 @@ def _queue_lines(now: float) -> list:
         from . import queue_watch
         if now - queue_watch.latest_figures_at[0] <= 900:
             return list(queue_watch.latest_figures)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️  Digest: queue figures unavailable: {type(e).__name__}: {e}")
     return []
 
 
@@ -136,11 +136,21 @@ async def send_daily_digest():
     end = datetime.now(timezone.utc)
     start = end - timedelta(hours=24)
     stats = await _window_stats(start, end)
-    taken = alerts.take_held(end.timestamp())
+    taken = await asyncio.to_thread(alerts.take_held, end.timestamp())
+    text = _format(stats, alerts.summarize_held(taken), _queue_lines(end.timestamp()))
     try:
-        await alerts.send_telegram(
-            _format(stats, alerts.summarize_held(taken), _queue_lines(end.timestamp())),
-            raise_errors=True)
+        # Every configured channel: an email-only setup used to drop the held
+        # alerts with the digest (E-18). With none, the log keeps it.
+        telegram = bool(alerts.settings.telegram_configured)
+        if telegram:
+            await alerts.send_telegram(text, raise_errors=True)
+        if alerts.email_channel():
+            subject, _, body = text.partition("\n")
+            # Retried (raised) only when email is the only channel: with
+            # Telegram already sent, a retry would send it twice.
+            await alerts._email_admin(subject, body, raise_errors=not telegram)
+        elif not telegram:
+            print(f"📊 [DAILY DIGEST, no admin channel configured]\n{text}")
     except Exception:
         alerts.give_back(taken)
         raise

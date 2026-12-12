@@ -665,12 +665,14 @@ async def tick(now=None):
     hold = now < _hold_until
 
     mode_sent = await _send_mode_alerts(mode_events, m, now, lim)
-    lock = _try_lock()
+    # The lock, the state file read and its rewrite are disk I/O on a shared
+    # volume: on a worker thread, not on the event loop (E-22).
+    lock = await asyncio.to_thread(_try_lock)
     if lock is None:
         # The other instance is ticking right now; the brake's alerts are out.
         return ",".join(mode_sent) or None
     try:
-        state = load_state()
+        state = await asyncio.to_thread(load_state)
         queue_state = {k: v for k, v in state.items() if k not in SUB_KEYS}
         kind, new_state = decide(queue_state, m, now, lim, hold)
         # Paid videos late page at once (and so does their recovery); a free
@@ -688,7 +690,7 @@ async def tick(now=None):
         new_state = dict(new_state, asr=asr_sub, rate=rate_sub,
                          rate_samples=samples, rate_sampled_at=sampled_at)
         if new_state != state:
-            save_state(new_state)
+            await asyncio.to_thread(save_state, new_state)
         out = []
         if kind:
             out.append((kind, message(kind, new_state, m, now, lim)))

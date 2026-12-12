@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -26,7 +27,15 @@ def _truncate_bytes(text, max_bytes):
     return encoded[:max_bytes].decode("utf-8", "ignore")
 
 FONT_URL = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSerif/NotoSerif-Bold.ttf"
-FONT_DIR = "fonts"
+# The fonts ship in the repo's fonts/ folder, next to this module: never
+# relative to the working directory (a worker or script started elsewhere
+# would otherwise render every hook in PIL's bitmap font).
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+# SHA-256 of the NotoSerif-Bold.ttf that ships in fonts/. A download is used
+# only if it is that exact file.
+FONT_SHA256 = "3b2086a869bcded2aeb4416fc281ceec9d6ce3c06756cda19f8f763636204e7d"
+FONT_DOWNLOAD_TIMEOUT = 30
+FONT_MAX_BYTES = 8 * 1024 * 1024
 FONT_PATH = os.path.join(FONT_DIR, "NotoSerif-Bold.ttf")
 # Bundled (SIL OFL, see fonts/Montserrat-OFL.txt): the "pill" look's sans.
 PILL_FONT_PATH = os.path.join(FONT_DIR, "Montserrat-ExtraBold.ttf")
@@ -187,22 +196,38 @@ def _break_long_word(draw, word, font, emoji_font, max_width):
     return pieces
 
 def download_font_if_needed():
-    """Downloads a serif font for the hook text if not present."""
-    if not os.path.exists(FONT_DIR):
-        os.makedirs(FONT_DIR)
-    if not os.path.exists(FONT_PATH):
-        print(f"⬇️ Downloading font from {FONT_URL}...")
-        try:
-            # Add user agent to avoid 403s slightly
-            req = urllib.request.Request(
-                FONT_URL, 
-                headers={'User-Agent': 'Mozilla/5.0'}
-            )
-            with urllib.request.urlopen(req) as response, open(FONT_PATH, 'wb') as out_file:
-                out_file.write(response.read())
-            print("✅ Font downloaded.")
-        except Exception as e:
-            print(f"❌ Failed to download font: {e}")
+    """Fetches the serif hook font only when the bundled copy is missing
+    (fonts/ ships it): with a timeout, and kept only if its SHA-256 matches
+    the bundled file's. Anything else is logged and the hook falls back to
+    PIL's default font (logged again where the font is loaded)."""
+    if os.path.exists(FONT_PATH):
+        return
+    print(f"⚠️ Bundled hook font missing at {FONT_PATH}; downloading it from {FONT_URL}")
+    temp = None
+    try:
+        os.makedirs(FONT_DIR, exist_ok=True)
+        req = urllib.request.Request(FONT_URL, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=FONT_DOWNLOAD_TIMEOUT) as response:
+            data = response.read(FONT_MAX_BYTES + 1)
+        if len(data) > FONT_MAX_BYTES:
+            raise ValueError(f"download larger than {FONT_MAX_BYTES} bytes")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != FONT_SHA256:
+            raise ValueError(f"SHA-256 {digest} does not match the bundled font's {FONT_SHA256}")
+        temp = f"{FONT_PATH}.{uuid.uuid4().hex}.part"
+        with open(temp, 'wb') as out_file:
+            out_file.write(data)
+        os.replace(temp, FONT_PATH)
+        temp = None
+        print("✅ Font downloaded and verified.")
+    except Exception as e:
+        print(f"❌ Failed to download the hook font: {type(e).__name__}: {e}")
+    finally:
+        if temp and os.path.exists(temp):
+            try:
+                os.remove(temp)
+            except OSError as e:
+                print(f"⚠️ Could not remove partial font download {temp}: {e}")
 
 # Hook visual styles. Each maps to box fill (RGBA, alpha 0 = no box), text
 # color, and an optional text outline (color, px) for box-less looks.
@@ -309,7 +334,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     try:
         font = ImageFont.truetype(font_path, font_size)
     except Exception as e:
-        print(f"⚠️ Warning: Could not load font {font_path}, using default. Error: {e}")
+        print(f"⚠️ Warning: Could not load hook font {font_path}; falling back to PIL's default "
+              f"bitmap font, so this hook will not look as designed. Error: {type(e).__name__}: {e}")
         font = ImageFont.load_default()
 
     # Emoji handling: render with an emoji-capable font if one exists,

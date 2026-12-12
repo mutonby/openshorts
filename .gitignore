@@ -24,8 +24,21 @@ output/
 .idea/
 .vscode/
 
-# Secrets
+# Secrets (the repository is public)
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*cookies*.txt
+secrets.json
+streams.env
+.aws/
+
+# Test and lint output
+test-results/
+.ruff_cache/
+.pytest_cache/
 
 # Generated metadata
 *_metadata.json

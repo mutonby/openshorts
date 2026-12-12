@@ -6,6 +6,7 @@ import { SOCIAL_PLATFORMS, defaultPlatformFlags, flagsFromList } from '../lib/so
 import StepIndicator from './ui/StepIndicator';
 import SegmentedControl from './ui/SegmentedControl';
 import StarBanner from './StarBanner';
+import { plainError } from '../lib/errors';
 
 const STYLE_OPTIONS = [
   { id: 'ugc', label: 'UGC Natural', desc: 'Authentic, talking to camera' },
@@ -286,7 +287,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
 
       setStep(1);
     } catch (e) {
-      setAnalyzeError(e.message);
+      setAnalyzeError(plainError(e, 'The analysis failed.'));
     } finally {
       setAnalyzing(false);
     }
@@ -345,7 +346,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
       setJobId(data.job_id);
     } catch (e) {
       setGenStatus('failed');
-      setGenLogs((prev) => [...prev, `Error: ${e.detail || e.message}`]);
+      setGenLogs((prev) => [...prev, `Error: ${plainError(e)}`]);
       setGenerating(false);
     }
   };
@@ -426,7 +427,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
       setJobId(data.job_id);
     } catch (e) {
       setGenStatus('failed');
-      setGenLogs((prev) => [...prev, `Retry error: ${e.message}`]);
+      setGenLogs((prev) => [...prev, `Retry error: ${plainError(e)}`]);
       setGenerating(false);
     }
   };
@@ -1499,7 +1500,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                               setPublishResult({ ok: true, msg: isScheduling ? 'Scheduled!' : 'Published!' });
                             } catch (e) {
                               if (e instanceof QuotaError) { openQuotaWall(e, 'saasshorts_post'); return; }
-                              setPublishResult({ ok: false, msg: e.message });
+                              setPublishResult({ ok: false, msg: plainError(e, 'Publishing failed.') });
                             } finally {
                               setPublishing(false);
                             }

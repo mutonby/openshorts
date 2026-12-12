@@ -289,8 +289,8 @@ class VideoEditor:
         if parsed is not None:
             try:
                 return [edit.model_dump() for edit in parsed.edits]
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"⚠️ Gemini edit schema unreadable, trying the raw JSON: {type(e).__name__}: {e}")
 
         text = (getattr(response, "text", None) or "").strip()
         print(f"🔍 DEBUG: Gemini Raw Response:\n{text}")
@@ -383,7 +383,17 @@ class VideoEditor:
             name = part.strip().split("=", 1)[0].strip()
             if name not in cls._ALLOWED_FILTERS:
                 return True
+            # FFmpeg >= 7.1 reads an option's value from a file when its key
+            # starts with '/' (``eq=/contrast=/path``). ffmpeg strips quotes
+            # before it splits the options, so look past them: no key or value
+            # of an allowed filter ever starts with '/'.
+            if cls._OPTION_FROM_FILE.search(part.replace("'", "").replace('"', "")):
+                return True
         return False
+
+    # '/' at the start of an option (after the filter's '=', an option's
+    # '=' or the ':' between options), spaces allowed before it.
+    _OPTION_FROM_FILE = re.compile(r"[=:]\s*/")
 
     @staticmethod
     def _ffmpeg_env():

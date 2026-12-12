@@ -13,7 +13,9 @@ import project_files
 from jsonfile import write_json_atomic
 from local_store import require_local_admin
 
-JOB = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$", re.I)
+# Lowercase only, like project_files.JOB_ID: on a case-insensitive file system
+# an uppercase id would name the same folder past its deleted marker and lease.
+JOB = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
 
 
 def directory(output_dir, job_id):

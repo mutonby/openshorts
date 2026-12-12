@@ -489,7 +489,6 @@ async def _apply_topup(session_obj: dict):
     minutes = int((session_obj.get("metadata") or {}).get("minutes") or 0)
     if minutes <= 0:
         return
-    buyer_email = None
     acquisition = {}
     async with database.session() as s:
         async with s.begin():
@@ -520,9 +519,6 @@ async def _apply_topup(session_obj: dict):
                 user_id=user_id, stripe_session_id=session_id,
                 minutes_total=minutes, minutes_consumed=0,
             ))
-            buyer_email = (await s.execute(
-                select(User.email).where(User.id == user_id)
-            )).scalar_one_or_none()
             acquisition = await _acquisition_properties(s, user_id)
 
     amount_txt = ""
@@ -538,7 +534,7 @@ async def _apply_topup(session_obj: dict):
     analytics.track_revenue(
         user_id, total, session_obj.get("currency"),
         type="topup", source="openshorts", minutes=minutes,
-        stripe_session_id=session_id, email=buyer_email, **acquisition,
+        stripe_session_id=session_id, **acquisition,
     )
 
 
@@ -694,8 +690,8 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
     # Purchase alert: someone just subscribed (trial started or paid outright).
     # Not for 'incomplete': Checkout creates the subscription the moment the
     # user hits pay, before 3DS / the card answer, so that status only says
-    # someone reached the button. About half of them expire unpaid (24 of 53
-    # in the 30 days to 16-sep-2026), and the ones that do pay are announced
+    # someone reached the button. Many of them expire unpaid, and the ones
+    # that do pay are announced
     # by the 'Payment received' alert on invoice.paid, which carries the
     # amount; a second message here would just be noise.
     if became_live(prev_status, now_status):
@@ -871,11 +867,11 @@ async def _track_invoice_revenue(invoice_obj: dict):
         return
     async with database.session() as s:
         user = (await s.execute(
-            select(User.id, User.email).where(User.stripe_customer_id == cust)
+            select(User.id).where(User.stripe_customer_id == cust)
         )).first()
         if user is None:
             return
-        user_id, email = user
+        user_id = user[0]
         plan = interval = None
         sub_id = _invoice_subscription_id(invoice_obj)
         if sub_id:
@@ -892,7 +888,7 @@ async def _track_invoice_revenue(invoice_obj: dict):
         user_id, amount, invoice_obj.get("currency"),
         type=_INVOICE_REVENUE_TYPE.get(reason, "other"), source="openshorts",
         plan=plan, interval=interval, billing_reason=reason or None,
-        stripe_invoice_id=invoice_obj.get("id"), email=email, **acquisition,
+        stripe_invoice_id=invoice_obj.get("id"), **acquisition,
     )
 
 
@@ -913,14 +909,14 @@ async def _track_refund(charge_obj: dict):
         return
     async with database.session() as s:
         user = (await s.execute(
-            select(User.id, User.email).where(User.stripe_customer_id == cust)
+            select(User.id).where(User.stripe_customer_id == cust)
         )).first()
         if user is None:
             return
-        user_id, email = user
+        user_id = user[0]
         acquisition = await _acquisition_properties(s, user_id)
     analytics.track_revenue(
         user_id, -amount, charge_obj.get("currency"),
         type="refund", source="openshorts",
-        stripe_charge_id=charge_obj.get("id"), email=email, **acquisition,
+        stripe_charge_id=charge_obj.get("id"), **acquisition,
     )

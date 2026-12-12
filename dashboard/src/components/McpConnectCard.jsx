@@ -14,10 +14,11 @@ const CLOUD_MCP_URL = 'https://mcp.openshorts.app/mcp';
 // /mcp (neither the Vite dev proxy nor nginx.conf), so an MCP client must
 // talk to the API container itself: VITE_API_URL when it is set, otherwise
 // the backend's default port on the same host.
+// The second value says whether the address is a guess (no VITE_API_URL).
 function localMcpUrl() {
   const u = getApiUrl('/mcp');
-  if (u.startsWith('http')) return u;
-  try { return `${window.location.protocol}//${window.location.hostname}:8000/mcp`; } catch { return 'http://localhost:8000/mcp'; }
+  if (u.startsWith('http')) return { url: u, guessed: false };
+  try { return { url: `${window.location.protocol}//${window.location.hostname}:8000/mcp`, guessed: true }; } catch { return { url: 'http://localhost:8000/mcp', guessed: true }; }
 }
 
 function buildClients({ cloud, url }) {
@@ -79,17 +80,24 @@ function buildClients({ cloud, url }) {
 }
 
 export default function McpConnectCard({ cloud = true, compact = false }) {
-  const url = cloud ? CLOUD_MCP_URL : localMcpUrl();
+  const local = cloud ? { url: CLOUD_MCP_URL, guessed: false } : localMcpUrl();
+  const url = local.url;
   const clients = buildClients({ cloud, url });
   const [active, setActive] = useState(clients[0].id);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const current = clients.find((c) => c.id === active) || clients[0];
 
   const copy = useCallback(() => {
-    navigator.clipboard?.writeText(current.snippet).then(() => {
+    setCopyFailed(false);
+    if (!navigator.clipboard) { setCopyFailed(true); return; }
+    navigator.clipboard.writeText(current.snippet).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    }).catch(() => {});
+    }).catch((error) => {
+      console.error('Copying the MCP snippet failed', error);
+      setCopyFailed(true);
+    });
   }, [current]);
 
   return (
@@ -135,6 +143,12 @@ export default function McpConnectCard({ cloud = true, compact = false }) {
         </button>
       </div>
       {current.note && <p className="text-muted text-xs mt-2">{current.note}</p>}
+      {local.guessed && (
+        <p className="text-muted text-xs mt-2">
+          This address assumes the API runs on port 8000 of this host (its default). If yours runs elsewhere, use that address with /mcp.
+        </p>
+      )}
+      {copyFailed && <p className="text-danger text-xs mt-2" role="alert">This browser blocked the clipboard: select the text and copy it instead.</p>}
     </div>
   );
 }

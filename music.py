@@ -1,6 +1,7 @@
 """User music assets and duration-preserving background audio mixing."""
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -70,14 +71,43 @@ def prepare(raw, filename, directory):
         work.unlink(missing_ok=True)
 
 
+def settings(config):
+    """``config`` (a clip's ``music``, possibly read back from metadata) as
+    checked values: the asset id, volume 0..1, offset 0..MAX_SECONDS and the
+    ducking switch, the bounds the editor's MusicSettings applies to new input.
+    Raises ValueError with a message for the user on anything else, so no
+    text read from a job directory reaches the filter graph."""
+    if not isinstance(config, dict):
+        raise ValueError("The clip's music settings are not readable.")
+    ident = config.get("asset_id")
+    if not isinstance(ident, str) or not re.fullmatch(ID, ident):
+        raise ValueError("Invalid music asset.")
+
+    def number(key, default, hi):
+        value = config.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"The music {key} must be a number.")
+        value = float(value)
+        if not math.isfinite(value) or not 0 <= value <= hi:
+            raise ValueError(f"The music {key} must be between 0 and {hi:g}.")
+        return value
+
+    ducking = config.get("ducking", True)
+    if not isinstance(ducking, bool):
+        raise ValueError("The music ducking setting must be true or false.")
+    return {"asset_id": ident, "volume": number("volume", 0.15, 1.0),
+            "offset": number("offset", 0.0, float(MAX_SECONDS)), "ducking": ducking}
+
+
 def render(path, config):
+    config = settings(config)
     asset, _ = asset_paths(Path(path).parent, config["asset_id"])
     info = export_quality.inspect(path)
     duration = float(info["format"]["duration"])
     has_audio = any(s.get("codec_type") == "audio" for s in info["streams"])
     work = Path(path).with_name(f"temp_music_{uuid.uuid4().hex}.mp4")
     fade = min(0.5, duration / 2)
-    filters = [f"[1:a]atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,volume={config['volume']},"
+    filters = [f"[1:a]atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,volume={config['volume']:.6f},"
                f"afade=t=in:d={fade:.6f},afade=t=out:st={duration-fade:.6f}:d={fade:.6f}[music]"]
     if has_audio:
         # The voice can start late or finish before the picture. Keep its
@@ -93,7 +123,7 @@ def render(path, config):
     else:
         filters.append("[music]alimiter=limit=0.95:level=0:latency=1[a]")
     command = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(path), "-stream_loop", "-1",
-               "-ss", str(config["offset"]), "-i", str(asset), "-filter_complex", ";".join(filters),
+               "-ss", f"{config['offset']:.6f}", "-i", str(asset), "-filter_complex", ";".join(filters),
                "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                "-t", f"{duration:.6f}", "-map_metadata", "-1", "-movflags", "+faststart", str(work)]
     try:

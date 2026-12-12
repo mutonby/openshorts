@@ -576,8 +576,8 @@ def _ai_save_kwargs(img):
         exif[0x0131] = AI_SOFTWARE_TAG                    # Software
         exif[0x010E] = AI_SOFTWARE_TAG                    # ImageDescription
         kwargs["exif"] = exif.tobytes()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ Thumbnail: could not write the AI EXIF tags, keeping the XMP one: {type(e).__name__}: {e}")
     kwargs["xmp"] = AI_XMP_PACKET
     return kwargs
 

@@ -6,6 +6,7 @@ import Modal from './ui/Modal';
 import SegmentedControl from './ui/SegmentedControl';
 import TikTokDraftNotice from './TikTokDraftNotice';
 import PinterestBoardSelect from './PinterestBoardSelect';
+import { plainError } from '../lib/errors';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -165,7 +166,7 @@ export default function ScheduleWeekModal({ isOpen, onClose, onViewCalendar, cli
                     openQuotaWall(e, 'schedule_week');
                     return;
                 }
-                results.push({ index: i, success: false, error: e.message });
+                results.push({ index: i, success: false, error: plainError(e, 'Not scheduled.') });
             }
 
             setProgress({ current: i + 1, total, results: [...results] });

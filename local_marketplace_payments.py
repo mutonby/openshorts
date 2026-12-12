@@ -152,6 +152,24 @@ class Gateway:
     async def transfer_status(self, ident):
         return await self.request("GET", "transfers/" + ident)
 
+    async def find_transfer(self, record, max_pages=20):
+        """The provider transfer made for this payout record, or None when the
+        provider lists none. Raises ProviderError when that cannot be told."""
+        params = {"destination": record["destination"], "limit": "100",
+                  "transfer_group": record.get("transfer_group") or "os_campaign_" + record["campaign_id"]}
+        for _ in range(max_pages):
+            page = await self.request("GET", "transfers", params=params)
+            items = page.get("data")
+            if not isinstance(items, list):
+                raise ProviderError("The payment provider returned an invalid transfer list.")
+            for item in items:
+                if isinstance(item, dict) and (item.get("metadata") or {}).get("payout_id") == record["id"]:
+                    return item
+            if not page.get("has_more") or not items or not isinstance(items[-1], dict) or not items[-1].get("id"):
+                return None
+            params["starting_after"] = str(items[-1]["id"])
+        raise ProviderError("Too many provider transfers to verify this payout; review it in the provider dashboard.")
+
 
 class FundingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -173,6 +191,21 @@ class FundingReconcile(BaseModel):
 class TransferReconcile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     transfer_id: str = Field(pattern=r"^tr_[A-Za-z0-9_]{1,240}$")
+
+
+class ReleaseRequest(BaseModel):
+    """The owner reviewed a refused payout or funding request in the provider
+    dashboard before releasing it."""
+    model_config = ConfigDict(extra="forbid")
+    reviewed_provider_dashboard: bool = Field(strict=True)
+    reason: str = Field(min_length=10, max_length=2000)
+
+
+def transfer_payout_id(submission_id, attempt=0):
+    """A reward's payout id (and so its provider idempotency key): a new one
+    for each attempt after the owner released a refused one."""
+    suffix = f":{int(attempt)}" if attempt else ""
+    return hashlib.sha256(("transfer:" + submission_id + suffix).encode()).hexdigest()[:32]
 
 
 class AccountReconcile(BaseModel):
@@ -447,7 +480,10 @@ class Payments:
 
     async def transfer(self, submission_id):
         gateway = self.gateway()
-        payout_id = hashlib.sha256(("transfer:" + submission_id).encode()).hexdigest()[:32]
+        current_earning = self.store.get("earnings", submission_id) or {}
+        attempt = current_earning.get("payout_attempt") if isinstance(current_earning, dict) else 0
+        attempt = attempt if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0 else 0
+        payout_id = transfer_payout_id(submission_id, attempt)
         previous = self.store.get("payouts", payout_id)
         if previous:
             self.match_provider(previous, gateway)
@@ -598,6 +634,15 @@ class Payments:
         for campaign_id in selected["campaign_allocations"]:
             await self.refresh_campaign_funding(campaign_id)
         identity = hashlib.sha256((gateway.fingerprint + ":" + selected["quote_id"]).encode()).hexdigest()[:32]
+        # A quote whose transfer the owner released keeps its record; the
+        # same rewards quoted again get a new identity (and idempotency key).
+        for attempt in range(1, 51):
+            held = self.store.get("payout_quotes", identity)
+            if not held or held.get("status") != "released":
+                break
+            identity = hashlib.sha256((gateway.fingerprint + ":" + selected["quote_id"] + f":{attempt}").encode()).hexdigest()[:32]
+        else:
+            raise HTTPException(409, "These rewards were released too many times; review them in the provider dashboard.")
         value = {**selected, "id": identity, "creator_display_name": creator["display_name"],
                  "creator_username": creator["username"], "key_fingerprint": gateway.fingerprint, "test_mode": gateway.test_mode,
                  "status": "quoted", "created_at": now(), "expires_at": datetime.fromtimestamp(time.time()+900, timezone.utc).isoformat()}
@@ -737,6 +782,97 @@ class Payments:
             Store.write(connection, "payouts", record["id"], current)
             Store.write(connection, "provider_transfers", result["id"], {"payout_id": record["id"]})
         return {"payout": public_record(current)}
+
+    async def release_payout(self, ident, body):
+        """Release a payout the provider refused (audit F-09): after checking
+        with the provider that no transfer exists for it, its rewards return
+        to "owed" and the campaign reservation is freed. A transfer that does
+        exist is recorded instead."""
+        if not body.reviewed_provider_dashboard:
+            raise HTTPException(400, "Review the payout in the provider dashboard before releasing it.")
+        record = self.store.get("payouts", ident)
+        if not record or record.get("method") != "stripe_connect":
+            raise HTTPException(404, "Provider transfer not found")
+        if record.get("status") == "released":
+            return {"payout": public_record(record)}
+        if record.get("provider_reference"):
+            raise HTTPException(409, "This payout has a provider transfer; reconcile it instead.")
+        started = record.get("started_at")
+        in_flight = record.get("status") == "pending" and not (
+            isinstance(started, (int, float)) and time.time() - started > IDEMPOTENCY_WINDOW)
+        if record.get("status") not in ("unconfirmed", "pending") or in_flight:
+            raise HTTPException(409, "Only a refused or interrupted payout can be released.")
+        gateway = self.gateway()
+        self.match_provider(record, gateway)
+        try:
+            found = await gateway.find_transfer(record)
+        except Exception as error:
+            print(f"⚠️ Marketplace payout {ident}: the provider transfer list could not be read "
+                  f"({type(error).__name__}); the payout was not released.")
+            raise HTTPException(502, "The provider could not confirm that no transfer exists. Try again, "
+                                     "or reconcile the payout from the provider dashboard.") from error
+        if found is not None:
+            if record.get("batch"):
+                return self.finish_batch_transfer(record, found)
+            return self.finish_transfer(record, found)
+        note = body.reason.strip()
+        with self.store.transaction() as connection:
+            current = Store.read(connection, "payouts", ident)
+            if current.get("provider_reference") or current.get("status") not in ("unconfirmed", "pending"):
+                raise HTTPException(409, "This payout changed; review it again.")
+            if current.get("batch"):
+                allocations = current.get("campaign_allocations") or {}
+                earning_ids = list(current.get("earning_ids") or [])
+            else:
+                allocations = {current["campaign_id"]: current["amount_cents"]}
+                earning_ids = [current.get("earning_id", current["submission_id"])]
+            if current.get("reserved"):
+                for campaign_id, allocation in allocations.items():
+                    campaign = Store.read(connection, "campaigns", campaign_id)
+                    if campaign:
+                        campaign["transfer_reserved_cents"] = max(0, campaign.get("transfer_reserved_cents", 0) - allocation)
+                        Store.write(connection, "campaigns", campaign_id, campaign)
+            for earning_id in earning_ids:
+                earning = Store.read(connection, "earnings", earning_id)
+                if earning and earning.get("payout_id") == ident and earning.get("status") == "transferring":
+                    earning["status"] = "owed"
+                    earning.pop("payout_id", None)
+                    if not current.get("batch"):
+                        earning["payout_attempt"] = int(earning.get("payout_attempt") or 0) + 1
+                    Store.write(connection, "earnings", earning_id, earning)
+            if current.get("batch") and current.get("quote_id"):
+                quote = Store.read(connection, "payout_quotes", current["quote_id"])
+                if quote:
+                    quote["status"] = "released"
+                    Store.write(connection, "payout_quotes", current["quote_id"], quote)
+            current.update(status="released", reserved=False, released_at=now(), resolution_note=note,
+                           message="The owner released this refused payout after the provider listed no transfer for it.")
+            Store.write(connection, "payouts", ident, current)
+        print(f"Marketplace payout {ident} released by the owner; its rewards are owed again.")
+        return {"payout": public_record(current)}
+
+    def abandon_funding(self, ident, body):
+        """Abandon a funding request whose checkout creation failed with no
+        session (audit F-09): once its idempotency window has passed no
+        checkout can come back for it, and it stops counting against the
+        campaign budget."""
+        if not body.reviewed_provider_dashboard:
+            raise HTTPException(400, "Review the funding request in the provider dashboard before abandoning it.")
+        with self.store.transaction() as connection:
+            current = Store.read(connection, "funding", ident)
+            if not current:
+                raise HTTPException(404, "Funding request not found")
+            if current.get("status") == "abandoned":
+                return {"funding": public_record(current)}
+            if current.get("status") not in ("unconfirmed", "creating") or current.get("session_id") or current.get("charge_id"):
+                raise HTTPException(409, "Only a funding request without a checkout can be abandoned; verify a checkout with sync instead.")
+            started = current.get("started_at")
+            if not isinstance(started, (int, float)) or time.time() - started <= IDEMPOTENCY_WINDOW:
+                raise HTTPException(409, "Retry this same funding request ID first; it can be abandoned once its idempotency window has passed.")
+            current.update(status="abandoned", abandoned_at=now(), resolution_note=body.reason.strip(),
+                           message="The owner abandoned this funding request; no checkout was created for it.")
+            Store.write(connection, "funding", ident, current)
+        return {"funding": public_record(current)}
 
     async def auto_tick(self):
         config = settings(self.output_dir())

@@ -272,7 +272,15 @@ def condense(start, end, payoff, max_seconds, *, words=()):
             shift = word["e"] - jump_from
             jump_from, jump_to = word["e"], jump_to + shift
         if word["s"] < jump_to < word["e"] and jump_to - word["s"] <= WORD_REACH and word["s"] > jump_from:
-            jump_to = word["s"]
+            # Back to the word's start only while the told clip still fits
+            # the maximum; otherwise the run-up starts after that word.
+            if (jump_from - start) + (new_end - word["s"]) <= high:
+                jump_to = word["s"]
+            else:
+                jump_to = word["e"]
     if jump_to - jump_from < MIN_SKIP or payoff - jump_to < MIN_LEAD or jump_to >= new_end:
         return None
-    return round(new_end, 3), (round(jump_from, 3), round(jump_to, 3))
+    new_end, jump_from, jump_to = round(new_end, 3), round(jump_from, 3), round(jump_to, 3)
+    if (jump_from - start) + (new_end - jump_to) > float(max_seconds):
+        return None
+    return new_end, (jump_from, jump_to)

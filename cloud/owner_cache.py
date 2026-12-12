@@ -107,8 +107,8 @@ def _forget_here(uid) -> None:
     for hook in list(_forget_hooks):
         try:
             hook(uid)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️ owner_cache: a forget hook failed: {type(e).__name__}: {e}")
 
 
 def forget_user(user_id) -> None:

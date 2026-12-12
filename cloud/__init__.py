@@ -25,6 +25,9 @@ def setup_sync(app):
     # Ship this process's log to private storage (off unless LOG_ARCHIVE_BUCKET).
     from . import log_archive
     log_archive.install()
+    # Media tokens, signatures and unsubscribe tokens ride in query strings:
+    # keep them out of the access log whether or not it is archived (E-04).
+    log_archive.install_access_scrubber()
 
     # SessionMiddleware backs the OAuth state handshake.
     from starlette.middleware.sessions import SessionMiddleware

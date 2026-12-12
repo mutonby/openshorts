@@ -18,7 +18,7 @@ already uses for posting) and switches Autopilot on. From then on:
    schedules the best clips on their connected accounts, one a day.
 
 Why this exists: most subscribers used the product on one day and never came
-back (6 of 33 retained subscribers had used it on 3+ distinct days, sep-2026).
+back (few retained subscribers had used it on 3+ distinct days).
 Value that arrives every week without the user doing anything is the lever.
 
 Guard rails, each one a cost that would otherwise scale with the channel:
@@ -39,6 +39,7 @@ tick, and instead of the first ``max_minutes`` of a stream (usually the
 ids are stored as ``twitch:<id>`` so they can never collide with YouTube ids.
 """
 import asyncio
+import hashlib
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -417,9 +418,9 @@ async def is_youtube_short(video_id: str) -> bool:
     """True when YouTube serves this id as a Short.
 
     ``/shorts/<id>`` answers 200 for a Short and redirects to ``/watch`` for a
-    regular video. From the prod servers (EU) YouTube first redirects every
-    request to consent.youtube.com, which read as "not a Short" and let a Short
-    through (22-sep-2026); the SOCS/CONSENT cookies skip that page. Any other
+    regular video. From some regions YouTube first redirects every request to
+    consent.youtube.com, which read as "not a Short" and let a Short through;
+    the SOCS/CONSENT cookies skip that page. Any other
     answer (a bot check) still reads as "not a Short" and the normal
     pipeline's own too-short gate applies.
     """
@@ -557,6 +558,19 @@ async def _drop_run(run_id):
 # --------------------------------------------------------------------------- #
 # Submitting a job through the normal pipeline
 # --------------------------------------------------------------------------- #
+def _synthetic_client(user_id) -> str:
+    """The client address an Autopilot submission arrives from: one per user.
+
+    Without it every in-process submission came from httpx's default
+    127.0.0.1, so all users shared one per-IP rate-limit bucket and one
+    first-video grant (E-16). A unique-local IPv6 (fd00::/8, never global, so
+    geo lookups see no country, as before) derived from the account id keeps
+    each user's submissions in their own bucket and is stable across runs."""
+    digest = hashlib.sha256(f"autopilot:{user_id}".encode()).hexdigest()
+    groups = [digest[i:i + 4] for i in range(0, 28, 4)]
+    return "fd00:" + ":".join(groups)
+
+
 async def _submit(user_id, email, run_id, video_url: str, max_minutes: int,
                   source_range=None) -> dict:
     """``POST /api/process`` in-process, as the user, and record the outcome."""
@@ -578,8 +592,8 @@ async def _submit(user_id, email, run_id, video_url: str, max_minutes: int,
         body.pop("max_minutes", None)
         body["source_start"], body["source_end"] = source_range
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app),
-                                     base_url=base, timeout=600) as client:
+        transport = httpx.ASGITransport(app=_app, client=(_synthetic_client(user_id), 0))
+        async with httpx.AsyncClient(transport=transport, base_url=base, timeout=600) as client:
             resp = await client.post(
                 "/api/process", json=body,
                 headers={"Authorization": f"Bearer {token}",
@@ -643,7 +657,9 @@ async def twitch_stretch(video: dict, max_minutes: int):
     try:
         clips = await asyncio.to_thread(twitch_signals.fetch_viewer_clips,
                                         str(video.get("source_id") or ""))
-    except Exception:
+    except Exception as e:
+        print(f"⚠️  Autopilot: viewer clips unavailable, clipping from the start: "
+              f"{type(e).__name__}: {e}")
         return None
     stretch = twitch_signals.best_stretch(clips, total, length)
     if stretch:

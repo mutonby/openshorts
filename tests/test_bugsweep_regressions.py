@@ -125,10 +125,22 @@ def test_media_download_writes_the_file(tmp_path, monkeypatch):
     assert open(path, "rb").read() == b"PNGDATA"
 
 
-def test_media_download_refuses_private_addresses(tmp_path):
+def test_media_download_refuses_private_addresses(tmp_path, monkeypatch):
+    """The guard itself refuses, before any request: any fetch here (the
+    network stubbed so that reaching it fails the test) means the guard was
+    bypassed. A bare pytest.raises(Exception) also passed with both guards
+    removed, as an unreachable metadata address raises on its own."""
     saasshorts = pytest.importorskip("saasshorts")
-    with pytest.raises(Exception):
+    from security_utils import UnsafeURLError
+    fetched = []
+
+    def network(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, content=b"SECRET")
+    _mock_httpx_client(monkeypatch, saasshorts, network)
+    with pytest.raises(UnsafeURLError):
         saasshorts._download_media("http://169.254.169.254/latest/meta-data", str(tmp_path / "x"), 5.0)
+    assert fetched == []
     assert not (tmp_path / "x").exists()
 
 

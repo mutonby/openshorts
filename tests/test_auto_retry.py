@@ -1,7 +1,7 @@
 """Transient failures retry by themselves; a shutdown never fails a job.
 
-22-sep-2026: 30-60% of jobs per hour failed at peak on a full GPU, and a
-deploy's drain timeout marked six running jobs failed and refunded at once.
+At peak, a large share of jobs failed on a full GPU, and a deploy's drain
+timeout marked several running jobs failed and refunded at once.
 Users saw "failed" for problems that were entirely ours.
 """
 import asyncio
@@ -26,7 +26,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "AUTO_RETRY_DELAY_SECONDS", 0)
     calls = {"settled": [], "enqueued": []}
 
-    async def fake_settle(job_id, job=None):
+    async def fake_settle(job_id, job=None, **_options):
         calls["settled"].append(job_id)
     for name in ("_archive_managed_job", "_notify_job_webhook", "_record_job_alert",
                  "_track_proxy_usage", "_notify_clips_ready", "_notify_clip_activity"):

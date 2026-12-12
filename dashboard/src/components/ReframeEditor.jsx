@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Loader2, RotateCcw, AlertCircle, Play, Pause, Columns2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
 import Modal from './ui/Modal';
 import LayoutPresetEditor from './LayoutPresetEditor';
 
@@ -61,7 +62,10 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed, show
                     Object.entries(salvos).map(([k, v]) => [Number(k), v])
                 ));
             } catch (e) {
-                if (alive) setError(e?.message || 'Could not read the scenes of this clip.');
+                if (alive) {
+                    console.error('Reading the clip scenes failed', e);
+                    setError(plainError(e, 'Could not read the scenes of this clip.'));
+                }
             } finally {
                 if (alive) setLoading(false);
             }
@@ -138,7 +142,8 @@ function ReframeSession({ jobId, clipIndex, clipTitle, onClose, onReframed, show
             if (onReframed) onReframed(clipIndex, res);
             onClose();
         } catch (e) {
-            if (active.current) setError(e.detail || 'The re-render failed.');
+            console.error('Reframe re-render failed', e);
+            if (active.current) setError(plainError(e, 'The re-render failed.'));
         } finally {
             if (active.current) setSaving(false);
         }

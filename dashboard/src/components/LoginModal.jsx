@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { readPendingPlan } from '../lib/pendingPlan';
 import { track } from '../lib/analytics';
 import Modal from './ui/Modal';
+import { plainError } from '../lib/errors';
 
 // Sign-in modal: magic link (email) + Google OAuth.
 // `queued` says the visitor pressed "get free clips" before signing in and the
@@ -71,7 +72,7 @@ export default function LoginModal({ onClose, queued = false }) {
       if (passwordRequired) setNeedsPassword(true);
       else setSent(true);
     } catch (err) {
-      setError(err.message || 'Something went wrong.');
+      setError(plainError(err, 'Something went wrong.'));
     } finally {
       setBusy(false);
     }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { getApiUrl } from '../config';
 import { timecode } from '../lib/highlightPoints';
+import { plainError } from '../lib/errors';
 
 const EXPORT_STATUS = {
     queued: 'Early export queued',
@@ -43,7 +44,7 @@ export default function DiscoveryPreview({ preview, onExport, retry }) {
         try {
             await onExport();
         } catch (error) {
-            setExportError(error.detail || error.message || 'Could not start the early export.');
+            setExportError(plainError(error, 'Could not start the early export.'));
         } finally {
             setExporting(false);
         }

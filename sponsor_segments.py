@@ -260,7 +260,8 @@ def _video_duration(url) -> Optional[float]:
         kept = source_cache.info_get(url) or {}
         value = (kept.get("info") or {}).get("duration")
         return float(value) if _number(value) and value > 0 else None
-    except Exception:
+    except Exception as e:  # noqa: BLE001 - the length is optional here
+        print(f"⚠️ sponsor_segments: no stored duration ({type(e).__name__}: {e})")
         return None
 
 

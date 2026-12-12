@@ -22,6 +22,24 @@ Cloud entitlements.
   Remote administration requires explicit `LOCAL_ALLOW_REMOTE_ADMIN=1`,
   `LOCAL_ADMIN_HOSTS`, and, for a browser, `LOCAL_ADMIN_ORIGINS`. These settings
   identify a trusted private deployment; they are not multi-user authentication.
+  `LOCAL_ADMIN_PEERS` names the peers that count as this computer (addresses,
+  networks, or names resolved through local DNS; docker-compose ships
+  `frontend`, its dashboard container). `LOCAL_ALLOW_REMOTE_ADMIN=1` trusts
+  every peer and logs a warning once.
+- The API answers only its own host names (`localhost`, the loopback
+  addresses, `backend`, `openshorts.internal`) plus those in `ALLOWED_HOSTS`,
+  `ALLOWED_ORIGINS` and `LOCAL_ADMIN_HOSTS`; any other Host gets a 403 before a
+  route runs. Private-network addresses need `LOCAL_ALLOW_PRIVATE_NETWORK=1`.
+- Marketplace owner actions for a payout or funding left unconfirmed:
+  `POST /api/local/marketplace/payouts/{id}/release` and
+  `POST /api/local/marketplace/funding/{id}/abandon`, body
+  `{"reviewed_provider_dashboard": true, "reason": "..."}`. Release asks the
+  provider first: a transfer it finds is recorded, otherwise the reward is owed
+  again under a new idempotency key. The overview takes `limit`, `offset` and
+  `campaign_id` and reports `totals` and `truncated` per collection.
+- Creation presets can be deleted
+  (`DELETE /api/local/creation-presets/{recipes|brand-kits}/{id}`); a preset's
+  history keeps its newest 50 versions.
 - State normally lives under the output directory's `.local-workflows` folder.
   Different OS users use separate private state. If the output volume is not
   writable, private state uses the user's state directory. `LOCAL_STATE_DIR`

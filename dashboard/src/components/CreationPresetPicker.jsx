@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { apiJson } from '../lib/api';
+import { plainError } from '../lib/errors';
+import { normalisePresets, presetsAfterDelete } from '../lib/creationPresets';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -18,11 +20,13 @@ export default function CreationPresetPicker({ kind, label, settings, onApply })
 
     useEffect(() => {
         const request = new AbortController();
-        apiJson(path, { signal: request.signal }).then(setLibrary).catch(err => {
-            if (!request.signal.aborted) setError(err.detail || 'Could not load saved settings.');
+        apiJson(path, { signal: request.signal }).then(value => setLibrary(normalisePresets(value))).catch(err => {
+            if (request.signal.aborted) return;
+            console.error(`Creation presets: loading ${kind} failed`, err);
+            setError(plainError(err, 'Could not load saved settings.'));
         });
         return () => request.abort();
-    }, [path]);
+    }, [path, kind]);
 
     function applyVersion(preset) {
         setName(preset?.name || '');
@@ -43,13 +47,14 @@ export default function CreationPresetPicker({ kind, label, settings, onApply })
         setBusy(true);
         setError('');
         try {
-            setLibrary(await apiJson(path));
+            setLibrary(normalisePresets(await apiJson(path)));
             setSelected('');
             setRevision(null);
             setHistory(null);
             setMessage('Library refreshed. Choose a saved entry to load its latest version.');
         } catch (err) {
-            setError(err.detail || 'Could not refresh the library.');
+            console.error(`Creation presets: refreshing ${kind} failed`, err);
+            setError(plainError(err, 'Could not refresh the library.'));
         } finally {
             setBusy(false);
         }
@@ -72,7 +77,8 @@ export default function CreationPresetPicker({ kind, label, settings, onApply })
             setHistory(null);
             setMessage(`Saved ${updated.name} · version ${updated.revision}.`);
         } catch (err) {
-            setError(err.detail || 'Could not save these settings.');
+            console.error(`Creation presets: saving ${kind} failed`, err);
+            setError(plainError(err, 'Could not save these settings.'));
         } finally {
             setBusy(false);
         }
@@ -83,16 +89,53 @@ export default function CreationPresetPicker({ kind, label, settings, onApply })
         setError('');
         try {
             const data = await apiJson(`${path}/${saved.id}/versions`);
-            if (data.versions[0]?.revision !== saved.revision) {
+            if (!Array.isArray(data?.versions) || data.versions[0]?.revision !== saved.revision) {
                 setError('This entry has a newer version. Refresh the library to load it.');
                 return;
             }
             setHistory(data.versions);
         } catch (err) {
-            setError(err.detail || 'Could not load version history.');
+            console.error(`Creation presets: loading versions failed`, err);
+            setError(plainError(err, 'Could not load version history.'));
         } finally {
             setBusy(false);
         }
+    }
+
+    // Deleting removes every version of a saved entry; a 404 means it was
+    // already gone, so the list is read again instead of showing an error.
+    async function remove() {
+        if (!saved || !window.confirm(`Delete "${saved.name}" and all its versions? Clips already made keep their settings.`)) return;
+        setBusy(true);
+        setError('');
+        setMessage('');
+        const gone = saved;
+        try {
+            await apiJson(`${path}/${encodeURIComponent(gone.id)}`, { method: 'DELETE' });
+            setLibrary(current => presetsAfterDelete(current, gone.id));
+            setMessage(`Deleted ${gone.name}.`);
+        } catch (err) {
+            if (err?.status === 404) {
+                try {
+                    setLibrary(normalisePresets(await apiJson(path)));
+                    setMessage(`${gone.name} was already deleted. The list is up to date.`);
+                } catch (reload) {
+                    console.error(`Creation presets: reloading ${kind} failed`, reload);
+                    setLibrary(current => presetsAfterDelete(current, gone.id));
+                    setError(plainError(reload, 'It was already deleted, but the list could not be reloaded.'));
+                }
+            } else {
+                console.error(`Creation presets: deleting ${kind} ${gone.id} failed`, err);
+                setError(plainError(err, 'Could not delete it.'));
+                return;
+            }
+        } finally {
+            setBusy(false);
+        }
+        setSelected('');
+        setRevision(null);
+        setHistory(null);
+        setName('');
     }
 
     return <section className="min-w-0 space-y-2 rounded-input border border-rule bg-paper p-3">
@@ -123,6 +166,8 @@ export default function CreationPresetPicker({ kind, label, settings, onApply })
                             onClick={() => save(false)}>Save as new</button>
                         {saved && <button type="button" className="btn-ghost text-xs" disabled={busy || !name.trim()}
                             onClick={() => save(true)}>Save revision</button>}
+                        {saved && <button type="button" className="btn-quiet text-xs text-danger" disabled={busy}
+                            onClick={remove}>Delete</button>}
                     </div>
                     {saved && (history ? <label className="block text-xs text-muted">
                         {label} version

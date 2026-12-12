@@ -3,6 +3,11 @@
 Serve this app behind the configured marketplace's HTTPS origin. It exposes
 only creator routes and compiled static website assets, never video projects,
 provider settings, the editor API, MCP, or internal worker routes.
+
+Behind a reverse proxy, start uvicorn with ``--forwarded-allow-ips <proxy
+address>`` (or ``FORWARDED_ALLOW_IPS``; the default trusts only 127.0.0.1) so
+the creator rate limits see each creator's address instead of the proxy's.
+Logins and password changes are also limited per account.
 """
 import os
 import re

@@ -232,7 +232,12 @@ def sync_views(rows):
         if not isinstance(row, dict) or not row.get("request_id"):
             continue
         key = (str(row["request_id"]), row.get("platform"), row.get("post_id") or row.get("post_url"))
-        totals[key] = max(totals.get(key, 0.0), social_metrics.row_views(row))
+        views = _view_count(social_metrics.row_views(row))
+        if views is None:
+            print(f"⚠️ learning: ignored a view count that is not a finite non-negative number "
+                  f"(request {str(row['request_id'])[:64]!r}).")
+            continue
+        totals[key] = max(totals.get(key, 0.0), views)
     per_request = {}
     for (request_id, _platform, _post), views in totals.items():
         per_request[request_id] = per_request.get(request_id, 0.0) + views
@@ -251,9 +256,42 @@ def sync_views(rows):
     return len(changed)
 
 
+def _view_count(value):
+    """A view count as a finite non-negative float, or None."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _feature(data, name):
+    try:
+        value = float(data.get(name, 0.0)) if isinstance(data, dict) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
 def _matrix(rows):
     import numpy as np
-    return np.array([[float(json.loads(f).get(name, 0.0)) for name in FEATURES] for f in rows], dtype="float64")
+    out = []
+    for f in rows:
+        try:
+            data = json.loads(f)
+        except (TypeError, ValueError):
+            data = {}
+        out.append([_feature(data, name) for name in FEATURES])
+    return np.array(out, dtype="float64").reshape(len(out), len(FEATURES))
+
+
+def _all_finite(*values):
+    for value in values:
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            if not isinstance(item, (int, float)) or isinstance(item, bool) or not math.isfinite(item):
+                return False
+    return True
 
 
 def _fit_ridge(x, y, alpha=1.0):
@@ -293,6 +331,8 @@ def _refit(path):
     with _db() as db:
         viewed = db.execute("""SELECT features, views FROM examples WHERE views IS NOT NULL
             ORDER BY updated DESC, key LIMIT ?""", (MAX_TRAINING_EXAMPLES,)).fetchall()
+        # A non-finite or negative count (stored before it was checked) is left out.
+        viewed = [(f, v) for f, v in viewed if _view_count(v) is not None]
         judged = [] if len(viewed) >= MIN_VIEWS else db.execute(
             """SELECT features, approved FROM examples WHERE approved IS NOT NULL
             ORDER BY updated DESC, key LIMIT ?""", (MAX_TRAINING_EXAMPLES,),
@@ -319,6 +359,9 @@ def _refit(path):
         scale = {}
     model = {"kind": kind, "features": list(FEATURES), "mean": mean.tolist(), "std": std.tolist(),
              "weights": weights.tolist(), "examples": len(rows), "scale": scale, "fitted_at": time.time()}
+    if not _all_finite(model["mean"], model["std"], model["weights"], list(scale.values())):
+        print(f"⚠️ learning: the {kind} model came out with non-finite numbers; the previous model is kept.")
+        return None
     write_json_atomic(path, model)
     _model_cache["mtime"] = None
     return kind
@@ -334,7 +377,16 @@ def model():
     if _model_cache["mtime"] != mtime:
         try:
             data = json.loads(path.read_text())
-            if data.get("features") != list(FEATURES):
+            if not isinstance(data, dict) or data.get("features") != list(FEATURES):
+                data = None
+            elif (data.get("kind") not in ("views", "approvals")
+                  or not all(isinstance(data.get(k), list) for k in ("mean", "std", "weights"))
+                  or len(data["mean"]) != len(FEATURES) or len(data["std"]) != len(FEATURES)
+                  or len(data["weights"]) != len(FEATURES) + 1
+                  or not _all_finite(data["mean"], data["std"], data["weights"])
+                  or not isinstance(data.get("scale", {}), dict)
+                  or not _all_finite(list((data.get("scale") or {}).values()))):
+                print(f"⚠️ learning: ignored {path}: not a valid model (missing or non-finite numbers).")
                 data = None
         except (OSError, ValueError):
             data = None
@@ -349,8 +401,10 @@ def score(clip):
     if not m:
         return None
     f = features(clip)
-    z = [(f[name] - mu) / sd for name, mu, sd in zip(m["features"], m["mean"], m["std"])]
+    z = [(f[name] - mu) / (sd or 1.0) for name, mu, sd in zip(m["features"], m["mean"], m["std"])]
     raw = sum(w * v for w, v in zip(m["weights"], z)) + m["weights"][-1]
+    if not math.isfinite(raw):
+        return None
     if m["kind"] == "approvals":
         return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, raw))))
     low, high = m["scale"].get("low", 0.0), m["scale"].get("high", 1.0)

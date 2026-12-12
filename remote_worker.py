@@ -462,7 +462,9 @@ def valid(job_dir, claim):
     data = read(job_dir)
     if not data or not isinstance(claim, str) or not claim:
         return None
-    if not hmac.compare_digest(str(data.get("claim") or ""), claim):
+    # Bytes: compare_digest raises TypeError on non-ASCII str (a 500).
+    if not hmac.compare_digest(str(data.get("claim") or "").encode("utf-8", "replace"),
+                               claim.encode("utf-8", "replace")):
         return None
     return data
 

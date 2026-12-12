@@ -22,10 +22,12 @@
        eyeballed): Google truncates past roughly that width, and a truncated
        description is a worse answer than a shorter deliberate one. -->
   <title>OpenShorts: Free AI Clip Maker &amp; Clipping Tool, Open Source</title>
-  <!-- On the owner's own computer the app is Klipperz from the first paint
-       (main.jsx does the same once it loads); the public site is unchanged. -->
+  <!-- On a self-host install (any host but the upstream domain: localhost, a
+       LAN name or IP, the owner's domain) the app is Klipperz from the first
+       paint; main.jsx does the same once it loads. The hosted site on the
+       upstream domain is unchanged. Same test as lib/brand.js isUpstreamHost. -->
   <script>
-    if (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
+    if (!/(^|\.)openshorts\.app$/i.test(location.hostname.replace(/\.$/, ''))) {
       document.title = "Klipperz";
       var icon = document.querySelector('link[rel="icon"]');
       icon.type = "image/svg+xml";
