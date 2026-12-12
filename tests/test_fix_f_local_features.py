@@ -74,6 +74,7 @@ def test_the_scraper_refuses_a_page_past_its_cap(monkeypatch):
 
 
 def test_the_scraper_still_reads_an_ordinary_page(monkeypatch):
+    pytest.importorskip("bs4")
     import saasshorts
     import security_utils
 

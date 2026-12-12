@@ -30,7 +30,7 @@ def scene(seed, light=1.0):
 
 
 def test_a_fade_through_black_is_a_cut(monkeypatch):
-    import scene_detection
+    scene_detection = pytest.importorskip("scene_detection")
     monkeypatch.setattr(scene_detection, "_predict", lambda frames: (_ for _ in ()).throw(ImportError()))
     a, b = scene(1), scene(2)
     fade = [(a * (1 - k / 8)).astype(np.uint8) for k in range(8)] + [(b * (k / 8)).astype(np.uint8) for k in range(8)]
@@ -40,7 +40,7 @@ def test_a_fade_through_black_is_a_cut(monkeypatch):
 
 
 def test_a_dark_scene_that_stays_the_same_is_not_a_fade(monkeypatch):
-    import scene_detection
+    scene_detection = pytest.importorskip("scene_detection")
     monkeypatch.setattr(scene_detection, "_predict", lambda frames: (_ for _ in ()).throw(ImportError()))
     a = scene(1)
     dip = [(a * 0.1).astype(np.uint8)] * 6  # lights out, then back on in the same place

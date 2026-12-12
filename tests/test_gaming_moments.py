@@ -170,7 +170,7 @@ def test_leads_are_on_the_stretch_clock():
 
 
 def test_hard_cuts_without_the_neural_detector(monkeypatch):
-    import scene_detection
+    scene_detection = pytest.importorskip("scene_detection")
     monkeypatch.setattr(scene_detection, "_predict", lambda frames: (_ for _ in ()).throw(ImportError()))
     rng = np.random.default_rng(1)
     a, b = (np.kron(rng.integers(0, 255, (9, 16, 3)), np.ones((3, 3, 1))).astype(np.uint8) for _ in range(2))

@@ -2,6 +2,7 @@
 spending guards, clip length band, cut past the end, auto-replacement."""
 import json
 import math
+import os
 import shutil
 import subprocess
 import threading
@@ -248,7 +249,8 @@ def test_the_vision_pass_stops_at_a_spending_limit(monkeypatch, tmp_path):
 
 def test_the_job_exits_with_the_limit_message():
     """main's analysis step turns the refusal into its own message."""
-    with open(__import__("main").__file__) as handle:
+    # Read as text, not imported: it runs where main's heavy imports are absent (CI).
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")) as handle:
         src = handle.read()
     assert 'except ai_usage_refusal() as e:\n' in src and 'sys.exit(f"❌ {e}")' in src
 

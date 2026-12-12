@@ -236,7 +236,6 @@ def scrape_website(url: str) -> dict:
 
 
 def _scrape_website(url: str) -> dict:
-    from bs4 import BeautifulSoup
     from security_utils import assert_public_url
 
     # SSRF guard: reject non-http(s) / private / metadata hosts, and re-validate
@@ -260,6 +259,7 @@ def _scrape_website(url: str) -> dict:
         if page is None:
             raise RuntimeError("The website redirected too many times.")
 
+    from bs4 import BeautifulSoup  # only once the page is in and within its cap
     soup = BeautifulSoup(page, "html.parser")
 
     # Remove non-content elements

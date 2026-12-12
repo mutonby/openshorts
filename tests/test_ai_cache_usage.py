@@ -207,7 +207,7 @@ def test_a_failed_call_is_recorded_and_raised(monkeypatch):
 # --------------------------------------------------------------------------
 
 def test_the_clip_picker_answers_once_for_the_same_prompt(monkeypatch):
-    import main
+    main = pytest.importorskip("main")
     import gemini_worker
     from pydantic import BaseModel
 
@@ -232,7 +232,7 @@ def test_the_clip_picker_answers_once_for_the_same_prompt(monkeypatch):
 
 
 def test_a_refused_call_is_not_retried(monkeypatch):
-    import main
+    main = pytest.importorskip("main")
 
     tries = []
 
@@ -275,7 +275,7 @@ def test_the_moment_check_is_asked_once_per_footage_and_question(monkeypatch, tm
 
 
 def test_a_transcript_is_made_once_per_file_and_settings(monkeypatch, tmp_path):
-    import main
+    main = pytest.importorskip("main")
     import transcribe_backends
 
     media = tmp_path / "a.mp4"
