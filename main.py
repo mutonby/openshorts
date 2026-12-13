@@ -45,7 +45,7 @@ import yt_account
 import twitch_signals
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
-                            detail_plan, vision_targets,
+                            detail_plan, max_clips_per_job, vision_targets,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best,
                             vision_segments)
@@ -3089,8 +3089,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         client = genai.Client(api_key=api_key)
         model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
         if llm_route.wants("clips"):
-            print(f"\U0001f916  Text passes routed to xAI ({llm_route.model_name()}), "
-                  f"{model_name} answering any call xAI does not.")
+            route = llm_route.configured_route("clips")
+            label = "xAI" if route == "xai" else "OpenRouter"
+            print(f"\U0001f916  Text passes routed to {label} ({llm_route.provider_model(route)}), "
+                  f"{model_name} answering any call {label} does not.")
     print(f"\U0001f916  Model: {model_name} | language: {language}")
 
     # Full word list — ground truth for snapping cut points.
@@ -3441,8 +3443,9 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
             return max(1, int(os.environ.get(name, "")))
         except ValueError:
             return default
-    v_min_clips = _env_int("CLIP_TARGET_MIN", 3)
-    v_max_clips = max(v_min_clips, _env_int("CLIP_TARGET_MAX", 15))
+    cap = max_clips_per_job()
+    v_min_clips = min(cap, _env_int("CLIP_TARGET_MIN", 3))
+    v_max_clips = min(cap, max(v_min_clips, _env_int("CLIP_TARGET_MAX", 15)))
     v_min_secs, v_max_secs = clip_duration_bounds()
 
     segments = vision_segments(video_duration, VISION_SEGMENT_SECONDS, VISION_MAX_SEGMENTS)

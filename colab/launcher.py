@@ -62,7 +62,7 @@ BGUTIL_SCRIPT = HOME / "bgutil" / "server" / "build" / "generate_once.js"
 APT_PACKAGES = ["ffmpeg", "fontconfig", "fonts-liberation", "fonts-noto-core",
                 "fonts-noto-color-emoji", "libgles2", "libegl1"]
 SECRET_NAMES = ("GEMINI_API_KEY", "YOUTUBE_COOKIES", "UPLOAD_POST_API_KEY",
-                "ELEVENLABS_API_KEY", "FAL_KEY")
+                "ELEVENLABS_API_KEY", "FAL_KEY", "OPENROUTER_API_KEY")
 # Files save_to_drive never copies: scratch and anything this big (the
 # downloaded source, usually; clips are tens of MB).
 DRIVE_MAX_MB = 500

@@ -288,7 +288,7 @@ const pollJob = async (jobId) => {
 
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
-  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, serverGeminiKey, uploadPostOptional, serverKeys, loading: authLoading } = useAuth();
+  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, serverGeminiKey, uploadPostOptional, serverKeys, openRouterModel: openRouterDefaultModel, loading: authLoading } = useAuth();
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -347,6 +347,15 @@ function App() {
     if (stored) return decrypt(stored);
     return '';
   });
+
+  // Self-host: which model reads the transcript for the clip passes. OpenRouter
+  // answers first and Gemini whatever it does not (llm_route on the server).
+  const [llmProvider, setLlmProvider] = useState(() => localStorage.getItem('llmProvider_v1') || 'gemini');
+  const [openRouterKey, setOpenRouterKey] = useState(() => {
+    const stored = localStorage.getItem('openRouterKey_v1');
+    return stored ? decrypt(stored) : '';
+  });
+  const [openRouterModel, setOpenRouterModel] = useState(() => localStorage.getItem('openRouterModel_v1') || '');
 
   const [uploadUserId, setUploadUserId] = useState(() => localStorage.getItem('uploadUserId') || '');
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
@@ -854,6 +863,13 @@ function App() {
   }, [falKey]);
 
   useEffect(() => {
+    localStorage.setItem('llmProvider_v1', llmProvider);
+    localStorage.setItem('openRouterModel_v1', openRouterModel);
+    if (openRouterKey) localStorage.setItem('openRouterKey_v1', encrypt(openRouterKey));
+    else localStorage.removeItem('openRouterKey_v1');
+  }, [llmProvider, openRouterKey, openRouterModel]);
+
+  useEffect(() => {
     if ((uploadPostKey || isManaged || serverKeys.uploadPost) && userProfiles.length === 0) {
       fetchUserProfiles({ silent: true });
     }
@@ -1283,6 +1299,10 @@ function App() {
       // BYOK sends the Gemini header; managed users rely on the bearer token
       // that apiFetch attaches automatically.
       const headers = apiKey ? { 'X-Gemini-Key': apiKey } : {};
+      // Self-host: the clip passes on OpenRouter for this job (key from here
+      // or the server's OPENROUTER_API_KEY). The Cloud edition never sends it.
+      const useOpenRouter = !billingEnabled && llmProvider === 'openrouter';
+      if (useOpenRouter && openRouterKey) headers['X-OpenRouter-Key'] = openRouterKey;
 
       // Advanced generation controls: only sent when the user set them, so the
       // default request stays byte-identical to the pre-feature one.
@@ -1302,6 +1322,8 @@ function App() {
         // The stretch picked under the cost line (seconds); absent = whole video.
         source_start: data.sourceStart ?? null,
         source_end: data.sourceEnd ?? null,
+        llm_provider: useOpenRouter ? 'openrouter' : null,
+        llm_model: useOpenRouter && openRouterModel ? openRouterModel : null,
       };
 
       if (data.type === 'url') {
@@ -1901,6 +1923,67 @@ function App() {
               ) : (
                 <>
               <KeyInput onKeySet={setApiKey} savedKey={apiKey} serverKey={serverGeminiKey} />
+
+              <div className="card p-4 sm:p-6 mt-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-input bg-paper3 flex items-center justify-center shrink-0">
+                      <Sparkles size={16} className="text-brass" />
+                    </div>
+                    <h2 className="text-base font-medium text-ink lowercase">Clip-picking model</h2>
+                  </div>
+                  <span className="readout">optional</span>
+                </div>
+                <p className="text-xs text-muted mb-4 leading-relaxed">
+                  The model that reads the transcript, picks the moments and writes the titles.
+                  With <strong>OpenRouter</strong>, it answers first and Gemini answers any call it
+                  can&apos;t (a free model&apos;s daily limit, an offer that ended), so a job never fails on it.
+                  Watching the video and choosing layouts stay on Gemini, so a Gemini key is still needed.
+                </p>
+                <div className="space-y-4">
+                  <div className="flex gap-2">
+                    {[['gemini', 'Gemini'], ['openrouter', 'OpenRouter']].map(([value, label]) => (
+                      <button
+                        key={value}
+                        onClick={() => setLlmProvider(value)}
+                        className={llmProvider === value ? 'btn-primary py-2 px-4 text-sm' : 'btn-quiet py-2 px-4 text-sm'}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {llmProvider === 'openrouter' && (
+                    <>
+                      <label className="block text-sm text-muted">
+                        OpenRouter API Key{!openRouterKey && serverKeys.openRouter && <span className="text-ok"> — set on the server</span>}
+                      </label>
+                      <input
+                        type="password"
+                        value={openRouterKey}
+                        onChange={(e) => setOpenRouterKey(e.target.value.trim())}
+                        className="input-field"
+                        placeholder="sk-or-..."
+                      />
+                      <label className="block text-sm text-muted">Model</label>
+                      <input
+                        type="text"
+                        value={openRouterModel}
+                        onChange={(e) => setOpenRouterModel(e.target.value.trim())}
+                        className="input-field"
+                        placeholder={openRouterDefaultModel || 'meta/muse-ember-1.1:free'}
+                      />
+                      <p className="text-xs text-muted leading-relaxed">
+                        Empty uses <code>{openRouterDefaultModel || 'meta/muse-ember-1.1:free'}</code>. Models ending
+                        in <code>:free</code> cost nothing but OpenRouter caps how many requests they take a day; past
+                        that, Gemini answers. Keys: <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer" className="text-brass underline">openrouter.ai/keys</a>.
+                      </p>
+                      {!openRouterKey && !serverKeys.openRouter && (
+                        <p className="text-xs text-warn">Add an OpenRouter key, or jobs will be refused while OpenRouter is selected.</p>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
 
               <div className="card p-4 sm:p-6 mt-8">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
