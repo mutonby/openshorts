@@ -189,6 +189,16 @@ whenever it does not.
   on whatever the server is configured for; a remote worker never gets the key
   (`remote_worker._OPTION_NAMES`). `/api/config` reports `serverKeys.openRouter`
   (yes/no) and `openRouterModel`.
+- **Without a Gemini key** (the request carries none and the server has none)
+  there is no Gemini to fall back on, so `llm_job_env(..., gemini=False)` runs
+  the job as an OpenAI-compatible server job instead (`llm_backend`, the local
+  LLM mode): `LLM_PROVIDER=openai`, `LLM_BASE_URL` = OpenRouter, `LLM_MODEL`,
+  `LLM_API_KEY`, `LLM_SCORE_BATCH=8` (a hosted model's context, and fewer calls
+  against a free model's daily cap), `LLM_TIMEOUT=180`. `/api/process` accepts
+  it without a Gemini key; the frame-based stages degrade as in that mode
+  (layout picker and screen detector say "none", a silent video fails with a
+  message), and a refusal from OpenRouter fails the job after the usual
+  retries. The dashboard counts a set OpenRouter key as enough to run.
 - **No spending guard**: the xAI balance and budgets do not apply. OpenRouter
   has its own breaker in the shared state (`openrouter_breaker_*`, xAI's keys
   untouched): `daily_limit` (a free model's daily request cap, 429) and `gone`

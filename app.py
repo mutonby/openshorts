@@ -128,13 +128,18 @@ def self_host_key(name):
 _LLM_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 
 
-def llm_job_env(provider, model, header_key):
+def llm_job_env(provider, model, header_key, gemini=True):
     """One job's choice of text model for its clip passes, as env for its
     process. Self-host only (the Cloud edition ignores it): ``openrouter``
     routes the scoring and detail passes through OpenRouter with Gemini
     answering any call it does not (llm_route); ``gemini`` or nothing leaves
     the server's own routing alone. The key comes from ``X-OpenRouter-Key`` or
-    the server's OPENROUTER_API_KEY."""
+    the server's OPENROUTER_API_KEY.
+
+    Without a Gemini key (``gemini=False``) there is nothing to fall back on,
+    so the job runs the way an OpenAI-compatible server does (llm_backend,
+    pointed at OpenRouter): the clip passes there alone, the frame-based
+    stages degrading as they do with a local model."""
     provider = str(provider or "").strip().lower()
     if BILLING_ENABLED or provider in ("", "gemini"):
         return {}
@@ -147,6 +152,13 @@ def llm_job_env(provider, model, header_key):
     model = str(model or "").strip() or llm_route.provider_model("openrouter")
     if not _LLM_MODEL_ID.match(model):
         raise HTTPException(status_code=400, detail="llm_model is not a model id")
+    if not gemini:
+        # A hosted model with a large context: Gemini's batch size, not the
+        # 3 windows a call meant for a small local model (fewer requests
+        # against a free model's daily cap).
+        return {"LLM_PROVIDER": "openai", "LLM_BASE_URL": llm_route.OPENROUTER_BASE_URL,
+                "LLM_MODEL": model, "LLM_API_KEY": key, "LLM_SCORE_BATCH": "8",
+                "LLM_TIMEOUT": "180"}
     return {"LLM_ROUTE_CLIPS": "openrouter", "OPENROUTER_API_KEY": key, "OPENROUTER_MODEL": model}
 
 
@@ -6553,12 +6565,12 @@ async def process_endpoint(
     llm_model: Optional[str] = Form(None),
 ):
     api_key = await resolve_gemini(request)
-    if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
-        # Self-host with an OpenAI-compatible server configured needs no
-        # Google key for the core pipeline: the moment picker runs there and
-        # the frame-based stages degrade on their own (layout_picker returns
-        # "none", silent videos fail with a message that says why).
-        raise gemini_missing_error()
+    # Self-host with an OpenAI-compatible server configured (or OpenRouter
+    # chosen for this job, checked below once the body is read) needs no
+    # Google key for the core pipeline: the moment picker runs there and the
+    # frame-based stages degrade on their own (layout_picker returns "none",
+    # silent videos fail with a message that says why).
+    gemini_optional = bool(api_key) or (llm_backend.active() and not BILLING_ENABLED)
 
     ack_flag = str(acknowledged).lower() in ("1", "true", "yes")
     force_low = str(force_low_quality).lower() in ("1", "true", "yes")
@@ -6596,7 +6608,10 @@ async def process_endpoint(
 
     # The text model for the clip passes: refused here, before anything is
     # written, when OpenRouter is asked for without a key or a usable model id.
-    llm_env = llm_job_env(llm_provider, llm_model, request.headers.get("X-OpenRouter-Key"))
+    llm_env = llm_job_env(llm_provider, llm_model, request.headers.get("X-OpenRouter-Key"),
+                          gemini=bool(api_key))
+    if not gemini_optional and "LLM_BASE_URL" not in llm_env:
+        raise gemini_missing_error()
 
     # Normalize output format (auto = keep pipeline default).
     if output_format not in ("vertical", "horizontal", "square"):
@@ -6690,8 +6705,11 @@ async def process_endpoint(
 
     if llm_env:
         env.update(llm_env)
-        print(f"[llm] job={job_id} clip passes on OpenRouter ({llm_env['OPENROUTER_MODEL']}), "
-              "Gemini answering any call it does not")
+        if "LLM_BASE_URL" in llm_env:
+            print(f"[llm] job={job_id} clip passes on OpenRouter only ({llm_env['LLM_MODEL']}): no Gemini key")
+        else:
+            print(f"[llm] job={job_id} clip passes on OpenRouter ({llm_env['OPENROUTER_MODEL']}), "
+                  "Gemini answering any call it does not")
 
     # Optional layouts are per job. The renderer reads these at import time in
     # the subprocess, so they must be set before Popen — same path WATERMARK

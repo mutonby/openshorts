@@ -1051,7 +1051,10 @@ function App() {
   // one whose own GEMINI_API_KEY is set (a .env, Colab Secrets): the API uses
   // it when the request carries none. A server that sets UPLOAD_POST_OPTIONAL
   // (Colab) makes clips without an Upload-Post key; posting still needs one.
-  const geminiOk = !!apiKey || !!localLlm || serverGeminiKey;
+  // OpenRouter with a key can run a job on its own (no Gemini key): the server
+  // then sends the clip passes there with nothing to fall back on.
+  const openRouterReady = !billingEnabled && llmProvider === 'openrouter' && (!!openRouterKey || !!serverKeys.openRouter);
+  const geminiOk = !!apiKey || !!localLlm || serverGeminiKey || openRouterReady;
   const uploadPostOk = !!uploadPostKey || uploadPostOptional || serverKeys.uploadPost;
   const keysMissing = !billingEnabled && (!geminiOk || !uploadPostOk);
   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
@@ -1969,9 +1972,11 @@ function App() {
                 </div>
                 <p className="text-xs text-muted mb-4 leading-relaxed">
                   The model that reads the transcript, picks the moments and writes the titles.
-                  With <strong>OpenRouter</strong>, it answers first and Gemini answers any call it
-                  can&apos;t (a free model&apos;s daily limit, an offer that ended), so a job never fails on it.
-                  Watching the video and choosing layouts stay on Gemini, so a Gemini key is still needed.
+                  <strong> OpenRouter</strong> works with or without a Gemini key. With one, Gemini answers
+                  any call OpenRouter can&apos;t (a free model&apos;s daily limit, an offer that ended) and
+                  still watches silent videos and picks layouts. Without one, OpenRouter does all of the
+                  picking: layouts stay on the standard face-tracked crop, a video with no speech can&apos;t
+                  be clipped, and a job fails if OpenRouter refuses it.
                 </p>
                 <div className="space-y-4">
                   <div className="flex gap-2">
@@ -1990,12 +1995,12 @@ function App() {
                       <label className="block text-sm text-muted">
                         OpenRouter API Key{!openRouterKey && serverKeys.openRouter && <span className="text-ok"> — set on the server</span>}
                       </label>
-                      <input
-                        type="password"
-                        value={openRouterKey}
-                        onChange={(e) => setOpenRouterKey(e.target.value.trim())}
-                        className="input-field"
+                      <KeyInput
+                        bare
+                        title="OpenRouter API Key"
                         placeholder="sk-or-..."
+                        savedKey={openRouterKey}
+                        onKeySet={(k) => setOpenRouterKey(k.trim())}
                       />
                       <label className="block text-sm text-muted">Model</label>
                       <input

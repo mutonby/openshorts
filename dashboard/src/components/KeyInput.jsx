@@ -1,7 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Key, Eye, EyeOff, Check } from 'lucide-react';
 
-export default function KeyInput({ onKeySet, savedKey, serverKey = false }) {
+// The Gemini key card by default. ``bare`` renders only the field and its Set
+// Key button, for a key that lives inside another card (OpenRouter's).
+export default function KeyInput({
+    onKeySet, savedKey, serverKey = false, bare = false,
+    title = 'Gemini API Key', placeholder = 'AIzaSy...',
+}) {
     const [key, setKey] = useState(savedKey || '');
     const [isVisible, setIsVisible] = useState(false);
     const [isSaved, setIsSaved] = useState(!!savedKey);
@@ -17,15 +22,7 @@ export default function KeyInput({ onKeySet, savedKey, serverKey = false }) {
         }
     };
 
-    return (
-        <div className="card p-4 sm:p-6 mb-8 animate-fade">
-            <div className="flex items-center gap-3 mb-4">
-                <div className="p-2 bg-paper3 rounded-input text-brass">
-                    <Key size={18} />
-                </div>
-                <h2 className="font-display lowercase text-lg text-ink">Gemini API Key</h2>
-            </div>
-
+    const field = (
             <div className="flex flex-col sm:flex-row gap-3">
                 <div className="relative sm:flex-1">
                     <input
@@ -35,7 +32,8 @@ export default function KeyInput({ onKeySet, savedKey, serverKey = false }) {
                             setKey(e.target.value);
                             setIsSaved(false);
                         }}
-                        placeholder="AIzaSy..."
+                        placeholder={placeholder}
+                        aria-label={title}
                         className="input-field pr-12 font-mono"
                     />
                     <button
@@ -53,6 +51,20 @@ export default function KeyInput({ onKeySet, savedKey, serverKey = false }) {
                     {isSaved ? <><Check size={14} /> Ready</> : 'Set Key'}
                 </button>
             </div>
+    );
+
+    if (bare) return field;
+
+    return (
+        <div className="card p-4 sm:p-6 mb-8 animate-fade">
+            <div className="flex items-center gap-3 mb-4">
+                <div className="p-2 bg-paper3 rounded-input text-brass">
+                    <Key size={18} />
+                </div>
+                <h2 className="font-display lowercase text-lg text-ink">{title}</h2>
+            </div>
+
+            {field}
             <p className="mt-3 text-xs text-muted">
                 {serverKey && !savedKey && (
                     <span className="text-ok">This server already has a Gemini key: setting one here is optional.<br /></span>
