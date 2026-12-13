@@ -553,7 +553,7 @@ def _thinking_config_from_env(model_name: str):
         if raw.isdigit():
             return genai_types.ThinkingConfig(thinking_budget=int(raw))
         if raw in ("low", "high"):
-            if model_name.startswith("gemini-3"):
+            if model_name.startswith(("gemini-3", "gemini-4")):
                 return genai_types.ThinkingConfig(thinking_level=raw)
             return genai_types.ThinkingConfig(thinking_budget=2048 if raw == "low" else 8192)
     except Exception as e:

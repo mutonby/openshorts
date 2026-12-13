@@ -40,7 +40,7 @@ DEFAULT_VOICES = {
 }
 
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL_SAAS") or os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL_SAAS") or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 
 
 # ═══════════════════════════════════════════════════════════════════════

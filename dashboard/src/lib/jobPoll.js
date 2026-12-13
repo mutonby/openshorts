@@ -7,11 +7,13 @@
 // logs, so a gone job ends the poll at once. Any other failure (network drop,
 // 5xx during a deploy) is retried, up to a ceiling of consecutive misses.
 
-// 404 = purged or not yours, 403 = not yours, 410 = gone.
-export const JOB_GONE_STATUSES = [403, 404, 410];
+// 404 = purged or not yours (app.py returns 404, never 403), 410 = gone.
+// A 403 comes from a reverse proxy (e.g. Colab's iframe session expiring),
+// not from OpenShorts clearing the job.
+export const JOB_GONE_STATUSES = [404, 410];
 
-// Consecutive non-"gone" failures before giving up: ~2 minutes at 2 s a poll,
-// longer than a deploy handover takes to answer again.
+// Consecutive non-"gone" failures before pausing polls and asking the user to
+// reconnect: ~2 minutes at 2 s a poll, longer than a deploy handover takes.
 export const MAX_POLL_FAILURES = 60;
 
 export class JobPollError extends Error {
@@ -22,11 +24,12 @@ export class JobPollError extends Error {
   }
 }
 
-// 'gone'  → stop polling, clear the saved session, point the user at History.
-// 'retry' → keep polling.
+// 'gone'         → stop polling, clear the saved session, point the user at History.
+// 'disconnected' → pause polling without wiping the project; offer a Retry button.
+// 'retry'        → keep polling.
 export function pollFailureAction(error, consecutiveFailures) {
   const status = error && typeof error.status === 'number' ? error.status : null;
   if (status !== null && JOB_GONE_STATUSES.includes(status)) return 'gone';
-  if (consecutiveFailures >= MAX_POLL_FAILURES) return 'gone';
+  if (status === 403 || consecutiveFailures >= MAX_POLL_FAILURES) return 'disconnected';
   return 'retry';
 }

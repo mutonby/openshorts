@@ -268,7 +268,7 @@ def pick(video_path, video_duration, frames=None):
     if not api_key:
         return "none"
 
-    model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+    model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.5-flash-lite'
     print("🎛️  Choosing a layout for this video…")
     try:
         # Inside the try on purpose: the contract above is that this never

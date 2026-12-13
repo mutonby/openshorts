@@ -128,7 +128,7 @@ def _ask_gemini(frames, prompt, api_key):
     import gemini_worker
 
     client = genai.Client(api_key=api_key)
-    model_name = os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite"
+    model_name = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
     parts = [genai_types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in frames]
     response = client.models.generate_content(
         model=model_name,

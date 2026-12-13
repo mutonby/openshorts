@@ -1,0 +1,21 @@
+{
+  "vod_id": "2952188930",
+  "channel_login": "ironmouse",
+  "vod_url": "https://www.twitch.tv/videos/2952188930",
+  "vod_title": "Sample Indie VTuber VOD",
+  "vod_duration_seconds": 7200,
+  "target_clips": 10,
+  "gemini_model": "gemini-4-hydrogen",
+  "windows": [
+    [300, 600],
+    [900, 1200],
+    [1500, 1800],
+    [2100, 2400],
+    [2700, 3000],
+    [3300, 3600],
+    [3900, 4200],
+    [4500, 4800],
+    [5100, 5400],
+    [5700, 6000]
+  ]
+}

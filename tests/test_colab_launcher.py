@@ -79,7 +79,61 @@ def test_server_env(tmp_path):
     assert env["GEMINI_API_KEY"] == "key"
     assert "YOUTUBE_COOKIES" not in env and "_gpu" not in env
     assert env["BGUTIL_SCRIPT_PATH"] == str(tmp_path / "gen.js")
+    # Colab VM resource caps + GPU acceleration defaults.
+    assert env["FFMPEG_THREADS"] == "2"
+    assert env["MAX_CONCURRENT_JOBS"] == "1"
+    assert env["ASR_HOST_SLOTS"] == "1"
+    assert env["TRANSCRIBE_BACKEND"] == "parakeet"
+    assert env["ASR_LANGUAGE_PROBE"] == "1"
+    assert env["WHISPER_DEVICE"] == "cuda"
+    assert env["WHISPER_COMPUTE"] == "float16"
+    assert env["WHISPER_MODEL"] == "large-v3-turbo"
+    assert env["FFMPEG_ENCODER"] == "auto"
     assert base == {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/usr/lib/x"}  # not mutated
+
+
+def test_server_env_cpu_and_explicit_overrides(tmp_path):
+    cpu_env = launcher.server_env(
+        {"PATH": "/usr/bin"}, {"_gpu": False},
+        repo=tmp_path / "repo", venv=tmp_path / "venv", cache=tmp_path / "cache")
+    assert cpu_env["FFMPEG_THREADS"] == "2"
+    assert cpu_env["MAX_CONCURRENT_JOBS"] == "1"
+    assert "WHISPER_DEVICE" not in cpu_env
+    assert "TRANSCRIBE_BACKEND" not in cpu_env
+    assert "FFMPEG_ENCODER" not in cpu_env
+
+    # Explicit user overrides in base env are respected.
+    custom = launcher.server_env(
+        {"PATH": "/usr/bin", "WHISPER_MODEL": "small", "TRANSCRIBE_BACKEND": "whisper"},
+        {"_gpu": True},
+        repo=tmp_path / "repo", venv=tmp_path / "venv", cache=tmp_path / "cache")
+    assert custom["WHISPER_MODEL"] == "small"
+    assert custom["TRANSCRIBE_BACKEND"] == "whisper"
+    assert custom["WHISPER_DEVICE"] == "cuda"
+
+
+def test_load_colab_secrets_populates_unset_keys_silently(monkeypatch):
+    monkeypatch.setattr(launcher, "_settings", {"GEMINI_API_KEY": "existing"})
+    monkeypatch.setattr(launcher, "_secret", lambda name: {"GEMINI_API_KEY": "from-secret", "YOUTUBE_COOKIES": "cookies"}.get(name))
+    launcher._load_colab_secrets()
+    assert launcher._settings["GEMINI_API_KEY"] == "existing"
+    assert launcher._settings["YOUTUBE_COOKIES"] == "cookies"
+
+
+def test_run_prompts_for_gemini_key_in_colab_when_missing(monkeypatch, tmp_path):
+    fake_py = tmp_path / "python"
+    fake_py.write_text("")
+    monkeypatch.setattr(launcher, "_venv_python", lambda: fake_py)
+    monkeypatch.setattr(launcher, "_settings", {})
+    monkeypatch.setattr(launcher, "_secret", lambda name: None)
+    monkeypatch.setattr(launcher, "in_colab", lambda: True)
+    import getpass
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": " AIzaTestKey ")
+    try:
+        launcher.run(str(tmp_path / "missing.mp4"))
+    except FileNotFoundError:
+        pass
+    assert launcher._settings["GEMINI_API_KEY"] == "AIzaTestKey"
 
 
 def test_clip_results_in_order_with_titles(tmp_path):
@@ -112,8 +166,9 @@ def test_files_for_drive(tmp_path):
 def test_notebook_uses_the_launcher():
     nb = json.loads((ROOT / "colab" / "OpenShorts.ipynb").read_text())
     code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
-    for call in ("osc.setup(", "osc.configure(", "osc.start(", "osc.run(", "osc.save_to_drive("):
+    for call in ("osc.setup(", "osc.start(", "osc.run(", "osc.save_to_drive("):
         assert call in code
+    assert "osc.configure(" not in code  # secrets load automatically in start()/run()
     called = set(re.findall(r"osc\.(\w+)\(", code))
     assert called <= {n for n in dir(launcher) if not n.startswith("_")}, called
     assert nb["metadata"]["accelerator"] == "GPU"
@@ -175,10 +230,20 @@ def _fake_colab(monkeypatch):
     output.serve_kernel_port_as_iframe = lambda port, path="/", width="100%", height="400", cache_in_notebook=False: \
         calls.append(("iframe", port, path, height))
     output.eval_js = lambda js: calls.append(("eval_js", js)) or "https://proxied.example"
+    google = types.ModuleType("google")
     colab = types.ModuleType("google.colab")
     colab.output = output
+    google.colab = colab
+    monkeypatch.setitem(sys.modules, "google", google)
     monkeypatch.setitem(sys.modules, "google.colab", colab)
     monkeypatch.setitem(sys.modules, "google.colab.output", output)
+    ipython = types.ModuleType("IPython")
+    ip_display = types.ModuleType("IPython.display")
+    ip_display.HTML = lambda html: html
+    ip_display.display = lambda obj: calls.append(("display", obj))
+    ipython.display = ip_display
+    monkeypatch.setitem(sys.modules, "IPython", ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", ip_display)
     monkeypatch.setattr(launcher, "_running_pid", lambda: 1234)
     monkeypatch.setattr(launcher, "_ready", lambda timeout=2: True)
     return calls

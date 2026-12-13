@@ -3087,7 +3087,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                   "(set it, or point LLM_BASE_URL at an OpenAI-compatible server).")
             return None
         client = genai.Client(api_key=api_key)
-        model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+        model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.5-flash-lite'
         if llm_route.wants("clips"):
             route = llm_route.configured_route("clips")
             label = "xAI" if route == "xai" else "OpenRouter"
@@ -3434,7 +3434,7 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
             print("❌ Error: GEMINI_API_KEY not found.")
         return None
     client = genai.Client(api_key=api_key)
-    model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+    model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.5-flash-lite'
 
     # The vision path has no scoring windows to derive a count from, so the
     # env targets (user request) apply directly over the classic 3-15.

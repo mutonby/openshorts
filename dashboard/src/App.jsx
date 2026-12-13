@@ -431,6 +431,9 @@ function App() {
   const [sessionRecovered, setSessionRecovered] = useState(false);
   // The job a restored session was polling is no longer on the server.
   const [jobGone, setJobGone] = useState(false);
+  // Polling paused due to a proxy 403 or sustained connection loss (job not wiped).
+  const [pollDisconnected, setPollDisconnected] = useState(false);
+  const [pollRetryNonce, setPollRetryNonce] = useState(0);
   const [showScheduleWeek, setShowScheduleWeek] = useState(false);
   // Clip editor overlay: index of the clip being edited, or null.
   const [editingClip, setEditingClip] = useState(null);
@@ -951,6 +954,7 @@ function App() {
         try {
           const data = await pollJob(jobId);
           failures = 0;
+          setPollDisconnected(false);
           console.log("Job status:", data);
 
           // Update results if available (real-time)
@@ -984,7 +988,8 @@ function App() {
         } catch (e) {
           console.error("Polling error", e);
           failures += 1;
-          if (pollFailureAction(e, failures) === 'gone') {
+          const action = pollFailureAction(e, failures);
+          if (action === 'gone') {
             stop();
             // Back to idle (which drops the saved session) and on to History,
             // where a finished job's clips are kept.
@@ -992,6 +997,11 @@ function App() {
             setSessionRecovered(false);
             setJobGone(true);
             if (historyAvailableRef.current) setActiveTab('history');
+          } else if (action === 'disconnected') {
+            // Proxy session expired (403) or sustained network/server drop:
+            // pause polling WITHOUT wiping the project so the user can retry.
+            stop();
+            setPollDisconnected(true);
           }
         }
         inFlight = false;
@@ -999,13 +1009,13 @@ function App() {
     };
     if ((status === 'processing' || status === 'completed') && jobId) {
       document.addEventListener('visibilitychange', onVisible);
-      timer = setTimeout(tick, 2000);
+      timer = setTimeout(tick, pollRetryNonce > 0 ? 0 : 2000);
     }
     return () => {
       stop();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [status, jobId, refreshMe]);
+  }, [status, jobId, refreshMe, pollRetryNonce]);
 
 
   // silent: background auto-fetch — never alert(), just log. Managed users need
@@ -1450,6 +1460,7 @@ function App() {
 
   const handleReset = () => {
     setJobGone(false);
+    setPollDisconnected(false);
     // Flush any pending edit-state sync before dropping the project: the clips
     // themselves are already archived to R2 as they were edited.
     flushClipState();
@@ -1849,6 +1860,28 @@ function App() {
               className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
             >
               <X size={16} />
+            </button>
+          </div>
+        )}
+
+        {/* Polling paused due to a proxy 403 or sustained connection drop: keep the project open. */}
+        {pollDisconnected && (
+          <div role="status" className="mx-3 sm:mx-6 mt-2 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex items-start justify-between gap-3 animate-fade shrink-0">
+            <div className="flex items-start sm:items-center gap-2 text-sm text-ink2 flex-wrap min-w-0">
+              <RotateCcw size={16} className="text-brass shrink-0 mt-0.5 sm:mt-0" />
+              <span className="font-medium">Connection paused</span>
+              <span className="text-muted text-xs">
+                Your job may still be running on the server. Click Retry (or re-run the dashboard cell on Colab) to reconnect.
+              </span>
+            </div>
+            <button
+              onClick={() => {
+                setPollDisconnected(false);
+                setPollRetryNonce((n) => n + 1);
+              }}
+              className="px-3 py-1 text-xs font-medium rounded bg-brass text-paper hover:opacity-90 transition-opacity shrink-0"
+            >
+              Retry connection
             </button>
           </div>
         )}

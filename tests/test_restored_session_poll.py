@@ -37,12 +37,14 @@ def _decide(cases):
 
 
 def test_purged_or_foreign_job_stops_the_poll_at_once():
-    assert _decide([[404, 1], [403, 1], [410, 1]]) == ["gone", "gone", "gone"]
+    assert _decide([[404, 1], [410, 1]]) == ["gone", "gone"]
+    # 403 comes from a reverse proxy (e.g. Colab iframe auth expiry), never app.py.
+    assert _decide([[403, 1]]) == ["disconnected"]
 
 
 def test_transient_failures_keep_polling_until_the_ceiling():
     assert _decide([[502, 1], [500, 5], [None, 1], [None, 59]]) == ["retry"] * 4
-    assert _decide([[502, 60], [None, 60]]) == ["gone", "gone"]
+    assert _decide([[502, 60], [None, 60]]) == ["disconnected", "disconnected"]
 
 
 def test_app_ends_the_poll_and_drops_the_saved_session():
@@ -50,10 +52,12 @@ def test_app_ends_the_poll_and_drops_the_saved_session():
     poll = src[src.index("const pollJob"):src.index("function App()")]
     assert "throw new JobPollError(res.status)" in poll
     effect = src[src.index("pollFailureAction(e, failures)") - 400:
-                 src.index("pollFailureAction(e, failures)") + 600]
+                 src.index("pollFailureAction(e, failures)") + 800]
     assert "failures += 1" in effect
     assert "stop();" in effect     # ends the self-scheduling poll
     # handleReset sets status to idle, which removes the saved session.
     assert "handleResetRef.current()" in effect
     assert "setActiveTab('history')" in effect
     assert "setJobGone(true)" in effect
+    assert "action === 'disconnected'" in effect
+    assert "setPollDisconnected(true)" in effect

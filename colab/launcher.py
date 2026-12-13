@@ -130,7 +130,7 @@ def nvidia_library_dirs(site_dirs):
 
 
 def server_env(base, settings, *, repo=REPO, venv=VENV, cache=CACHE, port=PORT,
-               cuda_dirs=(), bgutil_script=None):
+               cuda_dirs=(), bgutil_script=None, gpu=None):
     """The environment the API and its job processes run with."""
     env = dict(base)
     path = [str(repo / "bin"), str(venv / "bin"), env.get("PATH", "")]
@@ -150,6 +150,21 @@ def server_env(base, settings, *, repo=REPO, venv=VENV, cache=CACHE, port=PORT,
         # Clips need only Gemini here; the Upload-Post key is for posting.
         "UPLOAD_POST_OPTIONAL": "1",
     })
+    # Bound CPU/RAM/VRAM on Colab's 2-vCPU / ~12 GB RAM / 15 GB T4 VM so a
+    # heavy render cannot starve uvicorn or OOM-kill the API process.
+    env.setdefault("FFMPEG_THREADS", "2")
+    env.setdefault("MAX_CONCURRENT_JOBS", "1")
+    env.setdefault("ASR_HOST_SLOTS", "1")
+    use_gpu = bool(settings.get("_gpu")) if gpu is None else bool(gpu)
+    if use_gpu:
+        # Use the Colab GPU for transcription (Parakeet on CUDA + language
+        # probe, with CUDA float16 Whisper fallback) and NVENC video encoding.
+        env.setdefault("TRANSCRIBE_BACKEND", "parakeet")
+        env.setdefault("ASR_LANGUAGE_PROBE", "1")
+        env.setdefault("WHISPER_DEVICE", "cuda")
+        env.setdefault("WHISPER_COMPUTE", "float16")
+        env.setdefault("WHISPER_MODEL", "large-v3-turbo")
+        env.setdefault("FFMPEG_ENCODER", "auto")
     if bgutil_script:
         env["BGUTIL_SCRIPT_PATH"] = str(bgutil_script)
     for name in SECRET_NAMES:
@@ -425,13 +440,22 @@ def configure(gemini_api_key=None, youtube_cookies_file=None, ask=True, **keys):
         _say("   The dashboard is running with the old keys: osc.stop() then osc.start().")
 
 
+def _load_colab_secrets():
+    """Silently pull any unset keys from Colab Secrets (no interactive prompt)."""
+    for name in SECRET_NAMES:
+        if not _settings.get(name):
+            value = _secret(name)
+            if value:
+                _settings[name] = value
+
+
 def _env():
-    cuda = []
-    if _settings.get("_gpu", has_gpu()):
-        cuda = nvidia_library_dirs(_site_dirs(_venv_python()))
+    gpu = bool(_settings.get("_gpu", has_gpu()))
+    cuda = nvidia_library_dirs(_site_dirs(_venv_python())) if gpu else []
     bgutil = _settings.get("_bgutil") or BGUTIL_SCRIPT
     return server_env(os.environ, _settings, cuda_dirs=cuda,
-                      bgutil_script=bgutil if Path(bgutil).exists() else None)
+                      bgutil_script=bgutil if Path(bgutil).exists() else None,
+                      gpu=gpu)
 
 
 # --- the dashboard ----------------------------------------------------------
@@ -477,11 +501,14 @@ def start(wait=180, view="notebook", height=900):
     if not _running_pid():
         if not _venv_python().exists():
             raise RuntimeError("Run the install cell (osc.setup()) first.")
+        _load_colab_secrets()
         if not _settings.get("GEMINI_API_KEY"):
-            _say("⚠️ No Gemini key yet (osc.configure()): the dashboard will ask for one.")
+            _say("ℹ️ No GEMINI_API_KEY in Colab Secrets — paste your key in the dashboard.")
         HOME.mkdir(parents=True, exist_ok=True)
+        env = _env()
+        gpu_note = "GPU: Parakeet + CUDA Whisper + NVENC" if env.get("WHISPER_DEVICE") == "cuda" else "CPU mode"
         log = open(LOG, "ab")
-        _server = subprocess.Popen([str(_venv_python()), "serve.py"], cwd=REPO, env=_env(),
+        _server = subprocess.Popen([str(_venv_python()), "serve.py"], cwd=REPO, env=env,
                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         PID.write_text(str(_server.pid))
         deadline = time.time() + wait
@@ -491,9 +518,11 @@ def start(wait=180, view="notebook", height=900):
             if time.time() > deadline:
                 raise RuntimeError(f"The API did not answer in {wait} s:\n{logs(40, show=False)}")
             time.sleep(1)
+        _say(f"✅ API up on port {PORT} ({gpu_note}; log: {LOG})")
     elif not _ready(timeout=10):
         raise RuntimeError(f"The API is running but not answering:\n{logs(40, show=False)}")
-    _say(f"✅ API up on port {PORT} (log: {LOG})")
+    else:
+        _say(f"✅ API up on port {PORT} (log: {LOG})")
     if not in_colab():
         return f"http://127.0.0.1:{PORT}/#app"
     if view == "notebook":
@@ -569,8 +598,12 @@ def run(source, output_format="auto", show=3, out_dir=None):
     [(clip path, title)]."""
     if not _venv_python().exists():
         raise RuntimeError("Run the install cell (osc.setup()) first.")
+    _load_colab_secrets()
+    if not _settings.get("GEMINI_API_KEY") and in_colab():
+        from getpass import getpass
+        _settings["GEMINI_API_KEY"] = getpass("Gemini API key (aistudio.google.com/app/apikey): ").strip()
     if not _settings.get("GEMINI_API_KEY"):
-        raise RuntimeError("No Gemini key: run the keys cell (osc.configure()) first.")
+        raise RuntimeError("No Gemini key: add GEMINI_API_KEY in Colab Secrets or call osc.configure().")
     is_link = str(source).startswith(("http://", "https://"))
     if not is_link and not Path(source).is_file():
         raise FileNotFoundError(source)
