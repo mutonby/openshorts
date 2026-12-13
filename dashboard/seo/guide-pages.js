@@ -172,7 +172,7 @@ again and again for running one yourself:</p>
 <li><strong>Control.</strong> The output is opinionated. If you disagree with how it reframes or where it cuts, having the source means you change it instead of filing a feature request.</li>
 </ul>
 <p>The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe,
-YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.</p>
+YOLOv8, FFmpeg and Google Gemini 4 Hydrogen, with a React dashboard.</p>
 <h3>What is the licence?</h3>
 <p>MIT for the core application, which means you can use it commercially, modify
 it and redistribute it. The <code>cloud/</code> directory, which holds billing,

@@ -68,7 +68,7 @@ Import `kaggle/OpenShorts_Kaggle.ipynb` into Kaggle, edit `JOB_CONFIG` in Cell 1
 | `keep_original` | keep downloaded source in `/kaggle/working` | `false` |
 | `publish` | `{"user": "...", "platforms": ["youtube", "tiktok"], "clips": "all"}` | `None` |
 | `webhook_url` | URL to POST `manifest.json` on completion | `None` |
-| `gemini_model` | override `GEMINI_MODEL` (default `gemini-3.5-flash-lite`) | `None` |
+| `gemini_model` | override `GEMINI_MODEL` (default `gemini-4-hydrogen`) | `None` |
 
 ## Output format (`manifest.json`)
 
