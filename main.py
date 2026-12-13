@@ -115,8 +115,7 @@ _yolo_device_ready = False
 # Use standard Face Detection (BlazeFace) for speed. Each worker thread gets
 # its own lightweight FaceDetection instance via _mp_local so CLIP_WORKERS
 # run face detection in full parallel with zero lock contention.
-mp_face_detection = mp.solutions.face_detection
-face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+face_detection = mediapipe_compat.face_detection(model_selection=1, min_detection_confidence=0.5)
 _DEFAULT_FACE_DETECTION = face_detection
 _mp_local = threading.local()
 
@@ -451,7 +450,7 @@ def _get_face_detector():
     det = getattr(_mp_local, "face_detection", None)
     if det is None:
         with _MP_INIT_LOCK:
-            det = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+            det = mediapipe_compat.face_detection(model_selection=1, min_detection_confidence=0.5)
         _mp_local.face_detection = det
     return det
 
@@ -3220,7 +3219,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         # Self-hosted text model: no Google key needed for this stage.
         client = None
         model_name = llm_backend.model_name()
-        print(f"\U0001f916  Analyzing with local LLM at {llm_backend.base_url()} (2-pass: score → detail)...")
+        where = ("OpenRouter" if "openrouter.ai" in llm_backend.base_url()
+                 else f"local LLM at {llm_backend.base_url()}")
+        print(f"\U0001f916  Analyzing with {where} (2-pass: score → detail)...")
     else:
         print("\U0001f916  Analyzing with Gemini (2-pass: score → detail)...")
         api_key = os.getenv("GEMINI_API_KEY")
