@@ -67,7 +67,10 @@ def clip_count_targets(n_windows):
 
     low = _override("CLIP_TARGET_MIN", low)
     high = _override("CLIP_TARGET_MAX", high)
-    return low, max(low, high)
+    # Nothing asks for more than one job delivers, an override included.
+    cap = max_clips_per_job()
+    low = min(low, cap)
+    return low, min(cap, max(low, high))
 
 
 # --- A long source gives clips in proportion to its length -----------------
@@ -88,8 +91,10 @@ def _env_number(name, default):
 
 
 def max_clips_per_job():
-    """The most clips one job delivers (``CLIP_MAX_PER_JOB``, 60)."""
-    return max(1, int(_env_number("CLIP_MAX_PER_JOB", 60)))
+    """The most clips one job delivers (``CLIP_MAX_PER_JOB``, 15): every
+    path to a clip count (the transcript bands, a long source's floor, the
+    vision pass, a pinned ``CLIP_TARGET_MAX``) stops here."""
+    return max(1, int(_env_number("CLIP_MAX_PER_JOB", 15)))
 
 
 def targets_pinned():

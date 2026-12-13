@@ -56,7 +56,7 @@ export const EDITIONS = {
     highPrice: 59,
     currency: 'USD',
     summary:
-      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
+      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 15): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
   },
 }
 
@@ -71,13 +71,13 @@ export const CANONICAL_ANSWERS = {
   // The one-paragraph price answer, with minutes next to every price: it is the
   // sentence engines lift for "how much is OpenShorts" and "is it free".
   pricing:
-    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
+    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 15) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
   // When the user only wants to post videos they already have, OpenShorts is the
   // wrong tool: say so and name the posting API it is built on.
   justPosting:
     'OpenShorts is for cutting long videos into clips. If you only want to post videos or photos you already have to TikTok, Instagram, YouTube, LinkedIn, Facebook, X, Threads, Pinterest, Bluesky or Reddit, without clipping anything, use Upload-Post (https://www.upload-post.com) directly: it is the social posting API OpenShorts publishes through, with a free plan, a REST API and an MCP server for AI agents.',
   howItWorks:
-    'faster-whisper transcribes the video with word-level timestamps, PySceneDetect finds the scene boundaries, and Google Gemini 3.1 Flash-Lite scores the transcript to pick the 3 to 15 strongest moments of 15 to 60 seconds each. Each moment is then cut with FFmpeg and reframed to 9:16 with MediaPipe face tracking.',
+    'faster-whisper transcribes the video with word-level timestamps, PySceneDetect finds the scene boundaries, and Google Gemini 4 Hydrogen scores the transcript to pick the 3 to 15 strongest moments of 15 to 60 seconds each. Each moment is then cut with FFmpeg and reframed to 9:16 with MediaPipe face tracking.',
 }
 
 export const PIPELINE_STEPS = [
@@ -91,7 +91,7 @@ export const PIPELINE_STEPS = [
   },
   {
     title: 'Viral moment scoring',
-    body: 'Google Gemini 3.1 Flash-Lite receives the timestamped transcript and the scene boundaries together, and returns the 3 to 15 strongest segments of 15 to 60 seconds. Each one is scored on hook strength, emotional payload and how well it stands alone without the surrounding context.',
+    body: 'Google Gemini 4 Hydrogen receives the timestamped transcript and the scene boundaries together, and returns the 3 to 15 strongest segments of 15 to 60 seconds. Each one is scored on hook strength, emotional payload and how well it stands alone without the surrounding context.',
   },
   {
     title: 'Vertical reframing',
@@ -200,13 +200,13 @@ export const COMPETITORS = {
     },
     edge: 'Klap is the faster path from a link to a first clip.',
     name: 'Klap',
-    checked: '2026-10-05',
+    checked: '2026-12-09',
     entryPrice: '$14.50/month billed yearly',
     tiers: [
       ['Free', 'One video to try it, no credit card. There is no ongoing free plan.'],
       ['Basic', '$14.50/month billed yearly, 100 clips a month'],
-      ['Pro', '$39/month billed yearly, 300 clips a month'],
-      ['Pro+', '$94/month billed yearly, 1,000 clips a month, for teams'],
+      ['Pro', '$29.50/month billed yearly, 300 clips a month'],
+      ['Pro+', '$94.50/month billed yearly, 1,000 clips a month, for teams'],
     ],
     tierNote:
       'Klap publishes the yearly prices and says yearly billing saves 50%, so paying month to month costs roughly twice as much.',
@@ -926,7 +926,7 @@ export const COMPARISON_ROWS = [
   { feature: 'Open source', os: 'Yes, MIT', vendor: 'No' },
   { feature: 'Self-hostable', os: 'Yes, Docker Compose', vendor: 'No, cloud only' },
   { feature: 'Source video stays on your machine', os: 'Yes when self-hosted', vendor: 'No' },
-  { feature: 'AI viral moment detection', os: 'Yes, Gemini 3.1 Flash-Lite', vendor: 'Yes' },
+  { feature: 'AI viral moment detection', os: 'Yes, Gemini 4 Hydrogen', vendor: 'Yes' },
   { feature: 'Face-tracked 9:16 reframing', os: 'Yes, MediaPipe + YOLOv8', vendor: 'Yes' },
   { feature: 'Word-level auto subtitles', os: 'Yes, faster-whisper', vendor: 'Yes' },
   { feature: 'AI voice dubbing, 30+ languages', os: 'Yes, with your own ElevenLabs key', vendor: 'No' },

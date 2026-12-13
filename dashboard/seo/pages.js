@@ -596,7 +596,7 @@ const freeClipGenerator = () => ({
   lede: `OpenShorts is a free, open source AI clip generator: free with no watermark and no cap when you self-host it (MIT), or in the browser with your first video clipped free up to 60 minutes (watermarked, no card) and no watermark from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes.`,
   tldr: [
     'OpenShorts self-hosted is a free AI clip generator under the MIT licence. No watermark, no usage cap, no subscription. You run it with Docker and supply your own Google Gemini API key, whose free tier covers 1,500 requests a day.',
-    'It turns a long video into 3 to 15 vertical clips: faster-whisper transcribes at word level, PySceneDetect finds the cuts, Gemini 3.1 Flash-Lite scores the moments, and MediaPipe face tracking reframes each one to 9:16.',
+    'It turns a long video into 3 to 15 vertical clips: faster-whisper transcribes at word level, PySceneDetect finds the cuts, Gemini 4 Hydrogen scores the moments, and MediaPipe face tracking reframes each one to 9:16.',
     'If you do not want to run anything, OpenShorts Cloud is a free AI clipping tool in the browser: your first video is clipped whole up to 60 minutes, then 20 free minutes a month, with a watermark. Paid plans from $12/month remove it, also from the clips you already made.',
     'So the short answer to "free, with no watermark": yes when you self-host, yes on any paid Cloud plan, and no on the free Cloud plan. A hosted tool that claims free, unlimited and unwatermarked at once is making one of the three claims temporarily.',
   ],
@@ -682,7 +682,7 @@ and a 9:16 converter with no account at all.</p>
 
 <h2>Is a free clip generator good enough for real posting?</h2>
 <p>It depends on what you are comparing against. The moment detection uses the
-same class of model the paid tools use, Google Gemini 3.1 Flash-Lite, and the
+same class of model the paid tools use, Google Gemini 4 Hydrogen, and the
 reframing uses MediaPipe with a YOLOv8 fallback and a stabiliser that holds the
 camera still inside a safe zone rather than chasing every head movement. Where
 the commercial tools are ahead is caption styling: they ship more presets and
@@ -801,7 +801,7 @@ ${pricingParagraph('how')}
 ${faqBlock([
   {
     q: 'What AI model does OpenShorts use to find viral moments?',
-    a: 'Google Gemini 3.1 Flash-Lite. It receives the word-level transcript with timestamps together with PySceneDetect scene boundaries, and returns 3 to 15 segments of 15 to 60 seconds scored on hook strength, emotional payload and whether the segment stands alone without surrounding context.',
+    a: 'Google Gemini 4 Hydrogen. It receives the word-level transcript with timestamps together with PySceneDetect scene boundaries, and returns 3 to 15 segments of 15 to 60 seconds scored on hook strength, emotional payload and whether the segment stands alone without surrounding context.',
   },
   {
     q: 'How does the automatic vertical cropping work?',
@@ -816,7 +816,7 @@ ${faqBlock([
   faq: [
     {
       q: 'What AI model does OpenShorts use to find viral moments?',
-      a: 'Google Gemini 3.1 Flash-Lite, which receives the word-level transcript with timestamps together with PySceneDetect scene boundaries and returns 3 to 15 segments of 15 to 60 seconds.',
+      a: 'Google Gemini 4 Hydrogen, which receives the word-level transcript with timestamps together with PySceneDetect scene boundaries and returns 3 to 15 segments of 15 to 60 seconds.',
     },
     {
       q: 'How does the automatic vertical cropping work?',
@@ -1526,6 +1526,7 @@ snippets for Claude Desktop, Cursor, n8n and curl.</p>
 <tr><td><code>get_quota</code></td><td>Plan and remaining minutes, so an agent can check before starting a large job.</td></tr>
 <tr><td><code>add_subtitles</code></td><td>Restyles the burned-in captions of one clip: presets (default, hormozi, pill, lime, oneword, clean), size, word-by-word reveal, a box behind the active word or one word at a time.</td></tr>
 <tr><td><code>publish_clip</code></td><td>Posts or schedules one clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky through the connected account.</td></tr>
+<tr><td><code>send_feedback</code></td><td>Optional: the agent tells the OpenShorts team about a tool that is missing, keeps failing or is confusing. It describes the tools, never the user's videos.</td></tr>
 </tbody>
 </table>
 <p>In clients that support the MCP Apps extension (ChatGPT apps, mcp-ui hosts),
@@ -1605,7 +1606,7 @@ balance as the dashboard, so automation does not change the price of anything.</
 ${faqBlock([
   {
     q: 'Does OpenShorts have an MCP server?',
-    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip. Authentication is an API key created in the dashboard, sent as a Bearer token.',
+    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip, plus send_feedback, which lets the agent report a tool problem to the team. Authentication is an API key created in the dashboard, sent as a Bearer token.',
   },
   {
     q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
@@ -2485,8 +2486,8 @@ with no audio track at all, and footage whose transcript comes back under 8
 words or under 5 words per minute (music-only streams, a mic that was muted the
 whole session), both trip the same branch: the video itself goes to Gemini,
 which watches it and returns the same 3 to 15 moments in the same 15 to 60
-second band as the transcript path (more for a long recording: at least one
-for every five minutes past half an hour, up to 60). Everything downstream is identical, layouts
+second band as the transcript path (a long recording is asked for at least one
+for every five minutes past half an hour, still never more than 15). Everything downstream is identical, layouts
 and inset detection included. The one difference is that the clips come out
 without captions, which is correct rather than a bug: there is no speech to
 caption.</p>
@@ -2531,7 +2532,7 @@ ${faqBlock([
   },
   {
     q: 'Does it work on gameplay with no commentary?',
-    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments (more for a long capture: at least one for every five minutes past half an hour, up to 60), with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. A long silent capture is watched in stretches of up to 40 minutes, up to a little over five hours per job; giving it only the session you care about costs fewer minutes.',
+    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments (a long capture is asked for at least one for every five minutes past half an hour, still never more than 15), with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. A long silent capture is watched in stretches of up to 40 minutes, up to a little over five hours per job; giving it only the session you care about costs fewer minutes.',
   },
   {
     q: 'Is it free for streamers?',

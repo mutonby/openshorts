@@ -54,6 +54,13 @@ where missing).
 
 ### The dashboard on one port
 
+`osc.setup()` rebuilds `dashboard/dist` whenever the dashboard's git tree
+differs from the one the build on disk came from (`dashboard.built` in the
+runtime folder): on a VM that ran before, cell 1 moving to newer code must
+not leave the old build served. A running API is reused by `osc.start()`; when
+it started from another commit (`server.code`) it says so, and `osc.stop()`
+plus the cell again loads the new code.
+
 With `DASHBOARD_DIR` set the API mounts the built dashboard at `/` after every
 route (never in the Cloud edition), so the app and `/api` share one origin and
 one port. `osc.start()` shows it inside the cell's output with

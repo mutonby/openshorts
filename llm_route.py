@@ -1,4 +1,5 @@
-"""Per-stage routing of text-only model calls to xAI (Grok), Gemini as fallback.
+"""Per-stage routing of text-only model calls to xAI (Grok) or OpenRouter,
+Gemini as fallback.
 
 Every call this module routes has a Gemini path that already works; xAI is an
 alternative provider for the same prompt and the same schema, chosen per stage
@@ -9,8 +10,11 @@ by environment and never required:
 - ``LLM_ROUTE_TEXT``   the other text-only JSON calls (saasshorts scripts,
   free-tool metadata, thumbnail text passes, the editor's filter repair)
 
-Each is ``gemini`` (default) or ``xai``, and ``xai`` only takes effect with
-``XAI_API_KEY`` set. With none of them set nothing here runs: the callers go
+Each is ``gemini`` (default), ``xai`` or ``openrouter``; ``xai`` only takes
+effect with ``XAI_API_KEY`` set, ``openrouter`` with ``OPENROUTER_API_KEY``
+(model ``OPENROUTER_MODEL``, default ``meta/muse-ember-1.1:free``). The
+dashboard can pick OpenRouter for one self-host job's clip passes: app.py then
+sets ``LLM_ROUTE_CLIPS`` and the key in that job's environment only. With none of them set nothing here runs: the callers go
 straight to their Gemini code, as before. Nothing that sends an image, a frame
 or a video goes through this module.
 
@@ -21,7 +25,9 @@ right away: the user never waits on, or sees, an xAI failure. Which provider
 answered, and why a call fell back, is kept in the call's cost record and in
 a small ledger shared by every process of the host.
 
-Spending guard (``allowed``), checked before every xAI call:
+Spending guard (``allowed``), checked before every xAI call (OpenRouter has
+only the breaker and the ``off`` switch: its free models cost nothing and its
+paid ones are bounded by the key's own credit limit):
 - ``XAI_BALANCE_FLOOR_USD``: keep the team's prepaid credit balance above
   this. The balance is read from xAI's Management API (needs
   ``XAI_MANAGEMENT_KEY`` + ``XAI_TEAM_ID``): the month's invoice preview, net
@@ -66,6 +72,10 @@ DEFAULT_MANAGEMENT_URL = "https://management-api.x.ai"
 # A dated model id: an alias can be re-pointed to another release (and price).
 DEFAULT_MODEL = "grok-4.20-0309-non-reasoning"
 DEFAULT_TIMEOUT = 60.0
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_MODEL = "meta/muse-ember-1.1:free"
+PROVIDERS = ("xai", "openrouter")
+_LABELS = {"xai": "xAI", "openrouter": "OpenRouter"}
 
 # USD per 1M tokens: (input, cached input, output), from xAI's model pricing.
 # Only used when a response lacks ``usage.cost_in_usd_ticks`` (the billed cost,
@@ -82,7 +92,10 @@ USD_PER_TICK = 1e-10
 # key or a slow provider does not cost every call a failed request (or a
 # timeout's wait) first.
 _BREAKER_SECONDS = {"auth": 900, "credit": 900, "rate_limit": 120,
-                    "timeout": 300, "connect": 120, "http_5xx": 60}
+                    "timeout": 300, "connect": 120, "http_5xx": 60,
+                    # OpenRouter: a free model's daily request cap, and a model
+                    # id it no longer serves (a ":free" offer that ended).
+                    "daily_limit": 3600, "gone": 3600}
 
 _STATE = "state.json"
 _LEDGER = "ledger.json"
@@ -122,14 +135,31 @@ def timeout() -> float:
     return max(5.0, _num("XAI_TIMEOUT", DEFAULT_TIMEOUT))
 
 
+def provider_key(provider: str) -> str:
+    return api_key() if provider == "xai" else _env("OPENROUTER_API_KEY")
+
+
+def provider_base_url(provider: str) -> str:
+    if provider == "xai":
+        return base_url()
+    return (_env("OPENROUTER_BASE_URL") or OPENROUTER_BASE_URL).rstrip("/")
+
+
+def provider_model(provider: str) -> str:
+    return model_name() if provider == "xai" else (_env("OPENROUTER_MODEL") or OPENROUTER_MODEL)
+
+
 def configured_route(stage: str) -> str:
     raw = _env(f"LLM_ROUTE_{stage.upper()}").lower()
-    return "xai" if raw in ("xai", "grok") else "gemini"
+    if raw in ("xai", "grok"):
+        return "xai"
+    return "openrouter" if raw == "openrouter" else "gemini"
 
 
 def wants(stage: str) -> bool:
-    """True when ``stage`` is configured to try xAI first (key present)."""
-    return configured_route(stage) == "xai" and bool(api_key())
+    """True when ``stage`` is configured to try a provider first (key present)."""
+    route = configured_route(stage)
+    return route != "gemini" and bool(provider_key(route))
 
 
 def any_wanted() -> bool:
@@ -395,10 +425,14 @@ def allowed(stage: str, refresh: bool = True, now: Optional[float] = None) -> Tu
     if switched_off():
         return False, "switched_off"
     now = now or time.time()
+    provider = configured_route(stage)
     try:
         st = read_state()
-        if float(st.get("breaker_until") or 0) > now:
-            return False, f"breaker_{st.get('breaker_reason') or 'open'}"
+        prefix = _breaker_prefix(provider)
+        if float(st.get(prefix + "breaker_until") or 0) > now:
+            return False, f"breaker_{st.get(prefix + 'breaker_reason') or 'open'}"
+        if provider != "xai":
+            return True, ""
         reason = _guard_reason(st, now, refresh)
         _note_transition(reason, now)
         return (reason is None), (reason or "")
@@ -423,20 +457,28 @@ def _note_transition(reason: Optional[str], now: float) -> None:
                                   f"(was paused: {paused}).", now)
 
 
-def _trip_breaker(reason: str, detail: str, now: Optional[float] = None) -> None:
+def _breaker_prefix(provider: str) -> str:
+    """State keys of a provider's breaker: xAI keeps the original ones."""
+    return "" if provider == "xai" else f"{provider}_"
+
+
+def _trip_breaker(reason: str, detail: str, now: Optional[float] = None,
+                  provider: str = "xai") -> None:
     seconds = _BREAKER_SECONDS.get(reason)
     if not seconds:
         return
     now = now or time.time()
+    prefix = _breaker_prefix(provider)
+    label = _LABELS.get(provider, provider)
     with _locked(_STATE) as st:
         if st is None:
             return
-        st["breaker_until"] = now + seconds
-        st["breaker_reason"] = reason
-        if reason in ("auth", "credit") and now - float(st.get("account_alert_at") or 0) > 6 * 3600:
-            st["account_alert_at"] = now
-            _event(st, "account", f"xAI refused the account ({reason}: {detail[:160]}). "
-                                   f"Text model calls answered by Gemini; retrying xAI in "
+        st[prefix + "breaker_until"] = now + seconds
+        st[prefix + "breaker_reason"] = reason
+        if reason in ("auth", "credit") and now - float(st.get(prefix + "account_alert_at") or 0) > 6 * 3600:
+            st[prefix + "account_alert_at"] = now
+            _event(st, "account", f"{label} refused the account ({reason}: {detail[:160]}). "
+                                   f"Text model calls answered by Gemini; retrying {label} in "
                                    f"{seconds // 60} min.", now)
 
 
@@ -483,14 +525,14 @@ def _record(stage: str, mutate: Callable[[dict], None], now: Optional[float] = N
         print(f"⚠️ [llm_route] ledger not updated ({type(e).__name__}: {e})")
 
 
-def _record_xai(stage: str, cost: dict) -> None:
+def _record_xai(stage: str, cost: dict, provider: str = "xai") -> None:
     def m(rec):
-        _bump(rec, "xai_calls")
-        _bump(rec, "xai_input_tokens", cost.get("input_tokens") or 0)
-        _bump(rec, "xai_cached_tokens", cost.get("cached_tokens") or 0)
-        _bump(rec, "xai_output_tokens", cost.get("output_tokens") or 0)
-        _bump(rec, "xai_usd", cost.get("total_cost") or 0)
-        _bump(rec, "xai_seconds", cost.get("latency_s") or 0)
+        _bump(rec, f"{provider}_calls")
+        _bump(rec, f"{provider}_input_tokens", cost.get("input_tokens") or 0)
+        _bump(rec, f"{provider}_cached_tokens", cost.get("cached_tokens") or 0)
+        _bump(rec, f"{provider}_output_tokens", cost.get("output_tokens") or 0)
+        _bump(rec, f"{provider}_usd", cost.get("total_cost") or 0)
+        _bump(rec, f"{provider}_seconds", cost.get("latency_s") or 0)
     _record(stage, m)
 
 
@@ -502,10 +544,15 @@ def _record_gemini(stage: str, kind: str, reason: str) -> None:
 
 
 def record_job(stage: str, costs: Iterable[dict]) -> str:
-    """Count one job of ``stage`` by who answered its calls: ``xai`` (all),
-    ``mixed`` (some fell back) or ``gemini`` (none on xAI)."""
+    """Count one job of ``stage`` by who answered its calls: the provider
+    (``xai``, ``openrouter``: all), ``mixed`` (some fell back) or ``gemini``
+    (none routed)."""
     providers = {str((c or {}).get("provider") or "gemini") for c in costs or []}
-    kind = "xai" if providers == {"xai"} else ("mixed" if "xai" in providers else "gemini")
+    routed = providers - {"gemini"}
+    if len(routed) == 1 and providers == routed:
+        kind = next(iter(routed))
+    else:
+        kind = "mixed" if routed else "gemini"
     _record(stage, lambda rec: _bump(rec, f"jobs_{kind}"))
     return kind
 
@@ -538,6 +585,43 @@ def _classify_http(status: int, body: str) -> str:
     if status >= 500:
         return "http_5xx"
     return f"http_{status}"
+
+
+def _classify_openrouter(status: int, body: str) -> str:
+    low = body.lower()
+    if status == 429 and ("per-day" in low or "per day" in low or "daily" in low):
+        return "daily_limit"     # a free model's daily cap: hours, not seconds
+    if status == 404:
+        return "gone"            # the model id is no longer served
+    return _classify_http(status, body)
+
+
+def _format_rejected(status: int, body: str) -> bool:
+    """A 400 about response_format: the model cannot do structured output."""
+    low = body.lower()
+    return status == 400 and ("response_format" in low or "json_schema" in low
+                              or "structured output" in low or "json mode" in low)
+
+
+def _openrouter_cost(model: str, usage: dict, latency: float) -> dict:
+    prompt = int(usage.get("prompt_tokens") or 0)
+    cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    output = int(usage.get("completion_tokens") or 0)
+    billed = usage.get("cost") is not None
+    total = float(usage.get("cost") or 0)
+    return {
+        "input_tokens": prompt,
+        "cached_tokens": cached,
+        "output_tokens": output,
+        "thinking_tokens": int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0),
+        "input_cost": 0.0,
+        "output_cost": 0.0,
+        "total_cost": total,
+        "model": model,
+        "provider": "openrouter",
+        "price_estimated": not billed,
+        "latency_s": round(latency, 2),
+    }
 
 
 def _cost(model: str, usage: dict, latency: float) -> dict:
@@ -617,6 +701,11 @@ def xai_generate(prompt: str, schema: Optional[Type] = None, *, stage: str = "te
         raise XaiError("invalid_body", type(e).__name__)
     if choice.get("finish_reason") == "length":
         raise XaiError("truncated", "finish_reason=length")
+    return _parse_answer(text, schema), _cost(model, data.get("usage") or {}, latency)
+
+
+def _parse_answer(text: str, schema: Optional[Type]) -> dict:
+    """The model's text as the JSON object the stage expects. Raises XaiError."""
     import gemini_worker  # local: keeps this module importable without the google SDK
     try:
         parsed = gemini_worker._parse_json_response_text(text)
@@ -629,7 +718,63 @@ def xai_generate(prompt: str, schema: Optional[Type] = None, *, stage: str = "te
             parsed = schema.model_validate(parsed).model_dump()
         except Exception as e:
             raise XaiError("schema", str(e)[:200])
-    return parsed, _cost(model, data.get("usage") or {}, latency)
+    return parsed
+
+
+def openrouter_generate(prompt: str, schema: Optional[Type] = None, *,
+                        stage: str = "text") -> Tuple[dict, dict]:
+    """The same call through OpenRouter's OpenAI-compatible API. Not every
+    model there does structured output: a 400 about ``response_format`` is
+    retried with plain JSON mode, then with none (the prompt asks for JSON and
+    the answer is validated against ``schema`` either way). Raises XaiError."""
+    model = provider_model("openrouter")
+    formats = []
+    if schema is not None:
+        formats.append({"type": "json_schema",
+                        "json_schema": {"name": getattr(schema, "__name__", "response").lower(),
+                                        "strict": True, "schema": schema.model_json_schema()}})
+    formats += [{"type": "json_object"}, None]
+    messages = [{"role": "system", "content": "You answer with a single JSON object and nothing else."},
+                {"role": "user", "content": prompt}]
+    headers = {"Authorization": f"Bearer {provider_key('openrouter')}",
+               "Content-Type": "application/json"}
+    for i, fmt in enumerate(formats):
+        body = {"model": model, "messages": messages, "temperature": 0.2, "stream": False,
+                "usage": {"include": True}}
+        if fmt is not None:
+            body["response_format"] = fmt
+        t0 = time.time()
+        try:
+            with _client() as client:
+                resp = client.post(f"{provider_base_url('openrouter')}/chat/completions",
+                                   json=body, headers=headers)
+        except httpx.TimeoutException as e:
+            raise XaiError("timeout", type(e).__name__)
+        except httpx.HTTPError as e:
+            raise XaiError("connect", f"{type(e).__name__}: {e}")
+        latency = time.time() - t0
+        if resp.status_code >= 400:
+            if i + 1 < len(formats) and _format_rejected(resp.status_code, resp.text):
+                continue
+            raise XaiError(_classify_openrouter(resp.status_code, resp.text),
+                           f"HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            data = resp.json()
+            if data.get("error"):    # OpenRouter can answer 200 with an error body
+                err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
+                code = int(err.get("code") or 502) if str(err.get("code") or "").isdigit() else 502
+                raise XaiError(_classify_openrouter(code, str(err.get("message") or "")),
+                               str(err.get("message") or "")[:200])
+            choice = (data.get("choices") or [{}])[0]
+            text = (choice.get("message") or {}).get("content") or ""
+        except XaiError:
+            raise
+        except Exception as e:
+            raise XaiError("invalid_body", type(e).__name__)
+        if choice.get("finish_reason") == "length":
+            raise XaiError("truncated", "finish_reason=length")
+        return _parse_answer(text, schema), _openrouter_cost(model, data.get("usage") or {}, latency)
+    raise XaiError("format", "no response_format the model accepts")
 
 
 def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[], Tuple[dict, Optional[dict]]],
@@ -641,21 +786,24 @@ def run(stage: str, prompt: str, schema: Optional[Type], gemini_call: Callable[[
     Exceptions from ``gemini_call`` propagate as they always did."""
     if not wants(stage):
         return gemini_call()
+    provider = configured_route(stage)
+    label = _LABELS.get(provider, provider)
     ok, why = allowed(stage, refresh=refresh)
     fallback = None
     if ok:
         try:
-            parsed, cost = xai_generate(prompt, schema, stage=stage)
-            _record_xai(stage, cost)
+            generate = xai_generate if provider == "xai" else openrouter_generate
+            parsed, cost = generate(prompt, schema, stage=stage)
+            _record_xai(stage, cost, provider)
             return parsed, cost
         except XaiError as e:
             fallback = e.reason
-            _trip_breaker(e.reason, e.detail)
-            print(f"   ↩️ xAI {stage} call failed ({e.reason}: {e.detail[:150]}); "
+            _trip_breaker(e.reason, e.detail, provider=provider)
+            print(f"   ↩️ {label} {stage} call failed ({e.reason}: {e.detail[:150]}); "
                   "answering it with Gemini.")
         except Exception as e:  # a bug here must cost a Gemini call, not the job
             fallback = "error"
-            print(f"   ↩️ xAI {stage} call errored ({type(e).__name__}: {e}); "
+            print(f"   ↩️ {label} {stage} call errored ({type(e).__name__}: {e}); "
                   "answering it with Gemini.")
         _record_gemini(stage, "fallbacks", fallback)
     else:

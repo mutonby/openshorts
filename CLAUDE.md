@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-OpenShorts is an AI-powered vertical video generator that turns long YouTube videos or local uploads into short 9:16 clips for TikTok, Instagram Reels and YouTube Shorts. Google Gemini 3.1 Flash-Lite (`gemini-3.1-flash-lite`, overridable with `GEMINI_MODEL`) picks the viral moments and writes the titles. It ships as self-host (BYOK) and as a Cloud edition (`BILLING_ENABLED`, code under `cloud/`).
+OpenShorts is an AI-powered vertical video generator that turns long YouTube videos or local uploads into short 9:16 clips for TikTok, Instagram Reels and YouTube Shorts. Google Gemini 4 Hydrogen (`gemini-4-hydrogen`, overridable with `GEMINI_MODEL`; the one default lives in `gemini_model.py`) picks the viral moments and writes the titles. It ships as self-host (BYOK) and as a Cloud edition (`BILLING_ENABLED`, code under `cloud/`).
 
 ## Development Commands
 
@@ -18,7 +18,8 @@ npm run lint                     # ESLint, --max-warnings 0
 
 pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8000
-pytest tests/ -v                 # CI runs this without the heavy ML stack
+pytest tests/test_foo.py -q      # fast targeted test while iterating
+pytest tests/ -q                 # full suite without the heavy ML stack (CI runs pytest tests/ -v)
 ```
 
 ## Pipeline
@@ -39,7 +40,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 
 - SEO pages, free tools, attribution → `docs/architecture/seo-and-tools.md`
 - Layout picker, reframing modes, hook grounding → `docs/architecture/layouts-and-reframing.md`
-- Clip count, silent-footage fallback, local LLM, xAI routing with Gemini fallback and its spending guard → `docs/architecture/clip-selection.md`
+- Clip count (cap 15), silent-footage fallback, local LLM, xAI / OpenRouter routing with Gemini fallback and its spending guard → `docs/architecture/clip-selection.md`
 - Thumbnail Studio → `docs/architecture/thumbnails.md`
 - Pro mode (talking-head re-edit, per-clip switch) → `docs/architecture/pro-mode.md`
 - API endpoints, API keys, MCP, OAuth, webhooks → `docs/architecture/agent-access.md`
@@ -78,7 +79,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 **Clip selection**
 - The scoring pass ranks every window (global top N), never "choose up to K per batch". The `min_clips` floor is enforced in code.
 - `get_visual_clips` is the only stage that sends Gemini the video; past `VISION_SEGMENT_SECONDS` it watches near-equal stretches (`vision_segments`), never one upload of the whole source.
-- A text call routed to xAI (`llm_route`) always has its Gemini call as the fallback in the same call, with the same prompt and schema; nothing with frames, images, video or search grounding is routed. `LLM_ROUTE_*` default to `gemini`.
+- A text call routed to xAI or OpenRouter (`llm_route`) always has its Gemini call as the fallback in the same call, with the same prompt and schema; nothing with frames, images, video or search grounding is routed. `LLM_ROUTE_*` default to `gemini`.
 
 **Jobs, GPU, deploys**
 - Call `transcribe_backends.release_models()` after any ASR (job processes and in-API transcriptions alike). Size `MAX_CONCURRENT_JOBS` by free VRAM first.
@@ -110,6 +111,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - API-key auth can never manage keys, consent to OAuth, touch billing or delete the account (`get_session_user_required`). OAuth tokens are ordinary `osk_` keys that carry their scope (`cloud/scopes.py`): a new MCP tool endpoint joins `_MCP_ROUTES`.
 - Cloud `/videos` and `/thumbnails` answer only to a signature, the owner's media token or the owner's credentials (`app._authorize_media`). A `/videos` request is sent to storage (`cloud/media_redirect.py`) only for the owner's own browser and only for a file a `user_videos` row names: never a free job's clean twin, never in exchange for a signed link alone; an edit that rewrites a file calls `hold` before and `forget` after its archive. Any media URL handed outside the dashboard (MCP, webhook, API) goes through `_signed_media_url` / `media_auth.sign_absolute_url`; a new job-like directory writes `.owner`.
 - The Google callback redirects with a single-use code bound to the dashboard's `cc` challenge, never the session JWT (`/api/auth/exchange`).
+- Agent feedback (`send_feedback`, `cloud/agent_feedback.py`) is stored scrubbed and with no user on the row; its text is untrusted and never goes into an alert, an analytics event or a prompt. The MCP suggests reporting only on a 5xx or a tool that raised, never as a command.
 - yt-dlp and server-side scrapes run inside `ssrf_guard.guarded()`: redirects and DNS answers are checked at connect time, not only the submitted URL.
 
 **Billing, account, privacy**

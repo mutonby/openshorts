@@ -364,3 +364,62 @@ def test_half_built_venv_is_rebuilt_and_the_package_marker_dropped(monkeypatch, 
     ran.clear()
     launcher._make_venv()  # finished: left alone
     assert ran == []
+
+
+def _git_repo(path):
+    run = lambda *a: subprocess.run(["git", "-C", str(path), *a], check=True, capture_output=True)
+    (path / "dashboard").mkdir(parents=True)
+    (path / "dashboard" / "App.jsx").write_text("one")
+    run("init", "-q")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    return run
+
+
+def test_dashboard_rebuilds_when_its_sources_change(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    run = _git_repo(repo)
+    monkeypatch.setattr(launcher, "REPO", repo)
+    monkeypatch.setattr(launcher, "HOME", tmp_path / "home")
+    monkeypatch.setattr(launcher, "DASHBOARD_BUILT", tmp_path / "home" / "dashboard.built")
+    builds = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["npm", "run"]:
+            builds.append(1)
+            (repo / "dashboard" / "dist").mkdir(exist_ok=True)
+            (repo / "dashboard" / "dist" / "index.html").write_text("built")
+    monkeypatch.setattr(launcher, "_run", fake_run)
+
+    launcher._dashboard("/node")
+    launcher._dashboard("/node")              # same sources: kept
+    assert len(builds) == 1
+    (repo / "dashboard" / "App.jsx").write_text("two")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "two")
+    launcher._dashboard("/node")              # cell 1 pulled new code: rebuilt
+    assert len(builds) == 2
+
+
+def test_a_build_from_before_the_stamp_is_rebuilt_once(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    _git_repo(repo)
+    (repo / "dashboard" / "dist").mkdir()
+    (repo / "dashboard" / "dist" / "index.html").write_text("old")
+    monkeypatch.setattr(launcher, "REPO", repo)
+    monkeypatch.setattr(launcher, "HOME", tmp_path / "home")
+    monkeypatch.setattr(launcher, "DASHBOARD_BUILT", tmp_path / "home" / "dashboard.built")
+    builds = []
+    monkeypatch.setattr(launcher, "_run", lambda cmd, **kw: builds.append(cmd) if cmd[:2] == ["npm", "run"] else None)
+    launcher._dashboard("/node")
+    launcher._dashboard("/node")
+    assert len(builds) == 1
+
+
+def test_without_git_an_existing_build_is_kept(monkeypatch, tmp_path):
+    (tmp_path / "dashboard" / "dist").mkdir(parents=True)
+    (tmp_path / "dashboard" / "dist" / "index.html").write_text("x")
+    monkeypatch.setattr(launcher, "REPO", tmp_path)
+    monkeypatch.setattr(launcher, "DASHBOARD_BUILT", tmp_path / "dashboard.built")
+    monkeypatch.setattr(launcher, "code_id", lambda spec="HEAD": None)
+    monkeypatch.setattr(launcher, "_run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")))
+    launcher._dashboard("/node")

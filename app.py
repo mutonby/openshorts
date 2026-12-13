@@ -1,5 +1,6 @@
 import os
 import llm_backend
+import llm_route
 import re
 import sys
 import uuid
@@ -122,6 +123,31 @@ def self_host_key(name):
     if BILLING_ENABLED:
         return ""
     return (os.environ.get(name) or "").strip()
+
+
+_LLM_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
+
+
+def llm_job_env(provider, model, header_key):
+    """One job's choice of text model for its clip passes, as env for its
+    process. Self-host only (the Cloud edition ignores it): ``openrouter``
+    routes the scoring and detail passes through OpenRouter with Gemini
+    answering any call it does not (llm_route); ``gemini`` or nothing leaves
+    the server's own routing alone. The key comes from ``X-OpenRouter-Key`` or
+    the server's OPENROUTER_API_KEY."""
+    provider = str(provider or "").strip().lower()
+    if BILLING_ENABLED or provider in ("", "gemini"):
+        return {}
+    if provider != "openrouter":
+        raise HTTPException(status_code=400, detail="llm_provider must be gemini or openrouter")
+    key = str(header_key or "").strip() or self_host_key("OPENROUTER_API_KEY")
+    if not key:
+        raise HTTPException(status_code=400, detail=(
+            "OpenRouter needs an API key: set it in Settings, or OPENROUTER_API_KEY on the server."))
+    model = str(model or "").strip() or llm_route.provider_model("openrouter")
+    if not _LLM_MODEL_ID.match(model):
+        raise HTTPException(status_code=400, detail="llm_model is not a model id")
+    return {"LLM_ROUTE_CLIPS": "openrouter", "OPENROUTER_API_KEY": key, "OPENROUTER_MODEL": model}
 
 
 def child_env(base=None):
@@ -2427,6 +2453,9 @@ async def _resume_scan():
             print(f"⚠️ Resume scan failed: {e}")
 
 
+_DRAIN_POLL_SECONDS = 1.0
+
+
 async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
                            hard_exit_after=None):
     """Wait for running jobs (bounded), let the proxy notice we are not ready,
@@ -2438,7 +2467,7 @@ async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
     # A delivery (R2 upload, webhook, emails) runs after its job left the GPU
     # slot: wait for those too, so a deploy cuts none of them.
     while (_running_jobs or _delivering_jobs) and time.time() < deadline:
-        await asyncio.sleep(1)
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, max(0.01, deadline - time.time())))
     if _running_jobs or _delivering_jobs:
         print(f"⏱️ Drain timeout after {timeout}s with {len(_running_jobs)} job(s) still "
               f"running and {len(_delivering_jobs)} delivering — they will resume on "
@@ -3397,16 +3426,16 @@ def _light_partial_ok(partial) -> bool:
 
 
 def _apply_light_source(env, free, partial, url=None):
-    """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
-    too, while the light copy of the whole video is the cheaper fetch
-    (``_light_partial_ok``); and only a YouTube link: an upload
-    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
-    as a remote worker's light job (it would wait for windows nobody sends).
-    A remote worker is sent the light copy only if it asks for windows
-    (``_remote_light_source``)."""
-    if (free and _light_partial_ok(partial) and _light_source_link(url)
-            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
+    """Download a light copy and fetch only the clips' windows in full quality
+    (light_source.py) for eligible YouTube links: free jobs when
+    ``FREE_LIGHT_SOURCE=1`` and paid jobs when ``PAID_LIGHT_SOURCE=1``.
+    Partial jobs also qualify while the light copy of the whole video is the
+    cheaper fetch (``_light_partial_ok``). Uploads never run light (no windows
+    to fetch). A remote worker is sent the light copy only if it asks for
+    windows (``_remote_light_source``)."""
+    want_free = free and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"
+    want_paid = (not free) and os.environ.get("PAID_LIGHT_SOURCE", "").strip() == "1"
+    if (want_free or want_paid) and _light_partial_ok(partial) and _light_source_link(url):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)
@@ -6106,7 +6135,11 @@ async def get_config(response: Response):
             "uploadPost": bool(self_host_key("UPLOAD_POST_API_KEY")),
             "elevenLabs": bool(self_host_key("ELEVENLABS_API_KEY")),
             "fal": bool(self_host_key("FAL_KEY")),
+            "openRouter": bool(self_host_key("OPENROUTER_API_KEY")),
         },
+        # Self-host only: the OpenRouter model a job uses when it asks for
+        # OpenRouter without naming one (OPENROUTER_MODEL or the built-in).
+        "openRouterModel": None if BILLING_ENABLED else llm_route.provider_model("openrouter"),
     }
 
 async def _probe_youtube_quality(url: str) -> dict:
@@ -6516,6 +6549,8 @@ async def process_endpoint(
     max_minutes: Optional[str] = Form(None),
     source_start: Optional[str] = Form(None),
     source_end: Optional[str] = Form(None),
+    llm_provider: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
 ):
     api_key = await resolve_gemini(request)
     if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
@@ -6556,6 +6591,12 @@ async def process_endpoint(
         max_minutes = body.get("max_minutes")
         source_start = body.get("source_start")
         source_end = body.get("source_end")
+        llm_provider = body.get("llm_provider")
+        llm_model = body.get("llm_model")
+
+    # The text model for the clip passes: refused here, before anything is
+    # written, when OpenRouter is asked for without a key or a usable model id.
+    llm_env = llm_job_env(llm_provider, llm_model, request.headers.get("X-OpenRouter-Key"))
 
     # Normalize output format (auto = keep pipeline default).
     if output_format not in ("vertical", "horizontal", "square"):
@@ -6646,6 +6687,11 @@ async def process_endpoint(
     # still dies before it renders anything -- the server starts and every job
     # fails instead. setdefault, so an explicit PYTHONIOENCODING still wins.
     env.setdefault("PYTHONIOENCODING", "utf-8")
+
+    if llm_env:
+        env.update(llm_env)
+        print(f"[llm] job={job_id} clip passes on OpenRouter ({llm_env['OPENROUTER_MODEL']}), "
+              "Gemini answering any call it does not")
 
     # Optional layouts are per job. The renderer reads these at import time in
     # the subprocess, so they must be set before Popen — same path WATERMARK
@@ -7622,6 +7668,12 @@ async def _restore_for_public_path(job_id: str) -> bool:
     return True
 
 
+def _mem_clips(job: dict) -> list:
+    """In-memory clips of a job; [] while it has no result (queued, resumed after
+    a redeploy, failed). The metadata.json on disk stays the source of truth."""
+    return ((job or {}).get('result') or {}).get('clips') or []
+
+
 async def _ensure_job_files(job_id: str, request: Request) -> bool:
     """Make a completed job usable again after its working files vanished.
 
@@ -7815,8 +7867,9 @@ async def edit_clip(
 
         # Persist the new current file like /api/subtitle does: in-memory job
         # result + metadata.json, so reload/recovery/re-archive see this version.
-        if req.clip_index < len(job['result']['clips']):
-            job['result']['clips'][req.clip_index]['video_url'] = new_video_url
+        mem_clips = _mem_clips(job)
+        if req.clip_index < len(mem_clips):
+            mem_clips[req.clip_index]['video_url'] = new_video_url
         try:
             meta_files = glob.glob(os.path.join(OUTPUT_DIR, req.job_id, "*_metadata.json"))
             if meta_files:
@@ -9331,8 +9384,9 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
 
     # 3. Update Result and Metadata
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+         mem_clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
     
     # Update Metadata on Disk (Persistence)
     try:
@@ -9412,8 +9466,9 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     # is reused when the clip shipped that way (no encode).
     filename = await _deliver(request, req.job_id, filename)
     new_url = f"/videos/{req.job_id}/{filename}"
-    if req.clip_index < len(job.get('result', {}).get('clips', [])):
-        job['result']['clips'][req.clip_index]['video_url'] = new_url
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+        mem_clips[req.clip_index]['video_url'] = new_url
     try:
         clips[req.clip_index]['video_url'] = new_url
         data['shorts'] = clips
@@ -9551,8 +9606,9 @@ async def add_hook(req: HookRequest, request: Request):
 
     # Update Persistence (Same logic as subtitles)
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-        mem_clip = job['result']['clips'][req.clip_index]
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+        mem_clip = mem_clips[req.clip_index]
         mem_clip['video_url'] = f"/videos/{req.job_id}/{output_filename}"
         if req.remove:
             mem_clip.pop('auto_hook', None)
@@ -9685,8 +9741,9 @@ async def translate_clip(
     output_filename = await _deliver(request, req.job_id, output_filename)
 
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+         mem_clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
 
     # Update Metadata on Disk
     try:

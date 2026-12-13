@@ -13,11 +13,15 @@ one detail call, 6 to 12 clips from 12 minutes on.
 
 **Past half an hour the count follows the length** (`length_floor`): at least
 one clip for every `CLIP_LONG_SECONDS_PER_CLIP` (300 s; 0 turns it off), at
-most `CLIP_MAX_PER_JOB` (60, also what a worker's metadata may carry). The
-shortlist grows to five windows for every three clips of that floor and is
-read in groups of ten in video order (`detail_groups`), one detail call per
-group, each asked for its own 6-12: an hour gives 12-24, two hours 24-48,
-five hours 60. Until 20-nov-2026 the shortlist stopped at 10 whatever the
+most `CLIP_MAX_PER_JOB` (15; a remote worker's metadata may still carry up to
+60, `remote_worker.MAX_CLIPS`, since the worker runs its own settings). Every
+path to a count stops at it: the detail bands, `length_floor`, the vision pass
+and a pinned `CLIP_TARGET_MAX` (`clip_count_targets` clamps it). The
+shortlist grows to five windows for every three clips of that floor (25 at
+most) and is read in groups of ten in video order (`detail_groups`), one
+detail call per group, each asked for its own 6-12: an hour gives 12-15, two
+hours and more 15. Until 13-dec-2026 the cap was 60 (two hours 24-48, five
+hours 60). Until 20-nov-2026 the shortlist stopped at 10 whatever the
 length, so a five-hour source came back with the 6-12 clips of a quarter of an
 hour while it was charged for every minute. On a five-hour transcript the
 count went from 6 clips to 58, from every hour of it, with ten detail calls
@@ -160,3 +164,37 @@ answers whatever it does not. Without these variables nothing changes.
 - **Alerts**: the API's `_llm_route_watch` sends the pause, resume and
   account-refusal messages through `alerts.notify` (daily digest unless
   per-event alerts are on).
+
+## OpenRouter for the clip passes, picked per job (`llm_route.py`)
+
+A second routed provider beside xAI, with the same contract: tried first for a
+text-only call, and Gemini answers the same call, same prompt and schema,
+whenever it does not.
+
+- **Route**: `LLM_ROUTE_<STAGE>=openrouter` with `OPENROUTER_API_KEY`; model
+  `OPENROUTER_MODEL` (default `meta/muse-ember-1.1:free`), base
+  `OPENROUTER_BASE_URL` (`https://openrouter.ai/api/v1`). Calls go to
+  `/chat/completions` asking for `json_schema`; a 400 about `response_format`
+  is retried with `json_object`, then with none (the prompt asks for JSON and
+  the answer is validated against the schema either way). An error OpenRouter
+  returns inside a 200 body counts as a failure.
+- **Per job, from the dashboard** (self-host only; `BILLING_ENABLED` ignores
+  it): Settings, "Clip-picking model". `/api/process` takes `llm_provider`
+  (`gemini` | `openrouter`), `llm_model` and the `X-OpenRouter-Key` header
+  (else the server's `OPENROUTER_API_KEY`); `app.llm_job_env` turns them into
+  `LLM_ROUTE_CLIPS`, `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` for that job's
+  process only, and refuses (400) before anything is written when the key or a
+  plain model id is missing. `gemini` or nothing leaves the server's own
+  routing alone. A resumed job rebuilds its env from the server's, so it runs
+  on whatever the server is configured for; a remote worker never gets the key
+  (`remote_worker._OPTION_NAMES`). `/api/config` reports `serverKeys.openRouter`
+  (yes/no) and `openRouterModel`.
+- **No spending guard**: the xAI balance and budgets do not apply. OpenRouter
+  has its own breaker in the shared state (`openrouter_breaker_*`, xAI's keys
+  untouched): `daily_limit` (a free model's daily request cap, 429) and `gone`
+  (404, a model id no longer served, such as a `:free` offer that ended) rest it
+  for an hour; the other reasons are xAI's. The ledger counts
+  `openrouter_calls`/tokens/usd and jobs as `jobs_openrouter`; the cost is
+  OpenRouter's own `usage.cost`.
+- **Batch**: 8 windows per scoring call, as for Gemini (`score_batch_size`).
+

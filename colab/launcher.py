@@ -37,6 +37,8 @@ RUNS = Path(os.environ.get("OPENSHORTS_COLAB_RUNS", "/content/openshorts-clips")
 UPLOADS = Path("/content/uploads")
 LOG = HOME / "server.log"
 PID = HOME / "server.pid"
+API_CODE = HOME / "server.code"        # the commit the running API started from
+DASHBOARD_BUILT = HOME / "dashboard.built"  # the dashboard sources dist/ was built from
 PORT = int(os.environ.get("OPENSHORTS_COLAB_PORT", "8000"))
 DRIVE_ROOT = Path("/content/drive")
 
@@ -62,7 +64,7 @@ BGUTIL_SCRIPT = HOME / "bgutil" / "server" / "build" / "generate_once.js"
 APT_PACKAGES = ["ffmpeg", "fontconfig", "fonts-liberation", "fonts-noto-core",
                 "fonts-noto-color-emoji", "libgles2", "libegl1"]
 SECRET_NAMES = ("GEMINI_API_KEY", "YOUTUBE_COOKIES", "UPLOAD_POST_API_KEY",
-                "ELEVENLABS_API_KEY", "FAL_KEY")
+                "ELEVENLABS_API_KEY", "FAL_KEY", "OPENROUTER_API_KEY")
 # Files save_to_drive never copies: scratch and anything this big (the
 # downloaded source, usually; clips are tens of MB).
 DRIVE_MAX_MB = 500
@@ -374,15 +376,37 @@ def _bgutil(node_dir):
     return script
 
 
+def code_id(spec="HEAD"):
+    """The git object ``spec`` names in the checkout (``HEAD`` for the code,
+    ``HEAD:dashboard`` for the dashboard's sources), or None without git."""
+    try:
+        got = subprocess.run(["git", "-C", str(REPO), "rev-parse", spec],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if got.returncode != 0:
+        return None
+    return got.stdout.strip() or None
+
+
 def _dashboard(node_dir, rebuild=False):
+    """Build the dashboard, unless the build on disk is of the same sources:
+    after cell 1 moves to newer code the old build would still be served."""
     dist = REPO / "dashboard" / "dist" / "index.html"
-    if dist.exists() and not rebuild:
+    source = code_id("HEAD:dashboard")
+    built = DASHBOARD_BUILT.read_text().strip() if DASHBOARD_BUILT.exists() else None
+    if dist.exists() and not rebuild and (source is None or source == built):
         _say("   dashboard: already built")
         return
     env = {**os.environ, "PATH": f"{node_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-    _say("   dashboard: npm ci + build (~2 min)")
+    _say("   dashboard: npm ci + build (~2 min)" if not dist.exists()
+         else "   dashboard: the code changed, rebuilding (~2 min)")
+    DASHBOARD_BUILT.unlink(missing_ok=True)
     _run(["npm", "ci", "--no-audit", "--no-fund", "--silent"], cwd=REPO / "dashboard", env=env)
     _run(["npm", "run", "build"], cwd=REPO / "dashboard", env=env)
+    if source:
+        HOME.mkdir(parents=True, exist_ok=True)
+        DASHBOARD_BUILT.write_text(source)
 
 
 def setup(dashboard=True, token_provider=True, rebuild_dashboard=False):
@@ -511,6 +535,7 @@ def start(wait=180, view="notebook", height=900):
         _server = subprocess.Popen([str(_venv_python()), "serve.py"], cwd=REPO, env=env,
                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         PID.write_text(str(_server.pid))
+        API_CODE.write_text(code_id() or "")
         deadline = time.time() + wait
         while not _ready():
             if _server.poll() is not None:
@@ -523,6 +548,11 @@ def start(wait=180, view="notebook", height=900):
         raise RuntimeError(f"The API is running but not answering:\n{logs(40, show=False)}")
     else:
         _say(f"✅ API up on port {PORT} (log: {LOG})")
+        ran = API_CODE.read_text().strip() if API_CODE.exists() else ""
+        now = code_id() or ""
+        if ran and now and ran != now:
+            _say(f"⚠️ The running API is older code ({ran[:7]}; the checkout is {now[:7]}). "
+                 "To load the new code: osc.stop(), then run this cell again.")
     if not in_colab():
         return f"http://127.0.0.1:{PORT}/#app"
     if view == "notebook":

@@ -35,6 +35,7 @@ shrinks a screen into an unreadable strip.
 import json
 import os
 
+import gemini_model
 import numpy as np
 
 ENABLED = os.environ.get("SCREENCAST_LAYOUT", "0") == "1"
@@ -372,7 +373,7 @@ def detect_content_ranges(video_path, scenes, fps):
         print("   ⚠️ Screen check needs GEMINI_API_KEY.")
         return None
 
-    model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.5-flash-lite'
+    model_name = gemini_model.name()
     asked = shots_to_ask(scenes)
     print(f"   🔎 Screen check on {len(asked)} shot(s)…")
     try:

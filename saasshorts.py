@@ -13,6 +13,7 @@ Pipeline:
 """
 
 import os
+import gemini_model
 import re
 import json
 import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
@@ -40,7 +41,7 @@ DEFAULT_VOICES = {
 }
 
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL_SAAS") or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL_SAAS") or gemini_model.name()
 
 
 # ═══════════════════════════════════════════════════════════════════════
