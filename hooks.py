@@ -430,7 +430,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     return output_image_path, canvas_w, canvas_h
 
 def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, style, font,
-                video_width, video_height, duration, ranges, has_captions, first_dims):
+                video_width, video_height, duration, ranges, has_captions, first_dims,
+                precomputed_faces=None):
     """position='auto': pick the height (and, only if every height covers a
     face, a smaller text) with hook_placement. Returns {"image": (path, w, h),
     "y_px", "y", "scale"}, or None to fall back to the legacy top spot (no
@@ -439,14 +440,15 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
     import layout_ranges as _layouts
 
     window_end = float(duration) if duration else hook_placement.DEFAULT_WINDOW
-    if ranges is None:
+    if ranges is None and video_path:
         ranges = _layouts.read(video_path)
     ranges = _layouts.normalise(ranges)
     bands = hook_placement.caption_bands(ranges, 0.0, window_end, has_captions)
     # A WIDE picture floats in blur: keep the hook in the blur when it fits,
     # and only fall back to the caption-only rule when it does not.
     pictures = hook_placement.content_bands(ranges, 0.0, window_end)
-    frames = hook_placement.detect_faces(video_path, 0.0, window_end)
+    frames = (precomputed_faces if precomputed_faces is not None
+              else hook_placement.detect_faces(video_path, 0.0, window_end))
     if frames is None:
         print("   ℹ️ Hook placement: no frames read, keeping the top spot.")
         return None
@@ -480,6 +482,49 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
           f"({n_faces} faces in {len(frames)} frames, bands={bands})")
     return {"image": (hook_filename, w, h), "y_px": int(round(y * video_height)),
             "y": round(y, 3), "scale": rel}
+
+
+def plan_hook_overlay(text, video_width, video_height, stem="clip", position="auto",
+                      font_scale=1.0, duration=5.0, style="pill", font=None,
+                      layout_ranges=None, has_captions=True, precomputed_faces=None):
+    """Build the hook PNG and compute `(x, y)` without touching an encoded clip.
+
+    Used by the fused GPU render+burn path so hook placement uses already-known
+    projected face boxes instead of decoding the reframed clip again. Caller
+    removes the returned `img_path` when done.
+    """
+    target_box_width = int(video_width * 0.9)
+    hook_filename = os.path.join(
+        tempfile.gettempdir(),
+        f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
+    img_path, box_w, box_h = create_hook_image(
+        text, target_box_width, hook_filename, font_scale=font_scale, style=style, font=font)
+    placed = None
+    if position == "auto":
+        placed = _auto_place(None, text, target_box_width, hook_filename, font_scale,
+                             style, font, video_width, video_height, duration,
+                             layout_ranges, has_captions, (box_w, box_h),
+                             precomputed_faces=precomputed_faces)
+        if placed:
+            img_path, box_w, box_h = placed["image"]
+    overlay_x = (video_width - box_w) // 2
+    if placed:
+        overlay_y = placed["y_px"]
+    elif position == "center":
+        overlay_y = (video_height - box_h) // 2
+    elif position == "bottom":
+        overlay_y = int(video_height * 0.70)
+    else:
+        overlay_y = int(video_height * 0.20)
+    print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")
+    return {
+        "img_path": img_path,
+        "x": overlay_x,
+        "y": overlay_y,
+        "y_frac": placed["y"] if placed else None,
+        "scale": placed["scale"] if placed else 1.0,
+        "height": round(box_h / video_height, 3),
+    }
 
 
 def add_hook_to_video(video_path, text, output_path, position="top", font_scale=1.0, duration=None, style="pill",

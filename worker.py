@@ -34,6 +34,9 @@ TOKEN = os.environ.get("WORKER_TOKEN", "").strip()
 SLOTS = max(1, int(os.environ.get("WORKER_SLOTS", "2") or 2))
 NAME = os.environ.get("WORKER_NAME") or socket.gethostname()
 POLL_SECONDS = float(os.environ.get("WORKER_POLL_SECONDS", "5") or 5)
+READY_POLL_SECONDS = float(os.environ.get("WORKER_READY_POLL_SECONDS", "3") or 3)
+WINDOW_POLL_SECONDS = float(os.environ.get("WORKER_WINDOW_POLL_SECONDS", "2") or 2)
+HEARTBEAT_SECONDS = float(os.environ.get("WORKER_HEARTBEAT_SECONDS", "3") or 3)
 READY_TIMEOUT = float(os.environ.get("WORKER_READY_TIMEOUT", "1800") or 1800)
 CHUNK = 32 * 1024 * 1024
 NICE = max(0, min(19, int(os.environ.get("JOB_NICE", "10") or 10)))
@@ -250,7 +253,7 @@ def fetch_windows(job_id, claim, out_dir, spans):
                 break
             if body.get("state") != "running" or time.time() > deadline:
                 raise RuntimeError(f"windows: {body.get('state') or r.status_code}")
-            time.sleep(2)
+            time.sleep(WINDOW_POLL_SECONDS)
         got = []
         for w in body.get("windows") or []:
             name = w.get("file") if isinstance(w, dict) else None
@@ -447,7 +450,7 @@ def run_job(job_id, claim):
                 raise Stopping("worker stopping")
             if time.time() > deadline:
                 raise RuntimeError("the source never became ready")
-            time.sleep(3)
+            time.sleep(READY_POLL_SECONDS)
 
         args = remote_worker.safe_args(info.get("args"))
         if args is None:
@@ -547,7 +550,10 @@ def run_job(job_id, claim):
             if _stop.is_set():
                 raise Stopping("worker stopping")
             flush()                          # also the heartbeat
-            time.sleep(3)
+            try:
+                proc.wait(timeout=HEARTBEAT_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
         t.join(30)
         # A link this worker could not fetch (its accounts are limited, the
         # video needs another route) is no failure of the worker: the API

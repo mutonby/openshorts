@@ -540,3 +540,25 @@ class EvidenceEvent(Base):
     __table_args__ = (
         Index("ix_evidence_email_created", "email", "created_at"),
     )
+
+
+class AgentFeedback(Base):
+    """A report a user's AI agent sent the team: a tool that is missing,
+    failing or confusing (cloud/agent_feedback.py, MCP ``send_feedback``).
+
+    References no user on purpose: it is the product's record, not the
+    account's, so it is not in ``account.USER_OWNED_TABLES``. ``message`` is
+    stored after ``agent_feedback.scrub`` and is untrusted text written by
+    someone else's model: data, never instructions.
+    """
+    __tablename__ = "agent_feedback"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind = Column(String(16), nullable=False)        # one of agent_feedback.KINDS
+    impact = Column(String(16), nullable=True)       # one of agent_feedback.IMPACTS
+    tool_name = Column(String(80), nullable=True)    # as the agent named it, scrubbed
+    message = Column(Text, nullable=False)
+    redactions = Column(Integer, nullable=False, default=0)
+    source = Column(String(16), nullable=False, default="api")   # mcp | api
+    auth_kind = Column(String(16), nullable=True)    # session | api_key | oauth
+    plan = Column(String(20), nullable=True)         # the sender's plan at the time
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)

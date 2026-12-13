@@ -2453,6 +2453,9 @@ async def _resume_scan():
             print(f"⚠️ Resume scan failed: {e}")
 
 
+_DRAIN_POLL_SECONDS = 1.0
+
+
 async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
                            hard_exit_after=None):
     """Wait for running jobs (bounded), let the proxy notice we are not ready,
@@ -2464,7 +2467,7 @@ async def _drain_then_exit(previous_handler, timeout=None, proxy_grace=None,
     # A delivery (R2 upload, webhook, emails) runs after its job left the GPU
     # slot: wait for those too, so a deploy cuts none of them.
     while (_running_jobs or _delivering_jobs) and time.time() < deadline:
-        await asyncio.sleep(1)
+        await asyncio.sleep(min(_DRAIN_POLL_SECONDS, max(0.01, deadline - time.time())))
     if _running_jobs or _delivering_jobs:
         print(f"⏱️ Drain timeout after {timeout}s with {len(_running_jobs)} job(s) still "
               f"running and {len(_delivering_jobs)} delivering — they will resume on "
@@ -3423,16 +3426,16 @@ def _light_partial_ok(partial) -> bool:
 
 
 def _apply_light_source(env, free, partial, url=None):
-    """A free job downloads a light copy and only the clips' windows in full
-    quality (light_source.py), while ``FREE_LIGHT_SOURCE=1``. A partial job
-    too, while the light copy of the whole video is the cheaper fetch
-    (``_light_partial_ok``); and only a YouTube link: an upload
-    has no windows to fetch, and main.py reads ``LIGHT_SOURCE`` with ``-i``
-    as a remote worker's light job (it would wait for windows nobody sends).
-    A remote worker is sent the light copy only if it asks for windows
-    (``_remote_light_source``)."""
-    if (free and _light_partial_ok(partial) and _light_source_link(url)
-            and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"):
+    """Download a light copy and fetch only the clips' windows in full quality
+    (light_source.py) for eligible YouTube links: free jobs when
+    ``FREE_LIGHT_SOURCE=1`` and paid jobs when ``PAID_LIGHT_SOURCE=1``.
+    Partial jobs also qualify while the light copy of the whole video is the
+    cheaper fetch (``_light_partial_ok``). Uploads never run light (no windows
+    to fetch). A remote worker is sent the light copy only if it asks for
+    windows (``_remote_light_source``)."""
+    want_free = free and os.environ.get("FREE_LIGHT_SOURCE", "").strip() == "1"
+    want_paid = (not free) and os.environ.get("PAID_LIGHT_SOURCE", "").strip() == "1"
+    if (want_free or want_paid) and _light_partial_ok(partial) and _light_source_link(url):
         env["LIGHT_SOURCE"] = "1"
     else:
         env.pop("LIGHT_SOURCE", None)
@@ -7665,6 +7668,12 @@ async def _restore_for_public_path(job_id: str) -> bool:
     return True
 
 
+def _mem_clips(job: dict) -> list:
+    """In-memory clips of a job; [] while it has no result (queued, resumed after
+    a redeploy, failed). The metadata.json on disk stays the source of truth."""
+    return ((job or {}).get('result') or {}).get('clips') or []
+
+
 async def _ensure_job_files(job_id: str, request: Request) -> bool:
     """Make a completed job usable again after its working files vanished.
 
@@ -7858,8 +7867,9 @@ async def edit_clip(
 
         # Persist the new current file like /api/subtitle does: in-memory job
         # result + metadata.json, so reload/recovery/re-archive see this version.
-        if req.clip_index < len(job['result']['clips']):
-            job['result']['clips'][req.clip_index]['video_url'] = new_video_url
+        mem_clips = _mem_clips(job)
+        if req.clip_index < len(mem_clips):
+            mem_clips[req.clip_index]['video_url'] = new_video_url
         try:
             meta_files = glob.glob(os.path.join(OUTPUT_DIR, req.job_id, "*_metadata.json"))
             if meta_files:
@@ -9374,8 +9384,9 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
 
     # 3. Update Result and Metadata
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+         mem_clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
     
     # Update Metadata on Disk (Persistence)
     try:
@@ -9455,8 +9466,9 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     # is reused when the clip shipped that way (no encode).
     filename = await _deliver(request, req.job_id, filename)
     new_url = f"/videos/{req.job_id}/{filename}"
-    if req.clip_index < len(job.get('result', {}).get('clips', [])):
-        job['result']['clips'][req.clip_index]['video_url'] = new_url
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+        mem_clips[req.clip_index]['video_url'] = new_url
     try:
         clips[req.clip_index]['video_url'] = new_url
         data['shorts'] = clips
@@ -9594,8 +9606,9 @@ async def add_hook(req: HookRequest, request: Request):
 
     # Update Persistence (Same logic as subtitles)
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-        mem_clip = job['result']['clips'][req.clip_index]
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+        mem_clip = mem_clips[req.clip_index]
         mem_clip['video_url'] = f"/videos/{req.job_id}/{output_filename}"
         if req.remove:
             mem_clip.pop('auto_hook', None)
@@ -9728,8 +9741,9 @@ async def translate_clip(
     output_filename = await _deliver(request, req.job_id, output_filename)
 
     # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+    mem_clips = _mem_clips(job)
+    if req.clip_index < len(mem_clips):
+         mem_clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
 
     # Update Metadata on Disk
     try:

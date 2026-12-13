@@ -200,13 +200,13 @@ export const COMPETITORS = {
     },
     edge: 'Klap is the faster path from a link to a first clip.',
     name: 'Klap',
-    checked: '2026-10-05',
+    checked: '2026-12-09',
     entryPrice: '$14.50/month billed yearly',
     tiers: [
       ['Free', 'One video to try it, no credit card. There is no ongoing free plan.'],
       ['Basic', '$14.50/month billed yearly, 100 clips a month'],
-      ['Pro', '$39/month billed yearly, 300 clips a month'],
-      ['Pro+', '$94/month billed yearly, 1,000 clips a month, for teams'],
+      ['Pro', '$29.50/month billed yearly, 300 clips a month'],
+      ['Pro+', '$94.50/month billed yearly, 1,000 clips a month, for teams'],
     ],
     tierNote:
       'Klap publishes the yearly prices and says yearly billing saves 50%, so paying month to month costs roughly twice as much.',

@@ -32,7 +32,7 @@ def setup_sync(app):
 
     from . import (auth, oauth, billing, social_profiles, videos, api_keys,
                    account, mcp_oauth, marketing, autopilot, lifecycle, cancellation,  # noqa: F401
-                   onboarding, support_ops)
+                   onboarding, support_ops, agent_feedback)
     oauth.register()
     billing._init_stripe()
     app.include_router(auth.router)
@@ -42,6 +42,8 @@ def setup_sync(app):
     app.include_router(cancellation.router)
     # Sign-up survey: source, what they came to make, who they are.
     app.include_router(onboarding.router)
+    # Product feedback from users' AI agents (MCP send_feedback).
+    app.include_router(agent_feedback.router)
     app.include_router(social_profiles.router)
     app.include_router(videos.router)
     app.include_router(api_keys.router)

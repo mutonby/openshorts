@@ -201,14 +201,16 @@ def test_storing_a_new_download_drops_the_old_transcript(tmp_path):
     assert source_cache.fetch_transcript(URL, 600.0) is None
 
 
-def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path):
+def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path, monkeypatch):
+    real_sleep = time.sleep
+    monkeypatch.setattr(source_cache.time, "sleep", lambda _s: real_sleep(0.01))
     order = []
     started = threading.Event()
 
     def first():
         with source_cache.claim(URL):
             started.set()
-            time.sleep(0.5)
+            real_sleep(0.05)
             job, path = _download(tmp_path, name="first")
             source_cache.store(URL, path, "Some Title")
             order.append("stored")
