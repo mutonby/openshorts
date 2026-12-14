@@ -41,6 +41,11 @@ RUN if [ "$GPU" != "1" ]; then \
 # on the CPU. So the GPU build writes onnxruntime-gpu again on top (same
 # version, from the lock) and fails unless the CUDA provider is compiled in.
 # get_available_providers() lists what the build has, no GPU needed at build time.
+#
+# mediapipe 0.10.14 is gone from PyPI; the 0.10.15 wheel declares numpy<2 but
+# runs on the lock's numpy 2 (face detection and segmentation give the same
+# results as 0.10.14 did). That one line of pip check is let through; any
+# other broken requirement still fails the build.
 RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements-cpu.lock; fi \
  && pip install --no-cache-dir --no-deps -r "$LOCK" \
  && if [ "$GPU" = "1" ]; then \
@@ -48,7 +53,9 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
         "$(grep -E '^onnxruntime-gpu==' requirements-gpu.lock)" \
       && python -c "import onnxruntime as o, sys; p = o.get_available_providers(); print('onnxruntime providers:', p); sys.exit('CUDAExecutionProvider' not in p)"; \
     fi \
- && pip check \
+ && { pip check > /tmp/pipcheck.txt; \
+      grep -vE '^(No broken requirements found\.|mediapipe 0\.10\.15 has requirement numpy<2, but you have numpy 2\.)' /tmp/pipcheck.txt \
+      && { echo "pip check failed:"; cat /tmp/pipcheck.txt; exit 1; } || true; rm -f /tmp/pipcheck.txt; } \
  && pip install --no-index --no-deps -q -r requirements.txt -r requirements-billing.txt
 
 # osrender (osrender/, Rust): renders a reframed clip in one pass on the GPU
