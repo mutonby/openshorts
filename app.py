@@ -3954,11 +3954,21 @@ async def _unmark_if_owner_paid(job_id, job):
         print(f"⚠️ Could not unmark {job_id} for its paying owner: {e}")
 
 
-def _archive_clip_edit_bg(job_id: str, clip_index: int, filename: str):
-    """Fire-and-forget R2 re-archive of an edited clip (managed jobs only).
+# How long an edit's answer waits for storage to hold the new file. Past it
+# the upload carries on in the background and the file is served from here.
+EDIT_ARCHIVE_WAIT_SECONDS = float(os.environ.get("EDIT_ARCHIVE_WAIT_SECONDS", "20"))
+
+
+async def _archive_clip_edit(job_id: str, clip_index: int, filename: str):
+    """R2 re-archive of an edited clip (managed jobs only), awaited before the
+    edit answers.
 
     Keeps the user's durable library (history/projects) pointing at the current
-    version of each clip without blocking the edit response."""
+    version of each clip. Waiting for it means the player of the new version
+    opens straight on storage: a player that started on this host and was sent
+    to storage once the upload landed would change origin mid-stream, which
+    browsers refuse (the clip stalled after its first second). A slow upload
+    is not waited for past ``EDIT_ARCHIVE_WAIT_SECONDS``."""
     if not BILLING_ENABLED:
         return
     user_id = (jobs.get(job_id) or {}).get('user_id')
@@ -3978,7 +3988,11 @@ def _archive_clip_edit_bg(job_id: str, clip_index: int, filename: str):
         finally:
             media_redirect.forget(job_id)
 
-    asyncio.create_task(_run())
+    task = asyncio.create_task(_run())
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=EDIT_ARCHIVE_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        print(f"⏳ R2 edit archive of {job_id} still running; served from here meanwhile")
 
 
 async def _autopilot_job_finished(job_id, job):
@@ -4939,6 +4953,23 @@ async def _storage_media_url(owner, job_id: str, filename: str) -> Optional[str]
         owner, job_id, filename, local_path=os.path.join(OUTPUT_DIR, job_id, filename))
 
 
+_RANGE_START_RE = re.compile(r"^\s*bytes\s*=\s*(\d*)\s*-")
+
+
+def _starts_the_stream(range_header: Optional[str]) -> bool:
+    """True for the request that opens a media stream: no Range, or one that
+    starts at byte 0. A player that began on this host keeps asking it for the
+    next ranges; a 307 to storage in the middle of that stream is a change of
+    origin, which browsers refuse (Chrome stalls after the first second). That
+    happens to every freshly rendered clip: the first ranges are served here
+    and storage gets its copy a few seconds later."""
+    if not range_header:
+        return True
+    m = _RANGE_START_RE.match(range_header)
+    # "bytes=-N" is a suffix (the tail of the file), never the opening request.
+    return bool(m and m.group(1)) and int(m.group(1)) == 0
+
+
 async def _media_redirect(path: str, scope, granted: Optional[str] = None) -> Optional[str]:
     """``redirect`` hook of the /videos mount. It runs after the guard and
     the authorization, for a browser's own GET only: an API client, a HEAD and
@@ -4948,8 +4979,11 @@ async def _media_redirect(path: str, scope, granted: Optional[str] = None) -> Op
     for does not."""
     if granted != "owner" or scope.get("method") != "GET":
         return None
-    mode = Request(scope).headers.get("sec-fetch-mode", "").strip().lower()
+    headers = Request(scope).headers
+    mode = headers.get("sec-fetch-mode", "").strip().lower()
     if mode not in _MEDIA_REDIRECT_MODES:
+        return None
+    if not _starts_the_stream(headers.get("range")):
         return None
     job_id, _, filename = path.replace("\\", "/").strip("/").partition("/")
     if not filename:
@@ -7814,7 +7848,7 @@ async def edit_clip(
         except Exception as e:
             print(f"⚠️ Failed to update metadata.json: {e}")
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, edited_filename)
+        await _archive_clip_edit(req.job_id, req.clip_index, edited_filename)
 
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
@@ -8265,7 +8299,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
+        await _archive_clip_edit(req.job_id, req.clip_index, served_name)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         return {
@@ -8511,7 +8545,7 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
             mem_clips[req.clip_index]['video_url'] = clip['video_url']
-        _archive_clip_edit_bg(req.job_id, req.clip_index, final)
+        await _archive_clip_edit(req.job_id, req.clip_index, final)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         return answer(recipe=clip.get('recipe'))
@@ -8889,7 +8923,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
+        await _archive_clip_edit(req.job_id, req.clip_index, served_name)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         # The cut is untouched, but the response mirrors /rerender's shape
@@ -9340,7 +9374,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         print(f"⚠️ Failed to update metadata.json: {e}")
         # Non-critical, but good for persistence
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
+    await _archive_clip_edit(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,
@@ -9407,7 +9441,7 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, filename)
+    await _archive_clip_edit(req.job_id, req.clip_index, filename)
     return {"success": True, "new_video_url": new_url}
 
 
@@ -9556,7 +9590,7 @@ async def add_hook(req: HookRequest, request: Request):
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
+    await _archive_clip_edit(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,
@@ -9685,7 +9719,7 @@ async def translate_clip(
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
+    await _archive_clip_edit(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,

@@ -6,6 +6,7 @@ for exactly the file storage holds, never a free job's clean twin, never in
 exchange for a signed link, and never for a client that could not follow.
 """
 import asyncio
+import types
 
 import httpx
 import pytest
@@ -118,6 +119,19 @@ class TestThePlayerGoesToStorage:
         resp = _get(media_auth.sign_media_url(CLIP, SECRET), {**PLAYER, "cookie": cookie})
         assert resp.status_code == 307
         assert resp.headers["location"].startswith(f"{BASE}/{_key(CLIP_NAME)}?v=")
+
+    def test_the_opening_range_of_a_player_goes_there(self, cloud):
+        for rng in ("bytes=0-", "bytes=0-1", "bytes = 00-"):
+            resp = _get(_owner_url(), {**PLAYER, "range": rng})
+            assert resp.status_code == 307, rng
+
+    def test_a_range_in_the_middle_of_the_stream_is_served_here(self, cloud):
+        """A freshly rendered clip starts playing from this host; storage gets
+        its copy seconds later. A 307 to another origin for the next ranges is
+        refused by the browser and the player stalls after the first second."""
+        for rng in ("bytes=4-", "bytes=4-7", "bytes=-4"):
+            resp = _get(_owner_url(), {**PLAYER, "range": rng})
+            assert resp.status_code == 206, rng
 
     def test_a_link_the_browser_follows_by_itself_goes_there_too(self, cloud):
         resp = _get(_owner_url(), {"sec-fetch-mode": "navigate", "sec-fetch-dest": "document"})
@@ -307,3 +321,48 @@ class TestTheRowsAreReadCarefully:
             raise RuntimeError("pool exhausted")
         monkeypatch.setattr(media_redirect, "_served_files", broken)
         assert asyncio.run(media_redirect.storage_url(OWNER, JOB, CLIP_NAME)) is None
+
+
+class TestAnEditAnswersOnceStorageHoldsTheFile:
+    """The new version's player must open on storage: one that started here
+    and was sent there mid-stream would change origin and stall."""
+
+    def _setup(self, monkeypatch, delay):
+        calls = []
+
+        async def fake_archive(user_id, job_id, clip_index, output_dir, filename):
+            await asyncio.sleep(delay)
+            calls.append(filename)
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "cloud", types.SimpleNamespace(
+            videos=types.SimpleNamespace(archive_clip_edit=fake_archive)))
+        app_module.jobs[JOB] = {"user_id": OWNER}
+        return calls
+
+    def test_the_answer_waits_for_the_upload(self, monkeypatch):
+        calls = self._setup(monkeypatch, 0.05)
+        try:
+            asyncio.run(app_module._archive_clip_edit(JOB, 0, CLIP_NAME))
+            assert calls == [CLIP_NAME]
+            assert not media_redirect._is_held(JOB)
+        finally:
+            app_module.jobs.pop(JOB, None)
+            media_redirect.forget(JOB)
+
+    def test_a_slow_upload_is_not_waited_for(self, monkeypatch):
+        calls = self._setup(monkeypatch, 0.5)
+        monkeypatch.setattr(app_module, "EDIT_ARCHIVE_WAIT_SECONDS", 0.01)
+
+        async def scenario():
+            await app_module._archive_clip_edit(JOB, 0, CLIP_NAME)
+            answered_before_upload = (calls == [])
+            held_meanwhile = media_redirect._is_held(JOB)
+            await asyncio.sleep(0.7)
+            return answered_before_upload, held_meanwhile
+        try:
+            answered_early, held = asyncio.run(scenario())
+            assert answered_early and held
+            assert calls == [CLIP_NAME] and not media_redirect._is_held(JOB)
+        finally:
+            app_module.jobs.pop(JOB, None)
+            media_redirect.forget(JOB)
