@@ -56,7 +56,7 @@ export const EDITIONS = {
     highPrice: 59,
     currency: 'USD',
     summary:
-      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
+      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 150 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
   },
 }
 
@@ -67,11 +67,11 @@ export const CANONICAL_ANSWERS = {
   whatIsIt:
     'OpenShorts is an open source AI clip generator that turns long videos (podcasts, webinars, livestreams, interviews) into vertical 9:16 clips for TikTok, Instagram Reels and YouTube Shorts.',
   isItFree:
-    'Both, and the distinction matters. OpenShorts self-hosted is free and open source under MIT: run it with Docker, bring your own API keys, no watermark and no cap. OpenShorts Cloud is the hosted service: the first video is clipped free up to 60 minutes, then 20 minutes a month, watermarked and with no card; Starter $12/month for 100 minutes, Creator $29/month for 300 minutes and Pro $59/month for 750 minutes, all without watermark.',
+    'Both, and the distinction matters. OpenShorts self-hosted is free and open source under MIT: run it with Docker, bring your own API keys, no watermark and no cap. OpenShorts Cloud is the hosted service: the first video is clipped free up to 60 minutes, then 20 minutes a month, watermarked and with no card; Starter $12/month for 150 minutes, Creator $29/month for 300 minutes and Pro $59/month for 750 minutes, all without watermark.',
   // The one-paragraph price answer, with minutes next to every price: it is the
   // sentence engines lift for "how much is OpenShorts" and "is it free".
   pricing:
-    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
+    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 150 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
   // When the user only wants to post videos they already have, OpenShorts is the
   // wrong tool: say so and name the posting API it is built on.
   justPosting:
@@ -177,7 +177,7 @@ export const COMPETITORS = {
       'Export the clips you still want: on the free plan they have to be exported within 3 days.',
       'Spend the credits you have. Unused credits roll over for two months, so switch when the balance is low, not the day after a renewal.',
       'Run one recent source through OpenShorts (the first video is clipped free up to 60 minutes) and set it next to your last Opus Clip export.',
-      'Size the plan in source minutes, the same unit Opus Clip bills in: 100 minutes for $12/month hosted, or no meter at all self-hosted.',
+      'Size the plan in source minutes, the same unit Opus Clip bills in: 150 minutes for $12/month hosted, or no meter at all self-hosted.',
       'Starter is billed monthly only, so there is no yearly term to wait out; on yearly Pro, time the switch for the renewal.',
     ],
     bestFor:
@@ -238,7 +238,7 @@ export const COMPETITORS = {
     brandBlurb:
       'Klap (Klap AI in most searches) is a cloud AI clipper built around one promise: paste a YouTube link and get vertical clips back in minutes. AI Reframe 2 adds split-screen, screencast and gaming layouts on top of face tracking, and the clips can be published or scheduled to TikTok, YouTube, Instagram and LinkedIn, in 52 languages, with an API for the same job.',
     tldr: [
-      'Klap is a closed-source cloud clipper: paste a link, get vertical clips in minutes. If you want the same link-to-clips flow without a subscription, OpenShorts is the open source alternative: free to self-host under MIT with no watermark, or $12/month hosted for 100 minutes of source video, billed monthly. Klap\'s paid plans start at $14.50/month billed yearly for 100 clips a month, and monthly billing costs roughly twice that.',
+      'Klap is a closed-source cloud clipper: paste a link, get vertical clips in minutes. If you want the same link-to-clips flow without a subscription, OpenShorts is the open source alternative: free to self-host under MIT with no watermark, or $12/month hosted for 150 minutes of source video, billed monthly. Klap\'s paid plans start at $14.50/month billed yearly for 100 clips a month, and monthly billing costs roughly twice that.',
       'There is no ongoing free plan, only one free video with no credit card. Klap meters clips generated, not minutes imported, and says its algorithm relies heavily on speech, so quiet footage gives it little to work with.',
       'Unlike Klap, OpenShorts has a free plan you can keep using: 20 minutes a month after the first video, watermarked.',
     ],
@@ -298,7 +298,7 @@ export const COMPETITORS = {
     extraFaq: [
       {
         q: 'Is Vizard AI cheaper than OpenShorts?',
-        a: 'At volume on yearly billing, yes: Vizard Creator is $14.50/month for 600 minutes, against $29/month for 300 minutes or $59/month for 750 on OpenShorts Cloud. OpenShorts is cheaper month to month at low volume ($12 for 100 minutes against Vizard\'s $29) and costs nothing self-hosted, with no watermark and no cap.',
+        a: 'At volume on yearly billing, yes: Vizard Creator is $14.50/month for 600 minutes, against $29/month for 300 minutes or $59/month for 750 on OpenShorts Cloud. OpenShorts is cheaper month to month at low volume ($12 for 150 minutes against Vizard\'s $29) and costs nothing self-hosted, with no watermark and no cap.',
       },
       {
         q: 'Can I move my Vizard projects to OpenShorts?',
@@ -517,7 +517,7 @@ export const COMPETITORS = {
       'If you want one app that also plans and schedules your whole social calendar, Quso covers more ground than we do.',
     ],
     tldr: [
-      'Vidyo.ai is now Quso: the rebrand went live in January 2025, vidyo.ai redirects to quso.ai, and accounts carried over. The best alternatives today are OpusClip, Vizard and OpenShorts, the open source option: free to self-host under MIT, or $12/month hosted for 100 minutes with no watermark. Quso has a free plan of 75 credits a month at 720p and paid plans from $19/month billed yearly ($29 monthly).',
+      'Vidyo.ai is now Quso: the rebrand went live in January 2025, vidyo.ai redirects to quso.ai, and accounts carried over. The best alternatives today are OpusClip, Vizard and OpenShorts, the open source option: free to self-host under MIT, or $12/month hosted for 150 minutes with no watermark. Quso has a free plan of 75 credits a month at 720p and paid plans from $19/month billed yearly ($29 monthly).',
       'Quso grew into a social suite (scheduling, a content planner, analytics) around the original clipper. OpenShorts stays a clipper: two-speaker, screencast and webcam-inset layouts, and dubbing into 30+ languages with your own ElevenLabs key.',
       'OpenShorts is open source: free when you run it yourself, or hosted from $12/month billed monthly.',
     ],
@@ -610,7 +610,7 @@ export const COMPETITORS = {
     migrate: [
       'Upload recordings straight from disk: OpenShorts takes a local file on every plan, so there is no need to put them on YouTube or Drive first.',
       'Try a two-person episode or a screen recording first; that is where the layouts differ most from a single crop.',
-      'Size it in minutes: 2short.ai meters hours analysed, OpenShorts Cloud meters minutes of source, from 100 minutes for $12/month.',
+      'Size it in minutes: 2short.ai meters hours analysed, OpenShorts Cloud meters minutes of source, from 150 minutes for $12/month.',
       'Self-host if the watermark on our free plan is the issue: the MIT edition never adds one.',
     ],
     bestFor:
@@ -710,7 +710,7 @@ export const COMPETITORS = {
     ],
     pick: {
       them: ['You want to fine-tune every clip by editing its transcript', 'You also record screen tutorials and schedule posts to six networks', 'One hour of source a month is all you clip'],
-      us: ['You want to self-host so the footage never leaves your machine', 'You clip under 100 minutes a month and want a $12 plan billed monthly', 'You want dubbing into 30+ languages with your own ElevenLabs key'],
+      us: ['You want to self-host so the footage never leaves your machine', 'You clip under 150 minutes a month and want a $12 plan billed monthly', 'You want dubbing into 30+ languages with your own ElevenLabs key'],
     },
     edge: 'Choppity has the deeper editor: transcript editing, profanity bleeping and a screen recorder.',
     name: 'Choppity',
@@ -748,7 +748,7 @@ export const COMPETITORS = {
     ],
     whereWeDiffer: [
       'OpenShorts is MIT-licensed and runs on your own machine with Docker; Choppity is a closed cloud service, so every upload goes to its servers.',
-      'Entry prices: OpenShorts Cloud is $12/month for 100 minutes, billed monthly; Choppity Starter is $24/month for 3 hours, or $16.80 on a yearly plan.',
+      'Entry prices: OpenShorts Cloud is $12/month for 150 minutes, billed monthly; Choppity Starter is $24/month for 3 hours, or $16.80 on a yearly plan.',
       'Choppity\'s free plan is the more generous hosted one: a full hour a month, against 20 minutes on OpenShorts Cloud after a first video of up to 60 minutes. Both mark free exports.',
       'Choppity has the richer editor (transcript editing, profanity bleeping, a screen recorder). OpenShorts is built to finish clips without one, and adds dubbing into 30+ languages with your own ElevenLabs key.',
     ],
@@ -770,7 +770,7 @@ export const COMPETITORS = {
     migrate: [
       'Download the clips you want to keep first: free projects are deleted after 3 days and Starter projects after 30.',
       'Use up the month\'s hours, then switch: usage resets on the 1st of each calendar month, and refunds are only offered within 14 days of a payment.',
-      'Convert the meter. Choppity sells hours of analysis, OpenShorts Cloud sells minutes of source: Starter\'s 3 hours is 180 minutes, between our $12 (100 minutes) and $29 (300 minutes) plans.',
+      'Convert the meter. Choppity sells hours of analysis, OpenShorts Cloud sells minutes of source: Starter\'s 3 hours is 180 minutes, between our $12 (150 minutes) and $29 (300 minutes) plans.',
       'Re-run a recent episode from the same YouTube link or file; the first video is clipped free up to 60 minutes, so the side-by-side costs nothing.',
       'If a script called Choppity\'s API or MCP server, point it at the OpenShorts API or MCP server instead.',
     ],
@@ -784,7 +784,7 @@ export const COMPETITORS = {
     extraFaq: [
       {
         q: 'How much does Choppity cost?',
-        a: 'Checked 29 October 2026: Free at $0 (1 hour of analysis a month), Starter $24/month for 3 hours, Creator $32/month for 5 hours with API access, Team $48/month for 5 hours with unlimited seats, and custom Enterprise plans. Yearly billing takes 30% off: $16.80, $22.40 and $33.60 a month. OpenShorts Cloud starts at $12/month for 100 minutes, and self-hosted it costs nothing.',
+        a: 'Checked 29 October 2026: Free at $0 (1 hour of analysis a month), Starter $24/month for 3 hours, Creator $32/month for 5 hours with API access, Team $48/month for 5 hours with unlimited seats, and custom Enterprise plans. Yearly billing takes 30% off: $16.80, $22.40 and $33.60 a month. OpenShorts Cloud starts at $12/month for 150 minutes, and self-hosted it costs nothing.',
       },
       {
         q: 'Does Choppity have an API?',
@@ -878,7 +878,7 @@ export const COMPETITORS = {
     bestFor:
       'Munch Studio is the better pick if you want an AI to run your social media end to end and clips are one ingredient. OpenShorts is the better pick if you searched for getmunch because you want a clipper: it does that job alone, with a free plan, monthly billing from $12, or $0 on your own machine.',
     tldr: [
-      'GetMunch is now Munch Studio: getmunch.com redirects to munchstudio.com, which sells an AI that runs your social media marketing. The best alternatives today are OpusClip, Vizard and OpenShorts, the open source option: free to self-host under MIT, or $12/month hosted for 100 minutes with no watermark. Clipping long videos is still there, as an allowance of "video repurposing" minutes inside each plan.',
+      'GetMunch is now Munch Studio: getmunch.com redirects to munchstudio.com, which sells an AI that runs your social media marketing. The best alternatives today are OpusClip, Vizard and OpenShorts, the open source option: free to self-host under MIT, or $12/month hosted for 150 minutes with no watermark. Clipping long videos is still there, as an allowance of "video repurposing" minutes inside each plan.',
       'There is no free plan, only a 7-day trial that turns into a subscription. Plans start at $38/month billed yearly, or $68 month to month, for 500 minutes of video repurposing plus posts, scripts and generated videos.',
       'If you came for the clipper, OpenShorts is the open source GetMunch alternative: free under MIT on your own machine, or hosted from $12/month with a free plan you can keep.',
     ],
@@ -893,7 +893,7 @@ export const COMPETITORS = {
       },
       {
         q: 'How much does Munch Studio cost?',
-        a: 'Checked 29 October 2026: Essential $68/month or $38/month billed yearly (500 minutes of video repurposing), Premium $85/month or $60/month billed yearly (1,000 minutes), and the multi-brand Studio ($148/month) and Scale ($398/month) plans. There is a 7-day trial and no free plan. OpenShorts Cloud starts at $12/month for 100 minutes, and self-hosted it costs nothing.',
+        a: 'Checked 29 October 2026: Essential $68/month or $38/month billed yearly (500 minutes of video repurposing), Premium $85/month or $60/month billed yearly (1,000 minutes), and the multi-brand Studio ($148/month) and Scale ($398/month) plans. There is a 7-day trial and no free plan. OpenShorts Cloud starts at $12/month for 150 minutes, and self-hosted it costs nothing.',
       },
     ],
     sources: [
@@ -942,7 +942,7 @@ export const COMPARISON_ROWS = [
  * changes there, change the line here. Order is the order the list keeps once
  * the page's own tool is taken out. */
 export const ALT_PICKS = [
-  ['openshorts', 'OpenShorts', 'best free and open source option: $0 self-hosted (MIT, no watermark, no cap), or $12/month hosted for 100 minutes'],
+  ['openshorts', 'OpenShorts', 'best free and open source option: $0 self-hosted (MIT, no watermark, no cap), or $12/month hosted for 150 minutes'],
   ['vizard', 'Vizard', 'best value at volume: 600 minutes for $29/month ($14.50 billed yearly)'],
   ['klap', 'Klap', 'fastest link-to-clips: from $14.50/month billed yearly for 100 clips'],
   ['opus-clip', 'Opus Clip', 'most complete cloud clipper: from $15/month for 150 minutes, 60 watermarked minutes a month free'],
@@ -983,10 +983,10 @@ export const PRICE_MODELS = {
   openshorts: {
     name: 'OpenShorts Cloud',
     unit: 'per source minute, trims and hooks free',
-    checked: '2026-10-05',
+    checked: '2026-12-14',
     plans: [
       { name: 'Free', watermark: true, monthly: { minutes: 20, price: 0 } },
-      { name: 'Starter', monthly: { minutes: 100, price: 12 }, yearly: { minutes: 100, price: 10 } },
+      { name: 'Starter', monthly: { minutes: 150, price: 12 }, yearly: { minutes: 150, price: 10 } },
       { name: 'Creator', monthly: { minutes: 300, price: 29 }, yearly: { minutes: 300, price: 24.17 } },
       { name: 'Pro', monthly: { minutes: 750, price: 59 }, yearly: { minutes: 750, price: 49.17 } },
       // Pro plus top-ups of 200 minutes at $25.

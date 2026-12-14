@@ -538,7 +538,7 @@ linked from the table below.</p>
 <table>
 <thead><tr><th>Tool</th><th>Cheapest paid plan</th><th>Free plan</th><th>Finds moments in long video</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 100 min</td><td class="os">First video free up to 60 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 150 min</td><td class="os">First video free up to 60 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
 ${rows}
 </tbody>
 </table>
@@ -1723,7 +1723,7 @@ const opusClipPricing = () => ({
   tldr: [
     `Opus Clip has four plans (checked ${esc(OPUS.checked)}): <strong>Free</strong> with 60 credits a month and a watermark, <strong>Starter</strong> at $15/month for 150 credits, <strong>Pro</strong> at $29/month or $14.50/month billed yearly for 300 credits, and a custom-priced <strong>Business</strong> plan.`,
     'One credit is one <strong>minute of source video you import</strong>, not one clip you export. A 60-minute podcast costs 60 credits whether it yields 5 clips or 20. Unused credits roll over for two months.',
-    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 100 minutes with no watermark.',
+    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 150 minutes with no watermark.',
   ],
   body: `
 <h2>How much does Opus Clip cost?</h2>
@@ -1803,7 +1803,7 @@ priced the same way, by the minute of source video:</p>
 <thead><tr><th></th><th>Opus Clip</th><th>OpenShorts</th></tr></thead>
 <tbody>
 <tr><td>Free</td><td>60 credits/month, watermarked</td><td class="os">Self-hosted: unlimited, no watermark. Cloud: first video free up to 60 min, then 20 min/month, watermarked</td></tr>
-<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 100 minutes, no watermark</td></tr>
+<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 150 minutes, no watermark</td></tr>
 <tr><td>Unit of billing</td><td>1 credit per source minute</td><td class="os">1 minute per source minute, no per-clip or per-call charge</td></tr>
 <tr><td>Self-hosting</td><td>No</td><td class="os">Yes, MIT licence, Docker</td></tr>
 </tbody>
@@ -1849,7 +1849,7 @@ const OPUS_PRICING_FAQ = [
   },
   {
     q: 'What is a cheaper alternative to Opus Clip?',
-    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 100 minutes with no watermark. The hosted free plan clips your first video whole up to 60 minutes, then 20 minutes a month, with no credit card.',
+    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 150 minutes with no watermark. The hosted free plan clips your first video whole up to 60 minutes, then 20 minutes a month, with no credit card.',
   },
 ]
 
@@ -2048,7 +2048,7 @@ plan. In short:</p>
 ${li([
   'OpenShorts is MIT-licensed and can be self-hosted with Docker, so the source video never leaves your machine. Opus is cloud only.',
   'OpenShorts self-hosted has no meter of any kind. Opus bills credits per minute of source imported, and monthly credits expire after 60 days.',
-  'OpenShorts Cloud starts at $12/month for 100 minutes with no watermark; the hosted free plan clips your first video free up to 60 minutes, then 20 minutes a month.',
+  'OpenShorts Cloud starts at $12/month for 150 minutes with no watermark; the hosted free plan clips your first video free up to 60 minutes, then 20 minutes a month.',
   'Opus has the larger caption-style library and a longer track record. If your clips live or die on animated caption design, that advantage is real.',
 ])}
 
