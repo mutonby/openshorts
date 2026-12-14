@@ -63,7 +63,7 @@ const PAID = [
   }
 })
 const [STARTER, , PRO] = PAID
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 assertIn(EDITIONS.cloud.summary, `up to ${FIRST_VIDEO_MINUTES} minutes`, 'EDITIONS.cloud first video')
 assertIn(EDITIONS.cloud.summary, 'about 50 seconds', 'EDITIONS.cloud GPU speed')
 assertIn(EDITIONS.selfHosted.summary, '5 to 8 minutes', 'EDITIONS.selfHosted CPU speed')

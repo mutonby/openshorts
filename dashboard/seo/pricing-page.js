@@ -30,7 +30,7 @@ if (PAID[0].monthly.price !== CLOUD.lowPrice || PAID[2].monthly.price !== CLOUD.
   throw new Error('[pricing-page] PRICE_MODELS.openshorts and EDITIONS.cloud disagree on the plan prices')
 }
 // app.FIRST_VIDEO_MAX_MINUTES, stated inside EDITIONS.cloud.summary.
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
   throw new Error('[pricing-page] EDITIONS.cloud.summary no longer says the first video is free up to 60 minutes')
 }

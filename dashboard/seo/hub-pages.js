@@ -20,7 +20,7 @@ import { esc } from './render.js'
 const PUBLISHED = '2026-10-29'
 const CLOUD = EDITIONS.cloud
 // Checked against data.js like clip-tools.js does, so the hubs cannot drift.
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
   throw new Error('[hub-pages] EDITIONS.cloud.summary no longer says the first video is free up to ' +
     `${FIRST_VIDEO_MINUTES} minutes; update FIRST_VIDEO_MINUTES in seo/hub-pages.js`)

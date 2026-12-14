@@ -27,7 +27,7 @@ const CLOUD = EDITIONS.cloud
 // app.FIRST_VIDEO_MAX_MINUTES. data.js states it inside the Cloud summary
 // rather than as a field, so check the two still agree instead of trusting a
 // copy of the number.
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
   throw new Error('[clip-tools] EDITIONS.cloud.summary no longer says the first video is free up to ' +
     `${FIRST_VIDEO_MINUTES} minutes; update FIRST_VIDEO_MINUTES in seo/clip-tools.js`)

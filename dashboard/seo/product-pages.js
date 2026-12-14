@@ -38,7 +38,7 @@ if (STARTER.monthly.price !== CLOUD.lowPrice || PRO.monthly.price !== CLOUD.high
 }
 
 // app.FIRST_VIDEO_MAX_MINUTES, stated inside EDITIONS.cloud.summary.
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
   throw new Error('[product-pages] EDITIONS.cloud.summary no longer says the first video is free up to ' +
     `${FIRST_VIDEO_MINUTES} minutes; update FIRST_VIDEO_MINUTES in seo/product-pages.js`)
