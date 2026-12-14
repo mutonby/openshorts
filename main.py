@@ -3691,6 +3691,11 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
         return None
 
 if __name__ == '__main__':
+    # A crash inside a C extension (MediaPipe, TFLite, onnxruntime, torch)
+    # kills the job with a bare exit -11 and no line in its log. This prints
+    # the Python stack of every thread to stderr first, which the log keeps.
+    import faulthandler
+    faulthandler.enable(all_threads=True)
     parser = argparse.ArgumentParser(description="AutoCrop-Vertical with Viral Clip Detection.")
     
     input_group = parser.add_mutually_exclusive_group(required=True)
