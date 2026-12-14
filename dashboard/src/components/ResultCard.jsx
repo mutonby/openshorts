@@ -562,7 +562,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 })
             });
 
-            if (!res.ok) throw new Error(await res.text());
+            if (!res.ok) {
+                const text = await res.text();
+                let detail = text;
+                try { detail = JSON.parse(text).detail || text; } catch { /* not JSON */ }
+                throw new Error(typeof detail === 'string' ? detail : text);
+            }
             const data = await res.json();
             if (data.new_video_url) {
                 const serverUrl = getApiUrl(data.new_video_url);

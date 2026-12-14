@@ -9317,7 +9317,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                 import transcribe_backends
                 await loop.run_in_executor(None, transcribe_backends.release_models)
             if not success:
-                raise HTTPException(status_code=400, detail="No words found for this clip range.")
+                raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
 
             # 2. Burn Subtitles
             def run_burn():
@@ -9334,12 +9334,16 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                 None, _burn_caption_style, input_path, output_path, srt_path,
                 sub_transcript, sub_start, sub_end, caption_style, seam_ranges)
             if not success:
-                raise HTTPException(status_code=400, detail="No words found for this clip range.")
+                raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
         
     except Exception as e:
         print(f"❌ Subtitle Error: {e}")
         if reservation_id:
             await _metering.release_reservation(reservation_id)
+        # A refusal raised above (no speech in the clip..) keeps its own status:
+        # it is an answer about the clip, not a server error.
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=500, detail=str(e))
 
     if reservation_id:
@@ -11274,6 +11278,7 @@ async def saasshorts_analyze(
     except Exception as e:
         if reservation_id:
             await _metering.release_reservation(reservation_id)
+        print(f"❌ [AI Shorts] saasshorts_analyze failed: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -11371,6 +11376,7 @@ async def saasshorts_actor_options(
         return {"images": urls}
 
     except Exception as e:
+        print(f"❌ [AI Shorts] saasshorts_actor_options failed: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -11382,6 +11388,7 @@ async def saasshorts_video_gallery(limit: int = 50):
         videos = await loop.run_in_executor(None, list_video_gallery, limit)
         return {"videos": videos, "total": len(videos)}
     except Exception as e:
+        print(f"❌ [AI Shorts] saasshorts_video_gallery failed: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -11735,6 +11742,7 @@ async def saasshorts_actor_gallery(request: Request):
         images = await loop.run_in_executor(None, list_actor_gallery, owner_tag)
         return {"images": images}
     except Exception as e:
+        print(f"❌ [AI Shorts] saasshorts_actor_gallery failed: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

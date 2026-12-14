@@ -30,6 +30,7 @@ import numpy as np
 
 import gpu_decode
 import gpu_render
+import stale_tmp
 
 ENABLED = os.environ.get("GPU_ANALYZE", "1").strip() != "0"
 ANALYSIS_WIDTH = int(os.environ.get("GPU_ANALYZE_WIDTH", "480") or 480)
@@ -49,6 +50,9 @@ def usable(source_video):
 
 def _make_workdir():
     """Prefer `/dev/shm` (RAM tmpfs) when it has plenty of room."""
+    # A killed job never runs ClipAnalysis.close(): its workdir stays behind.
+    # An analysis lives for one clip's render, minutes at most.
+    stale_tmp.sweep("osana_", 3 * 3600)
     shm = "/dev/shm"
     if os.path.isdir(shm) and os.access(shm, os.W_OK):
         try:

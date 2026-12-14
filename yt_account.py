@@ -43,6 +43,8 @@ import os
 import tempfile
 import time
 
+import stale_tmp
+
 
 def _float_env(name, default):
     try:
@@ -511,6 +513,9 @@ class Session:
             return False
         try:
             if self.path is None:
+                # A killed process never runs its atexit close: its copy of
+                # the cookies stays in the temp dir. One lives for one video.
+                stale_tmp.sweep("yt_ck_", 6 * 3600)
                 fd, self.path = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt")
                 os.close(fd)
             # Rewritten in place: the path is already inside the options of
