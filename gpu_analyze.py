@@ -114,6 +114,17 @@ class ClipAnalysis:
         after = self.small_indices[pos]
         return pos - 1 if (idx - before) <= (after - idx) else pos
 
+    def _owned_frame(self, slot):
+        """A private copy of cached frame ``slot`` for a detector.
+
+        `small_frames` is a view of a file mapped from /dev/shm. MediaPipe
+        keeps a pointer to the pixels it is given, and with several clips
+        analysed at once a view handed to it made jobs die with a segfault
+        in Python's allocator (reproduced 8 runs of 8, none with a copy).
+        A copy is a few hundred KB per frame and the detectors' only input.
+        """
+        return np.array(self.small_frames[slot], copy=True)
+
     def frame_at(self, frame_idx):
         """Downscaled BGR24 frame (`small_h x small_w x 3`) for `frame_idx`."""
         if not self.small_indices:
@@ -131,7 +142,7 @@ class ClipAnalysis:
         slot = self.slot_for(frame_idx)
         cached = self._faces_cache.get(slot)
         if cached is None:
-            frame = self.small_frames[slot]
+            frame = self._owned_frame(slot)
             # MediaPipe runs on the already-resized RGB frame (no cvtColor or resize!).
             if self.small_rgb and hasattr(m, "detect_face_candidates_rgb"):
                 raw = m.detect_face_candidates_rgb(frame)
@@ -165,7 +176,7 @@ class ClipAnalysis:
             return
         if hasattr(m, "detect_persons_yolo_batch"):
             frames = [
-                (self.small_frames[s][:, :, ::-1] if self.small_rgb else self.small_frames[s])
+                (self._owned_frame(s)[:, :, ::-1] if self.small_rgb else self._owned_frame(s))
                 for s in slots
             ]
             boxes = m.detect_persons_yolo_batch(frames)
@@ -181,7 +192,7 @@ class ClipAnalysis:
         import main as m
         slot = self.slot_for(frame_idx)
         if slot not in self._yolo_cache:
-            frame = self.small_frames[slot]
+            frame = self._owned_frame(slot)
             if self.small_rgb:
                 frame = frame[:, :, ::-1]
             box = m.detect_person_yolo(frame)

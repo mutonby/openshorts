@@ -58,6 +58,28 @@ class TestClipAnalysis:
         assert f0[0]["box"] == [100, 100, 200, 200]
         a.close()
 
+    def test_detectors_get_a_copy_not_the_mapped_file(self, tmp_path, monkeypatch):
+        a = self._make_analysis(tmp_path)
+        seen = []
+
+        def fake_detect(rgb):
+            seen.append(rgb)
+            return []
+
+        import sys
+        monkeypatch.setitem(sys.modules, "main", SimpleNamespace(
+            detect_face_candidates_rgb=fake_detect,
+            detect_person_yolo=lambda f: seen.append(f),
+            detect_persons_yolo_batch=lambda fs: [seen.append(f) for f in fs]))
+        a.faces_at(0)
+        a.prepopulate_yolo_batch([0])
+        a._yolo_cache.clear()
+        a.person_yolo_at(0)
+        assert len(seen) == 3
+        for frame in seen:
+            assert not np.shares_memory(frame, a.small_frames)
+        a.close()
+
     def test_project_faces_for_hook_maps_source_box_into_vertical_output(self, tmp_path, monkeypatch):
         a = self._make_analysis(tmp_path, n_frames=48)
         # Put one face dead-center in a 1920x1080 frame: x=860..1060, y=440..640
