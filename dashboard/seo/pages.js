@@ -63,7 +63,7 @@ const OS_PLAN = Object.fromEntries(PRICE_MODELS.openshorts.plans.map((p) => [p.n
 const STARTER = OS_PLAN.Starter
 const CREATOR = OS_PLAN.Creator
 const PRO = OS_PLAN.Pro
-const FREE_CLOUD = `the first video clipped whole up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark and no credit card`
+const FREE_CLOUD = `the first video clipped whole up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark and no credit card`
 const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1)
 const sentence = (s) => (/[.!?]$/.test(s) ? s : `${s}.`)
 
@@ -97,7 +97,7 @@ it for you with ${FREE_CLOUD}, then from $${STARTER.monthly.price}/month.</p>`,
   podcast: () => `<p>Self-hosted, an episode costs nothing to clip: MIT licence, Docker, your
 own keys, no watermark and no meter, so a two-hour episode costs the same as a
 ten-minute one. On ${esc(CLOUD.name)} your first episode is clipped whole up to
-60 minutes for free, then ${CLOUD.freeMinutes} minutes a month with a watermark.
+30 minutes for free, then ${CLOUD.freeMinutes} minutes a month with a watermark.
 After that the unit is the source minute: a 60-minute episode uses 60 of the
 ${STARTER.monthly.minutes} minutes on the $${STARTER.monthly.price}/month plan,
 and a weekly show fits the $${CREATOR.monthly.price} plan's

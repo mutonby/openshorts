@@ -67,7 +67,7 @@ const STEPS = [
 const FAQ = [
   [
     'Is OpenShorts really free?',
-    'Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 60 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month.' +
+    'Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 30 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month.' +
       ' Self-hosted costs you hardware and time: on a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you supply your own Google Gemini key, whose free tier covers 1,500 requests a day. On OpenShorts Cloud an NVIDIA GPU clips that same video in about 50 seconds, the Gemini key is included, paid plans post every clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky for you and Autopilot clips each new video on your channel on its own, and your clips stay retrievable from any browser.',
   ],
   [
@@ -76,7 +76,7 @@ const FAQ = [
   ],
   [
     'Do I need a credit card to start?',
-    'No. The free plan of OpenShorts Cloud needs no credit card: your first video is clipped free up to 60 minutes, then you get 20 free minutes every month, with a watermark. You only add a card if you choose a paid plan, from $12/month.',
+    'No. The free plan of OpenShorts Cloud needs no credit card: your first video is clipped free up to 30 minutes, then you get 20 free minutes every month, with a watermark. You only add a card if you choose a paid plan, from $12/month.',
   ],
   [
     'How many clips do I get from one video?',
@@ -176,7 +176,7 @@ ${NAV_SCRIPT}
   <p style="${S.p};max-width:44rem;font-size:1.05rem">Paste a YouTube link or upload a podcast, stream or interview. The AI picks the 3 to 15 moments worth posting, reframes them to 9:16 around the people talking, and burns in the captions, ready for TikTok, Reels and Shorts in minutes. Prefer to run it yourself? It is <a href="/free-ai-clip-generator" style="${S.a}">free and open source</a>. Claude, ChatGPT and n8n can drive it too, over <a href="/mcp" style="${S.a}">MCP</a>.</p>
   ${HERO_FORM}
   <p style="${S.muted};max-width:44rem">238,000+ accounts created &middot; 86,500+ videos clipped &middot; 23,900+ hours of video processed &middot; 9.9k GitHub stars.</p>
-  <p style="${S.muted};max-width:44rem"><strong style="color:oklch(75% 0.11 150)">No credit card required.</strong> Your first video is free up to 60 minutes, then 20 free minutes every month, and each video gives its 2 to 4 best clips. Paid plans from $12/month without a watermark and with every clip of the video. Prefer to run it yourself? <a style="${S.a}" href="https://github.com/mutonby/openshorts" rel="noopener">Self-host free on GitHub</a>.</p>
+  <p style="${S.muted};max-width:44rem"><strong style="color:oklch(75% 0.11 150)">No credit card required.</strong> Your first video is free up to 30 minutes, then 20 free minutes every month, and each video gives its 2 to 4 best clips. Paid plans from $12/month without a watermark and with every clip of the video. Prefer to run it yourself? <a style="${S.a}" href="https://github.com/mutonby/openshorts" rel="noopener">Self-host free on GitHub</a>.</p>
   <p style="${S.muted};max-width:44rem">Paste a link to your video on ${WORKS_WITH.map(link).join(' &middot; ')}.</p>
 </div></section>
 
@@ -195,7 +195,7 @@ ${NAV_SCRIPT}
 
 <section id="pricing" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">Free plan vs paid: what you actually get</h2>
-  <p style="${S.muted};max-width:48rem">Your first video is free, up to 60 minutes. Then 20 free minutes a month, no credit card. Cancel anytime. Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.</p>
+  <p style="${S.muted};max-width:48rem">Your first video is free, up to 30 minutes. Then 20 free minutes a month, no credit card. Cancel anytime. Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.</p>
   <div style="${S.grid};max-width:56rem">
     ${card('OpenShorts self-hosted &middot; $0', EDITIONS.selfHosted.summary)}
     ${card('OpenShorts Cloud &middot; free tier, then from $12/month', EDITIONS.cloud.summary)}

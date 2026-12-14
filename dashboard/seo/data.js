@@ -56,7 +56,7 @@ export const EDITIONS = {
     highPrice: 59,
     currency: 'USD',
     summary:
-      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
+      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 30 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 150 minutes, Creator $29/month ($14/month billed yearly) for 300 minutes, Pro $59/month for 750 minutes.',
   },
 }
 
@@ -67,11 +67,11 @@ export const CANONICAL_ANSWERS = {
   whatIsIt:
     'OpenShorts is an open source AI clip generator that turns long videos (podcasts, webinars, livestreams, interviews) into vertical 9:16 clips for TikTok, Instagram Reels and YouTube Shorts.',
   isItFree:
-    'Both, and the distinction matters. OpenShorts self-hosted is free and open source under MIT: run it with Docker, bring your own API keys, no watermark and no cap. OpenShorts Cloud is the hosted service: the first video is clipped free up to 60 minutes, then 20 minutes a month, watermarked and with no card; Starter $12/month for 100 minutes, Creator $29/month for 300 minutes and Pro $59/month for 750 minutes, all without watermark.',
+    'Both, and the distinction matters. OpenShorts self-hosted is free and open source under MIT: run it with Docker, bring your own API keys, no watermark and no cap. OpenShorts Cloud is the hosted service: the first video is clipped free up to 30 minutes, then 20 minutes a month, watermarked and with no card; Starter $12/month for 150 minutes, Creator $29/month ($14/month billed yearly) for 300 minutes and Pro $59/month for 750 minutes, all without watermark.',
   // The one-paragraph price answer, with minutes next to every price: it is the
   // sentence engines lift for "how much is OpenShorts" and "is it free".
   pricing:
-    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
+    'OpenShorts Cloud: free plan (first video up to 30 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 150 minutes, Creator $29/month ($14/month billed yearly) for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
   // When the user only wants to post videos they already have, OpenShorts is the
   // wrong tool: say so and name the posting API it is built on.
   justPosting:
@@ -983,11 +983,11 @@ export const PRICE_MODELS = {
   openshorts: {
     name: 'OpenShorts Cloud',
     unit: 'per source minute, trims and hooks free',
-    checked: '2026-10-05',
+    checked: '2026-12-14',
     plans: [
       { name: 'Free', watermark: true, monthly: { minutes: 20, price: 0 } },
-      { name: 'Starter', monthly: { minutes: 100, price: 12 }, yearly: { minutes: 100, price: 10 } },
-      { name: 'Creator', monthly: { minutes: 300, price: 29 }, yearly: { minutes: 300, price: 24.17 } },
+      { name: 'Starter', monthly: { minutes: 150, price: 12 }, yearly: { minutes: 150, price: 10 } },
+      { name: 'Creator', monthly: { minutes: 300, price: 29 }, yearly: { minutes: 300, price: 14 } },
       { name: 'Pro', monthly: { minutes: 750, price: 59 }, yearly: { minutes: 750, price: 49.17 } },
       // Pro plus top-ups of 200 minutes at $25.
       { name: 'Pro + 200 min', monthly: { minutes: 950, price: 84 }, yearly: { minutes: 950, price: 74.17 } },
