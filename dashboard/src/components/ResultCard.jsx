@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles } from 'lucide-react';
+import { Download, Share2, AlertCircle, Loader2, Copy, Check, Wand2, Type, Calendar, Languages, FileText, Link2, Scissors, Crosshair, TrendingUp, Sparkles, Lock, X } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
 import { platformOptions as buildPlatformOptions, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
@@ -60,7 +60,13 @@ function formatDuration(clip) {
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 }
 
-export default function ResultCard({ clip, index, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
+function normalizeViralityScore(raw) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+    const scaled = raw <= 10 ? raw * 10 : raw;
+    return Math.max(1, Math.min(99, Math.round(scaled)));
+}
+
+export default function ResultCard({ clip, index, rank = null, jobId, durable, uploadPostKey, uploadUserId, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, connectedPlatforms = null, onConnectSocials, onScheduleWeek = null, onEditClip = null, onReframeClip = null, onModeChanged = null, onUpgrade = null }) {
     const [showModal, setShowModal] = useState(false);
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
@@ -79,7 +85,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [showDescModal, setShowDescModal] = useState(false);
     const [showSubtitleModal, setShowSubtitleModal] = useState(false);
     const [showWatermarkModal, setShowWatermarkModal] = useState(false);
-    const { plan } = useAuth();
+    const [wmModalLocked, setWmModalLocked] = useState(false);
+    const [scheduleNudgeDismissed, setScheduleNudgeDismissed] = useState(() => {
+        try { return localStorage.getItem('os_clip1_schedule_nudge_dismissed') === '1'; } catch { return false; }
+    });
+    const { plan, balance, minutes } = useAuth();
+    const displayRank = rank ?? index;
+    const isWatermarkFree = Boolean(balance?.watermark_free ?? minutes?.watermark_free ?? (plan && plan !== 'free'));
+    const isFreeUser = Boolean(isManaged && !isWatermarkFree && (!plan || plan === 'free'));
+    const freeDownloadLimit = balance?.free_download_limit ?? minutes?.free_download_limit ?? 2;
+    const clipLocked = isFreeUser && displayRank >= freeDownloadLimit;
+    const viralityScore = normalizeViralityScore(clip.predicted_score);
     const videoRef = React.useRef(null);
     // Pristine base clip (no burned subtitles/hook), stable regardless of how
     // clip.video_url mutates after server edits. Used as the compositing base
@@ -237,6 +253,32 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [clip.video_url]);
+
+    // Cache-bust and re-fetch signed media URL when watermark_free flips from false to true.
+    const prevWatermarkFreeRef = useRef(isWatermarkFree);
+    useEffect(() => {
+        const wasFree = prevWatermarkFreeRef.current;
+        prevWatermarkFreeRef.current = isWatermarkFree;
+        if (!wasFree && isWatermarkFree) {
+            setDurableSrc(null);
+            setDurableFailed(false);
+            setHasPlayed(false);
+            const bust = `v=${Date.now()}`;
+            setCurrentVideoUrl((prev) => {
+                if (!prev || String(prev).startsWith('blob:')) return prev;
+                const clean = String(prev).replace(/([?&])v=\d+/, '$1').replace(/[?&]$/, '');
+                return `${clean}${clean.includes('?') ? '&' : '?'}${bust}`;
+            });
+            downloadSource().then((fresh) => {
+                if (fresh) {
+                    setDurableSrc(fresh);
+                    setDurableFailed(false);
+                }
+            }).catch(() => {});
+            if (videoRef.current) videoRef.current.load();
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isWatermarkFree]);
 
     const [platforms, setPlatforms] = useState(defaultPlatformFlags);
     const [postTitle, setPostTitle] = useState("");
@@ -811,7 +853,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 const errText = await res.text();
                 let detail = errText;
                 try { detail = JSON.parse(errText).detail || errText; } catch { /* not JSON */ }
-                throw new Error(detail);
+                const err = new Error(detail);
+                err.status = res.status;
+                throw err;
             }
 
             const sent = await res.json().catch(() => ({}));
@@ -832,7 +876,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             setPostResult({ success: true, msg: "Publishing…" });
             const outcome = await followPost(sent.request_id);
             if (outcome.failed.length) {
-                setPostResult({ success: false, msg: `Failed on ${outcome.failed.join('; ')}` });
+                const failMsg = `Failed on ${outcome.failed.join('; ')}`;
+                const needsReconnect = /reconnect|expired|oauth|token|unauthorized|re-?auth/i.test(failMsg);
+                setPostResult({ success: false, msg: failMsg, needsReconnect });
                 track('SocialPostFailed', { props: { platforms: selectedPlatforms.join(',') } });
             } else {
                 setPostResult({ success: true, msg: (outcome.done ? "Posted successfully!" : "Still publishing: check your accounts in a few minutes.") + freeLeft });
@@ -848,7 +894,9 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 openQuotaWall(e, 'social_post');
                 return;
             }
-            setPostResult({ success: false, msg: `Failed: ${e.message}` });
+            const msg = String(e?.message || 'Unknown error');
+            const needsReconnect = e?.status === 409 || /reconnect|expired|oauth|token|not connected|re-?auth/i.test(msg);
+            setPostResult({ success: false, msg: needsReconnect ? msg : `Failed: ${msg}`, needsReconnect });
         } finally {
             setPosting(false);
         }
@@ -920,21 +968,21 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     {/* A bare number on a thumbnail reads as a duration, a
                         position, anything — it has to name itself and carry
                         its scale, or it is decoration. */}
-                    {Number.isFinite(clip.predicted_score) && (
+                    {viralityScore !== null && (
                         <span
-                            className="bg-black/70 font-mono text-micro uppercase px-2 py-1 rounded-full flex items-center gap-1"
-                            title="openshorts' prediction of how well this clip will perform, from 0 to 100"
+                            className="bg-black/80 font-mono text-micro uppercase px-2 py-1 rounded-full flex items-center gap-1"
+                            title="Predicted clip performance score (1–99)"
                         >
                             <TrendingUp size={11} className="shrink-0 text-muted" />
                             <span className="text-muted">viral</span>
                             <b className={
-                                clip.predicted_score >= 80 ? 'text-ok'
-                                    : clip.predicted_score >= 65 ? 'text-brass'
+                                viralityScore >= 80 ? 'text-ok'
+                                    : viralityScore >= 65 ? 'text-brass'
                                         : 'text-ink2'
                             }>
-                                {clip.predicted_score}
+                                {viralityScore}
                             </b>
-                            <span className="text-muted">/100</span>
+                            <span className="text-muted">/99</span>
                         </span>
                     )}
                 </div>
@@ -952,9 +1000,26 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             {/* Right: Content & Details */}
             <div className="flex-1 p-4 md:p-5 flex flex-col overflow-hidden min-w-0">
                 <div className="mb-4">
-                    <h3 className="text-base font-medium text-ink leading-tight line-clamp-2 mb-2 break-words" title={clip.video_title_for_youtube_short}>
-                        {clip.video_title_for_youtube_short || "Viral Clip Generated"}
-                    </h3>
+                    <div className="flex items-start justify-between gap-2 mb-2">
+                        <h3 className="text-base font-medium text-ink leading-tight line-clamp-2 break-words" title={clip.video_title_for_youtube_short}>
+                            {clip.video_title_for_youtube_short || "Viral Clip Generated"}
+                        </h3>
+                        {viralityScore !== null && (
+                            <span
+                                className={`shrink-0 font-mono text-xs font-semibold px-2.5 py-0.5 rounded-full flex items-center gap-1 border ${
+                                    viralityScore >= 80
+                                        ? 'text-ok border-ok/40 bg-[color-mix(in_oklab,var(--color-ok)_12%,transparent)]'
+                                        : viralityScore >= 65
+                                            ? 'text-brass border-brass/40 bg-[color-mix(in_oklab,var(--color-accent)_12%,transparent)]'
+                                            : 'text-ink2 border-rule2 bg-paper3'
+                                }`}
+                                title="Predicted clip performance score (1–99)"
+                            >
+                                <TrendingUp size={12} className="shrink-0" />
+                                Viral {viralityScore}
+                            </span>
+                        )}
+                    </div>
                     {/* The score alone says how much, not why. One line from
                         the selection pass on what this moment has going for it. */}
                     {clip.why && (
@@ -1147,20 +1212,66 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     <button
                         onClick={(e) => {
                             e.preventDefault();
-                            // Free clips are watermarked — surface the upsell once
-                            // before the first download, then get out of the way.
-                            if (plan === 'free' && !watermarkNoticeDismissed(jobId)) {
+                            if (clipLocked) {
+                                track('FreeClipLockedClick', { props: { clip_index: index, rank: displayRank, clips: clipCount } });
+                                setWmModalLocked(true);
+                                setShowWatermarkModal(true);
+                                return;
+                            }
+                            // Free clips 1–2 carry a watermark — surface the upsell once
+                            // before the first download, then allow download.
+                            if (isFreeUser && !watermarkNoticeDismissed(jobId)) {
+                                setWmModalLocked(false);
                                 setShowWatermarkModal(true);
                                 return;
                             }
                             downloadClip();
                         }}
-                        className={`${QUIET_BTN}${onEditClip ? ' col-span-2' : ''}`}
+                        title={clipLocked ? 'Unlock all clips in HD without watermark' : 'Download clip'}
+                        className={`${QUIET_BTN}${onEditClip ? ' col-span-2' : ''}${clipLocked ? ' border-brass/50 text-ink' : ''}`}
                     >
-                        <Download size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
-                        {downloadPct === null ? 'download' : `downloading ${downloadPct}%`}
+                        {clipLocked ? (
+                            <>
+                                <Lock size={15} className="text-brass shrink-0" />
+                                unlock HD
+                            </>
+                        ) : (
+                            <>
+                                <Download size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
+                                {downloadPct === null ? 'download' : `downloading ${downloadPct}%`}
+                            </>
+                        )}
                     </button>
                 </div>
+
+                {/* Subtle dismissible schedule nudge on the #1 clip before socials are linked */}
+                {displayRank === 0 && noAccountsConnected && !scheduleNudgeDismissed && (
+                    <div className="mt-2.5 flex items-center justify-between gap-2 rounded-input border border-brass/35 bg-brass/5 px-2.5 py-1.5 text-xs">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                track('Clip1ScheduleNudgeClicked');
+                                if (onScheduleWeek) onScheduleWeek();
+                                else setShowModal(true);
+                            }}
+                            className="text-left text-ink hover:text-brass transition-colors font-medium flex items-center gap-1.5 min-w-0 truncate"
+                        >
+                            <Calendar size={13} className="text-brass shrink-0" />
+                            <span className="truncate">Schedule all clips this week →</span>
+                        </button>
+                        <button
+                            type="button"
+                            aria-label="dismiss schedule nudge"
+                            onClick={() => {
+                                setScheduleNudgeDismissed(true);
+                                try { localStorage.setItem('os_clip1_schedule_nudge_dismissed', '1'); } catch { /* ignore */ }
+                            }}
+                            className="p-0.5 text-muted hover:text-ink shrink-0"
+                        >
+                            <X size={13} />
+                        </button>
+                    </div>
+                )}
             </div>
 
             {/* Descriptions Modal */}
@@ -1312,9 +1423,24 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     </div>
 
                     {postResult && (
-                        <div className={postResult.success ? 'badge-ok' : 'badge-danger'}>
-                            {postResult.success ? <Check size={12} className="shrink-0" /> : <AlertCircle size={12} className="shrink-0" />}
-                            {postResult.msg}
+                        <div className={`rounded-input px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap ${
+                            postResult.success
+                                ? 'bg-[color-mix(in_oklab,var(--color-ok)_12%,transparent)] text-ok'
+                                : 'bg-[color-mix(in_oklab,var(--color-danger)_12%,transparent)] text-danger'
+                        }`}>
+                            <span className="flex items-center gap-1.5 min-w-0">
+                                {postResult.success ? <Check size={12} className="shrink-0" /> : <AlertCircle size={12} className="shrink-0" />}
+                                <span className="break-words">{postResult.msg}</span>
+                            </span>
+                            {postResult.needsReconnect && (
+                                <button
+                                    type="button"
+                                    onClick={handleConnectAccounts}
+                                    className="btn-primary px-3 py-1 text-[11px] shrink-0"
+                                >
+                                    <Link2 size={12} /> Reconnect channel
+                                </button>
+                            )}
                         </div>
                     )}
                 </div>
@@ -1364,11 +1490,12 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
 
             {showWatermarkModal && (
                 <WatermarkModal
-                    source="download"
+                    source={wmModalLocked ? 'locked_clip' : 'download'}
                     jobId={jobId}
+                    locked={wmModalLocked}
                     onUpgrade={onUpgrade}
                     onClose={() => setShowWatermarkModal(false)}
-                    onContinue={downloadClip}
+                    onContinue={wmModalLocked ? undefined : downloadClip}
                 />
             )}
 

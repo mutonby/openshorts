@@ -432,14 +432,15 @@ def plan_partial_minutes(minutes_required: int, minutes_remaining: float, max_mi
     return cap, {"processed_minutes": cap, "total_minutes": minutes_required}
 
 
-def free_overflow(plan, minutes_required, minutes_remaining, max_minutes, processed_before):
+def free_overflow(plan, minutes_required, minutes_remaining, max_minutes, processed_before,
+                  first_video_max_minutes=None):
     """What a free account gets for a source longer than its balance.
 
     Returns ``(grant, max_minutes)``:
 
     * ``grant`` is the whole (floored) balance when this is the account's first
-      video and it fits ``FIRST_VIDEO_MAX_MINUTES``: the video is clipped whole
-      and only the balance is charged, so it lands at zero.
+      video and it fits ``FIRST_VIDEO_MAX_MINUTES`` (or an explicit cap): the
+      video is clipped whole and only the balance is charged, so it lands at zero.
     * otherwise ``max_minutes`` becomes the balance, so the job clips the first
       N minutes (``plan_partial_minutes``) instead of answering with the wall.
 
@@ -450,8 +451,10 @@ def free_overflow(plan, minutes_required, minutes_remaining, max_minutes, proces
     remaining = max(0.0, float(minutes_remaining or 0))
     if plan != "free" or max_minutes is not None or minutes_required <= remaining:
         return None, max_minutes
+    cap = (_cfg.FIRST_VIDEO_MAX_MINUTES
+           if first_video_max_minutes is None else first_video_max_minutes)
     if (not processed_before and remaining >= 1
-            and minutes_required <= _cfg.FIRST_VIDEO_MAX_MINUTES):
+            and minutes_required <= cap):
         return int(math.floor(remaining)), None
     return None, remaining
 
@@ -550,7 +553,8 @@ def _store_probe(owner_id, url, minutes):
     _probe_cache[(str(owner_id), url)] = (now, float(minutes))
 
 
-def estimate_outcome(plan, source_minutes, remaining, processed_before):
+def estimate_outcome(plan, source_minutes, remaining, processed_before,
+                     first_video_max_minutes=None):
     """What submitting a source of ``source_minutes`` would do, for the cost line.
 
     Mirrors reserve_process_minutes without reserving anything: ``outcome`` is
@@ -565,7 +569,9 @@ def estimate_outcome(plan, source_minutes, remaining, processed_before):
            "remaining": round(remaining, 1), "plan": plan}
     if cost <= remaining:
         return {**out, "outcome": "whole"}
-    grant, max_minutes = free_overflow(plan, cost, remaining, None, processed_before)
+    grant, max_minutes = free_overflow(
+        plan, cost, remaining, None, processed_before,
+        first_video_max_minutes=first_video_max_minutes)
     if grant is not None:
         return {**out, "outcome": "first_video_free", "cost_minutes": grant}
     if max_minutes is not None:
@@ -686,6 +692,11 @@ async def _reserve_after_job_limit(request, user, url, input_path, job_id, max_m
     # a duration we are about to reject anyway (4 of 12 submissions in the
     # 21-aug-2026 sample were quota 402s that had already paid for their probe).
     balance = await _metering.get_balance(user.id)
+    request.state.watermark_free = bool(
+        balance.get("watermark_free")
+        if "watermark_free" in balance
+        else (balance.get("plan") not in (None, "free") or float(balance.get("topup_remaining") or 0) > 0)
+    )
     if balance["remaining"] < 1:
         _maybe_send_quota_email(user)
         raise payment_required(
@@ -768,8 +779,9 @@ async def _reserve_after_job_limit(request, user, url, input_path, job_id, max_m
         return user.id, priority, reservation_id, user.plan, partial
 
     # Free account past its balance: the first video (up to
-    # FIRST_VIDEO_MAX_MINUTES) is clipped whole for the balance; any other is
-    # clipped to the first N minutes. Neither sees the wall.
+    # FIRST_VIDEO_MAX_MINUTES, or SLOW_LANE_FIRST_VIDEO_MAX_MINUTES in the slow
+    # lane) is clipped whole for the balance; any other is clipped to the first
+    # N minutes. Neither sees the wall.
     grant = None
     ip_hash = ""
     if balance.get("plan") == "free" and minutes > balance["remaining"] and max_minutes is None:
@@ -780,8 +792,12 @@ async def _reserve_after_job_limit(request, user, url, input_path, job_id, max_m
             ip_hash = _metering.ip_fingerprint(request.client.host if request.client else "")
             if await _metering.ip_had_first_video(ip_hash):
                 processed_before = True
-        grant, max_minutes = free_overflow("free", minutes, balance["remaining"],
-                                           max_minutes, processed_before)
+        first_video_cap = (_cloud_config.SLOW_LANE_FIRST_VIDEO_MAX_MINUTES
+                           if _slow_lane_of(request, user, balance)
+                           else _cloud_config.FIRST_VIDEO_MAX_MINUTES)
+        grant, max_minutes = free_overflow(
+            "free", minutes, balance["remaining"], max_minutes, processed_before,
+            first_video_max_minutes=first_video_cap)
 
     # A source longer than the balance can be clipped in part instead of
     # refused: the wall offers "the first N minutes" (``partial_minutes`` in
@@ -1672,7 +1688,7 @@ async def _deliver(request, job_id, filename):
     if not BILLING_ENABLED:
         return filename
     user = await _user_from_request(request)
-    if user is None or user.plan != "free":
+    if user is None or user.plan != "free" or getattr(user, "watermark_free", False):
         return filename
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     # Only jobs the pipeline rendered under this scheme (marker file). A job
@@ -1845,11 +1861,34 @@ def _words_transcript(words, language="en"):
     }
 
 
+async def _user_brand_kit(request) -> dict:
+    """Load the signed-in user's Brand Kit dict in cloud mode, or {}."""
+    if not BILLING_ENABLED or request is None:
+        return {}
+    try:
+        user = await _user_from_request(request)
+        if user is None:
+            return {}
+        from cloud import account as _acc, database as _db
+        from cloud.models import User as _User
+        async with _db.session() as s:
+            row = await s.get(_User, user.id)
+        return _acc.parse_brand_kit(getattr(row, "brand_kit_json", None) if row else None)
+    except Exception:
+        return {}
+
+
 def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
-                        style, split_ranges=None):
+                        style, split_ranges=None, brand_kit=None):
     """Generate the caption file for ``style`` (CAPTION_STYLE_FIELDS, a
     missing field takes the SubtitleRequest default) and burn it onto
     ``video_path``. Returns False when no words fall in the range."""
+    if brand_kit and transcript:
+        try:
+            from cloud.account import apply_brand_kit_to_transcript
+            transcript = apply_brand_kit_to_transcript(transcript, brand_kit)
+        except Exception:
+            pass
     s = {k: SubtitleRequest.model_fields[k].default for k in CAPTION_STYLE_FIELDS}
     s.update({k: v for k, v in (style or {}).items() if k in s})
     max_chars = (max(1, min(40, int(s["max_chars"])))
@@ -3926,9 +3965,24 @@ def _archive_source_bg(job_id, job):
     task.add_done_callback(_source_archive_tasks.discard)
 
 
+async def _owner_has_topup(owner, job_id) -> bool:
+    """True when the job used top-up minutes or its owner holds top-up credit."""
+    if _metering is None:
+        return False
+    try:
+        if job_id and await _metering.job_used_topup(job_id):
+            return True
+        if owner is not None and str(owner) in await _metering.topup_owners([str(owner)]):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 async def _unmark_if_owner_paid(job_id, job):
     """A job queued (or running) on the free plan carries the mark; if its owner
-    is on a live paid plan when it lands, the upgrade's promise covers it too.
+    is on a live paid plan or holds/used top-up minutes when it lands, the
+    upgrade's promise covers it too.
 
     The upgrade webhook unmarks only the clips that exist at that moment, so
     this runs at delivery, after the archive and before the webhook and the
@@ -3945,7 +3999,10 @@ async def _unmark_if_owner_paid(job_id, job):
     if owner is None or not watermarked.job_is_marked(job_dir):
         return
     try:
-        if str(owner) not in await _owner_live_plans([str(owner)]):
+        paid = str(owner) in await _owner_live_plans([str(owner)])
+        if not paid:
+            paid = bool(job.get('topup')) or await _owner_has_topup(owner, job_id)
+        if not paid:
             return
         n = await cloud.videos.unmark_user_library(owner, job_id=job_id)
         if n:
@@ -6501,8 +6558,12 @@ async def process_estimate(req: EstimateRequest, request: Request):
         if not processed_before:
             ip_hash = _metering.ip_fingerprint(request.client.host if request.client else "")
             processed_before = await _metering.ip_had_first_video(ip_hash)
+    first_video_cap = (_cloud_config.SLOW_LANE_FIRST_VIDEO_MAX_MINUTES
+                       if _slow_lane_of(request, user, balance)
+                       else _cloud_config.FIRST_VIDEO_MAX_MINUTES)
     return {"billing": True, **estimate_outcome(
-        balance.get("plan"), minutes, balance["remaining"], processed_before)}
+        balance.get("plan"), minutes, balance["remaining"], processed_before,
+        first_video_max_minutes=first_video_cap)}
 
 
 @app.post("/api/process")
@@ -6843,15 +6904,25 @@ async def process_endpoint(
         # main.py cuts the source down to this many minutes before anything
         # reads it, so the whole pipeline (and the editor) sees a short video.
         _apply_source_cut(env, partial)
-    if user_plan == "free":
-        # Free-plan clips carry a burned-in watermark (applied by the main.py
-        # subprocess after each clip renders). The clean twin an upgrade
-        # needs is kept as a recipe, not encoded (clean_twin.py); a remote
-        # worker is never told so (not a job option) and encodes it.
+    is_watermarked = (user_plan == "free" and not getattr(request.state, "watermark_free", False))
+    if is_watermarked:
+        # Free-plan clips without top-up credit carry a burned-in watermark
+        # (applied by the main.py subprocess after each clip renders). The clean
+        # twin an upgrade needs is kept as a recipe, not encoded (clean_twin.py);
+        # a remote worker is never told so (not a job option) and encodes it.
         env["WATERMARK"] = "1"
         env["CLEAN_LAZY"] = "1"
+    brand_kit = await _user_brand_kit(request)
+    if brand_kit.get("vocabulary"):
+        env["BRAND_KIT_VOCABULARY"] = json.dumps(brand_kit["vocabulary"], ensure_ascii=False)
+    else:
+        env.pop("BRAND_KIT_VOCABULARY", None)
+    if brand_kit.get("censored_words"):
+        env["BRAND_KIT_CENSORED_WORDS"] = json.dumps(brand_kit["censored_words"], ensure_ascii=False)
+    else:
+        env.pop("BRAND_KIT_CENSORED_WORDS", None)
     _apply_rate_cap(env)
-    _apply_light_source(env, user_plan == "free", partial, url)
+    _apply_light_source(env, is_watermarked, partial, url)
 
     # Absolute-URL base for the webhook payload: explicit env wins (the API may
     # sit behind a proxy whose forwarded headers we can't trust), else what the
@@ -9330,9 +9401,10 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         else:
             # Same code path the hook / edit / recut re-burn uses, so the look
             # recorded below is the look that was burned here.
+            brand_kit = await _user_brand_kit(request)
             success = await asyncio.get_event_loop().run_in_executor(
                 None, _burn_caption_style, input_path, output_path, srt_path,
-                sub_transcript, sub_start, sub_end, caption_style, seam_ranges)
+                sub_transcript, sub_start, sub_end, caption_style, seam_ranges, brand_kit)
             if not success:
                 raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
         
@@ -9856,6 +9928,47 @@ async def _give_back_free_post(ledger_id):
         print(f"⚠️ Could not give back a free post: {type(e).__name__}")
 
 
+_SOCIAL_POST_RETRY_STATUSES = (502, 503, 504)
+_SOCIAL_POST_RETRY_DELAY = 1.5
+
+
+def _parse_upload_post_error(response) -> tuple[int, str]:
+    """Turn an Upload-Post non-2xx response into ``(status_code, detail)``."""
+    status = int(getattr(response, "status_code", 502) or 502)
+    text = (getattr(response, "text", "") or "").strip()
+    data = None
+    try:
+        data = response.json()
+    except Exception:
+        try:
+            data = json.loads(text) if text else None
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        if data.get("reauth_required") or data.get("reconnect_needed"):
+            status = 409
+        for key in ("detail", "message", "error"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return status, val.strip()
+            if isinstance(val, dict):
+                nested = val.get("message") or val.get("detail")
+                if isinstance(nested, str) and nested.strip():
+                    return status, nested.strip()
+        errors = data.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            if isinstance(first, str) and first.strip():
+                return status, first.strip()
+            if isinstance(first, dict):
+                msg = first.get("message") or first.get("detail")
+                if isinstance(msg, str) and msg.strip():
+                    return status, msg.strip()
+    if text:
+        return status, text[:300]
+    return status, f"Upload-Post error (HTTP {status})"
+
+
 @app.post("/api/social/post")
 async def post_to_socials(req: SocialPostRequest, request: Request):
     req.platforms = _checked_platforms(req.platforms)
@@ -9891,7 +10004,10 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
 
     free_claim, free_left = await _claim_free_post(request, req.job_id)
     try:
-        clip = job['result']['clips'][req.clip_index]
+        clips_list = job['result']['clips']
+        if req.clip_index < 0 or req.clip_index >= len(clips_list):
+            raise HTTPException(status_code=404, detail="Clip not found")
+        clip = clips_list[req.clip_index]
         # Video URL is relative /videos/..., we need absolute file path
         # clip['video_url'] is like "/videos/{job_id}/{filename}"
         # We constructed it as: f"/videos/{job_id}/{clip_filename}"
@@ -9945,19 +10061,35 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
             yt_title=req.title or clip.get('video_title_for_youtube_short', final_title),
             tiktok_post_mode=TIKTOK_POST_MODE))
 
-        # The upload is a blocking multipart POST of the whole clip (tens of
-        # seconds for TikTok+YouTube). Run inline, it froze the event loop:
-        # 23-sep-2026 19:47:48 UTC one post stalled every request, /health
-        # included, for 42 s and the uptime monitor paged "openshorts-api
-        # down". It runs in a worker thread so the API keeps answering.
+        # The upload is a blocking multipart POST of the whole clip; run it in
+        # a worker thread so the event loop stays responsive. Retry once on
+        # transient network errors or 502/503/504 upstream responses.
         print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
-        response = await asyncio.to_thread(
-            _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
-        )
+        response = None
+        for attempt in range(2):
+            try:
+                response = await asyncio.to_thread(
+                    _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
+                )
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    print(f"⚠️ Upload-Post transient {type(exc).__name__}, retrying...")
+                    await asyncio.sleep(_SOCIAL_POST_RETRY_DELAY)
+                    continue
+                raise HTTPException(
+                    status_code=503,
+                    detail="Could not reach the social publishing service. Please try again.",
+                )
+            if response.status_code in _SOCIAL_POST_RETRY_STATUSES and attempt == 0:
+                print(f"⚠️ Upload-Post returned {response.status_code}, retrying...")
+                await asyncio.sleep(_SOCIAL_POST_RETRY_DELAY)
+                continue
+            break
 
-        if response.status_code not in [200, 201, 202]: # Added 201
-             print(f"❌ Upload-Post Error: {response.text}")
-             raise HTTPException(status_code=response.status_code, detail=f"Vendor API Error: {response.text}")
+        if response.status_code not in (200, 201, 202):
+            err_status, err_detail = _parse_upload_post_error(response)
+            print(f"❌ Upload-Post Error ({response.status_code}): {response.text}")
+            raise HTTPException(status_code=err_status, detail=err_detail)
 
         out = response.json()
         if isinstance(out, dict) and out.get("request_id"):
@@ -9966,6 +10098,9 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
             out["free_posts_left"] = free_left
         return out
 
+    except HTTPException:
+        await _give_back_free_post(free_claim)
+        raise
     except Exception as e:
         await _give_back_free_post(free_claim)
         print(f"❌ Social Post Exception: {e}")
@@ -10414,6 +10549,11 @@ async def _probe_thumbnail_url(request, url, user):
     if not BILLING_ENABLED:
         return None, True
     balance = await _metering.get_balance(user.id)
+    request.state.watermark_free = bool(
+        balance.get("watermark_free")
+        if "watermark_free" in balance
+        else (balance.get("plan") not in (None, "free") or float(balance.get("topup_remaining") or 0) > 0)
+    )
     if balance["remaining"] < 1:
         _maybe_send_quota_email(user)
         raise payment_required(

@@ -74,12 +74,14 @@ class CurrentUser:
     ``managed_keys.has_active_entitlement`` can read it without awaiting.
     """
 
-    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None):
+    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None,
+                 watermark_free=False):
         self.id = id
         self.email = email
         self.entitled = entitled
         self.plan = plan
         self.upload_post_profile = upload_post_profile
+        self.watermark_free = watermark_free
 
 
 SUSPENDED_DETAIL = "This account is suspended. Contact info@openshorts.app."
@@ -113,6 +115,7 @@ async def _load_current_user(session, user_id) -> Optional["CurrentUser"]:
         entitled=entitled,
         plan=sub.plan if sub else ("free" if free else None),
         upload_post_profile=profile.profile_username if profile else None,
+        watermark_free=bool(sub is not None or topup_remaining > 0),
     )
 
 
@@ -633,6 +636,9 @@ async def get_me(request: Request):
         sub = bal["_sub"]
         from .onboarding import is_pending as _survey_pending
         survey_pending = await _survey_pending(session, user)
+        user_row = await session.get(User, user.id)
+    from .account import parse_brand_kit
+    brand_kit = parse_brand_kit(getattr(user_row, "brand_kit_json", None) if user_row else None)
     # Report the entitling subscription when there is one; otherwise fall back to
     # a row that needs the customer's attention (card declined, payment never
     # finished). Without this a past_due customer sees a plain free account and
@@ -660,10 +666,14 @@ async def get_me(request: Request):
         # Drives the "Manage billing" route in the UI: any Stripe relationship,
         # live or broken, must keep the portal reachable.
         "has_billing_account": bool(sub or attention),
+        "watermark_free": bal["watermark_free"],
+        "free_download_limit": bal["free_download_limit"],
+        "brand_kit": brand_kit,
         "minutes": {
             "plan_allowance": bal["plan_allowance"],
             "plan_used": bal["plan_used"],
             "plan_remaining": bal["plan_remaining"],
+            "rollover_minutes": bal["rollover_minutes"],
             "topup_remaining": bal["topup_remaining"],
             "remaining": bal["remaining"],
         },

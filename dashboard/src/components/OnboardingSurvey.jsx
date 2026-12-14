@@ -43,10 +43,10 @@ const ROLES = [
 const chip = (on) => `rounded-full border px-3 py-1.5 text-xs transition-colors ${
   on ? 'border-brass bg-brass/10 text-ink' : 'border-rule text-ink2 hover:border-brass/60'}`;
 
-// Asked once, right after sign-up, before the clip tutorial (backend:
-// cloud/onboarding.py). One screen, every question optional, skippable: it
-// must cost the new user seconds, not their first clip.
-export default function OnboardingSurvey({ onDone }) {
+// Asked once after sign-up. One screen, every question optional, skippable.
+// Supports `inline` mode so it can sit non-blockingly in the processing view
+// while the user's first video renders.
+export default function OnboardingSurvey({ onDone, inline = false }) {
   const [source, setSource] = useState('');
   const [sourceOther, setSourceOther] = useState('');
   const [goals, setGoals] = useState([]);
@@ -72,10 +72,77 @@ export default function OnboardingSurvey({ onDone }) {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
     } catch (_) { /* never block onboarding on the survey */ }
-    // SignupSurveyAnswered is emitted server-side (cloud/onboarding.py) when
-    // the answers are saved; tracking it here too counted every answer twice.
     onDone();
   };
+
+  const fields = (
+    <div className={inline ? 'space-y-4' : 'space-y-6'}>
+      <section>
+        <h3 className="text-sm text-ink mb-2">What do you want to make with OpenShorts? <span className="text-muted">(pick any)</span></h3>
+        <div className="flex flex-wrap gap-1.5">
+          {GOALS.map(([value, label]) => (
+            <button key={value} type="button" onClick={() => toggleGoal(value)} className={chip(goals.includes(value))}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section>
+        <h3 className="text-sm text-ink mb-2">How did you hear about us?</h3>
+        <div className="flex flex-wrap gap-1.5">
+          {SOURCES.map(([value, label]) => (
+            <button key={value} type="button" onClick={() => setSource(source === value ? '' : value)} className={chip(source === value)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        {source === 'other' && (
+          <input value={sourceOther} onChange={(e) => setSourceOther(e.target.value)} maxLength={120}
+                 placeholder="Where?" className="input-field w-full text-sm mt-2" />
+        )}
+      </section>
+
+      <section>
+        <h3 className="text-sm text-ink mb-2">What describes you best?</h3>
+        <div className="flex flex-wrap gap-1.5">
+          {ROLES.map(([value, label]) => (
+            <button key={value} type="button" onClick={() => setRole(role === value ? '' : value)} className={chip(role === value)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+
+  if (inline) {
+    return (
+      <div className="card p-4 sm:p-5 border-brass/40 space-y-4 animate-fade text-left">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="eyebrow mb-1">WHILE YOUR CLIPS RENDER · 3 QUICK QUESTIONS</p>
+            <h3 className="font-display lowercase text-lg text-ink">Help us build what you need</h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => send(true)}
+            disabled={busy}
+            className="text-xs text-muted hover:text-ink underline underline-offset-2 shrink-0"
+          >
+            Skip
+          </button>
+        </div>
+        {fields}
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-rule">
+          <button onClick={() => send(true)} disabled={busy} className="btn-quiet text-xs">Skip</button>
+          <button onClick={() => send(false)} disabled={busy || !answered} className="btn-primary px-4 py-2 text-xs">
+            {busy && <Loader2 size={14} className="animate-spin" />} Save answers
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Modal isOpen onClose={busy ? undefined : () => send(true)} eyebrow="WELCOME · 3 QUICK QUESTIONS"
@@ -88,44 +155,7 @@ export default function OnboardingSurvey({ onDone }) {
                </button>
              </div>
            )}>
-      <div className="space-y-6">
-        <section>
-          <h3 className="text-sm text-ink mb-2">What do you want to make with OpenShorts? <span className="text-muted">(pick any)</span></h3>
-          <div className="flex flex-wrap gap-2">
-            {GOALS.map(([value, label]) => (
-              <button key={value} type="button" onClick={() => toggleGoal(value)} className={chip(goals.includes(value))}>
-                {label}
-              </button>
-            ))}
-          </div>
-        </section>
-
-        <section>
-          <h3 className="text-sm text-ink mb-2">How did you hear about us?</h3>
-          <div className="flex flex-wrap gap-2">
-            {SOURCES.map(([value, label]) => (
-              <button key={value} type="button" onClick={() => setSource(source === value ? '' : value)} className={chip(source === value)}>
-                {label}
-              </button>
-            ))}
-          </div>
-          {source === 'other' && (
-            <input value={sourceOther} onChange={(e) => setSourceOther(e.target.value)} maxLength={120}
-                   placeholder="Where?" className="input-field w-full text-sm mt-2" />
-          )}
-        </section>
-
-        <section>
-          <h3 className="text-sm text-ink mb-2">What describes you best?</h3>
-          <div className="flex flex-wrap gap-2">
-            {ROLES.map(([value, label]) => (
-              <button key={value} type="button" onClick={() => setRole(role === value ? '' : value)} className={chip(role === value)}>
-                {label}
-              </button>
-            ))}
-          </div>
-        </section>
-      </div>
+      {fields}
     </Modal>
   );
 }

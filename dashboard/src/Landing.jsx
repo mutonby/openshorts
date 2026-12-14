@@ -575,12 +575,12 @@ export default function Landing({ onLaunchApp }) {
       <section className="hero-blueprint relative overflow-clip border-b border-rule pt-32 pb-20 px-6">
         <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_auto] gap-14 items-center">
           <div className="min-w-0">
-            <p className="eyebrow mb-6">00 · Free AI Clip Generator · Open Source</p>
+            <p className="eyebrow mb-6">00 · AI Clip Generator · Open Source</p>
 
             <h1 className="hero-h1 mb-6">
-              <span className="block">free ai clip maker:</span>{' '}
-              <span className="block">long video in,</span>{' '}
-              <span className="block"><em>viral shorts</em> out.</span>
+              <span className="block">turn long videos into</span>{' '}
+              <span className="block"><em>viral shorts</em></span>{' '}
+              <span className="block">10× faster.</span>
             </h1>
 
             <p className="hero-description text-muted max-w-2xl mb-8 leading-relaxed lowercase">
@@ -605,7 +605,7 @@ export default function Landing({ onLaunchApp }) {
                   />
                 </div>
                 <button type="submit" className="btn-primary whitespace-nowrap">
-                  get free clips
+                  create clips free
                   <ArrowRight size={16} />
                 </button>
                 <button type="button" onClick={onLaunchApp} className="btn-ghost whitespace-nowrap">
@@ -615,24 +615,25 @@ export default function Landing({ onLaunchApp }) {
               </div>
             </form>
 
-            {/* Trust line right under the CTA: the objection this removes
-                (a card) is the whole point of the free plan. */}
+            {/* Trust line right under the CTA: concise outcome + transparent pricing */}
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 mb-5 text-sm">
               <span className="badge-ok whitespace-nowrap">
-                <Check size={12} /> no credit card required
+                <Check size={12} /> free preview, no credit card
               </span>
-              <span className="text-muted lowercase">first video free (up to 60 min) · then 20 min every month</span>
+              <span className="text-muted lowercase">
+                <a href="#pricing" className="underline underline-offset-2 hover:text-ink">paid plans from $12/mo</a> without watermark
+              </span>
             </div>
 
             <p className="text-sm text-muted lowercase">
-              <a href="#pricing" className="underline underline-offset-2 hover:text-ink">paid plans from $12/mo</a> without watermark. prefer to run it yourself?{' '}
+              prefer to run it on your own machine?{' '}
               <a
                 href="https://github.com/mutonby/openshorts"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-ink2 underline hover:text-ink transition-colors"
               >
-                self-host free on github →
+                self-host on github →
               </a>
             </p>
 

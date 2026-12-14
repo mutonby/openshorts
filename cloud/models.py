@@ -50,6 +50,9 @@ class User(Base):
     # cloud/database._ADDITIVE_COLUMNS.
     ban_reason = Column(Text, nullable=True)
     banned_at = Column(DateTime(timezone=True), nullable=True)
+    # Per-user Brand Kit JSON (vocabulary, censored_words, default_caption_style).
+    # Nullable, no default: added to existing DBs by cloud/database._ADDITIVE_COLUMNS.
+    brand_kit_json = Column(Text, nullable=True)
 
 
 class MagicLinkToken(Base):

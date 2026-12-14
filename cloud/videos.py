@@ -126,21 +126,38 @@ def register_clean_render(fn):
     _clean_render = fn
 
 
+async def _head_with_retry(clean_key: str):
+    """Fetch R2 object size with one retry on transient network/R2 errors."""
+    last_err = None
+    for attempt in range(2):
+        try:
+            return await asyncio.to_thread(storage.object_size, clean_key), None
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+    return None, last_err
+
+
 async def _clean_size(user_id, proj, clean):
     """Size of ``clean`` in R2, encoding it from its recipe first if it is
     not there (a free clip from CLEAN_LAZY); None when it cannot be had."""
     clean_key = storage.job_key(user_id, proj.job_id, clean)
-    try:
-        size = await asyncio.to_thread(storage.object_size, clean_key)
-    except Exception as e:
-        print(f"⚠️  R2 head failed for {clean_key}: {e}")
+    size, err = await _head_with_retry(clean_key)
+    if err is not None:
+        print(f"⚠️  R2 head failed after retry for {clean_key}: {err}")
         return None
-    if size is None and _clean_render is not None and await _clean_render(user_id, proj, clean):
+    if size is None and _clean_render is not None:
         try:
-            size = await asyncio.to_thread(storage.object_size, clean_key)
+            rendered = await _clean_render(user_id, proj, clean)
         except Exception as e:
-            print(f"⚠️  R2 head failed for {clean_key}: {e}")
+            print(f"⚠️  Clean twin render failed for {clean_key}: {e}")
             return None
+        if rendered:
+            size, err = await _head_with_retry(clean_key)
+            if err is not None:
+                print(f"⚠️  R2 head failed after clean render for {clean_key}: {err}")
+                return None
     return size
 
 
@@ -173,13 +190,19 @@ async def unmark_user_library(user_id, job_id=None) -> int:
         if not changes:
             continue
         applied = []
+        skipped = []
         for index, wm_name, clean in changes:
             size = await _clean_size(user_id, proj, clean)
             if size is None:
+                skipped.append((index, clean))
                 continue
             applied.append((index, wm_name, clean,
                             storage.job_key(user_id, proj.job_id, clean), size))
+        if skipped:
+            print(f"⚠️  Unmark skipped {len(skipped)} clip(s) in {proj.job_id} for {user_id}: "
+                  f"clean twin unavailable ({', '.join(c for _, c in skipped)})")
         if not applied:
+            media_redirect.forget(proj.job_id)
             continue
         # The pristine original of an edited clip is a free clip's served file
         # too: its twin is what "back to the original" opens once unmarked.
@@ -224,6 +247,11 @@ async def unmark_user_library(user_id, job_id=None) -> int:
             done += 1
         media_redirect.forget(proj.job_id)
     if done:
+        try:
+            from .auth import forget_current_user
+            forget_current_user(user_id)
+        except Exception:
+            pass
         print(f"🏷️  Watermark removed from {done} clip(s) of user {user_id} after upgrade.")
     return done
 
@@ -670,7 +698,7 @@ async def warn_free_expiring():
             if await metering.in_paid_grace(s, user_id, VIDEO_RETENTION_GRACE_DAYS):
                 continue
             user = await s.get(User, user_id)
-        if not user or not user.email:
+        if not user or not user.email or getattr(user, "marketing_opt_out", False):
             continue
         # Record the warning BEFORE sending. A duplicate email is the failure we
         # are fixing; a warning row for a mail that then failed to send only
@@ -684,7 +712,7 @@ async def warn_free_expiring():
             print(f"⚠️  Could not record expiry warning for {user_id}: {e}")
             continue
         try:
-            await send_clips_expiring_email(user.email, len(vids))
+            await send_clips_expiring_email(user.email, len(vids), user_id=user_id)
             print(f"⏳ Expiry warning sent: {len(vids)} clip(s), user {user_id}")
         except Exception as e:
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")

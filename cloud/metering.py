@@ -760,6 +760,77 @@ async def _plan_used_this_period(session, user_id, period_end) -> Decimal:
     return _D(total)
 
 
+async def _previous_period_rollover(session, user_id, sub) -> Decimal:
+    """Unused minutes carried over from the immediately preceding monthly period.
+
+    Applies only to active monthly subscriptions past their first billing cycle.
+    Capped at ``(ROLLOVER_MAX_MULTIPLIER - 1) * sub.minutes_per_period`` so the
+    total monthly allowance never exceeds ``ROLLOVER_MAX_MULTIPLIER`` (2x).
+    Yearly plans already grant 12 months upfront, so rollover is 0 for them.
+    """
+    if (sub is None or getattr(sub, "status", None) != "active"
+            or getattr(sub, "interval", None) != "month"):
+        return _D(0)
+    max_mult = max(1, int(config.ROLLOVER_MAX_MULTIPLIER))
+    if max_mult <= 1:
+        return _D(0)
+    period_start = getattr(sub, "current_period_start", None)
+    period_end = getattr(sub, "current_period_end", None)
+    if not period_start or not period_end:
+        return _D(0)
+
+    created_at = getattr(sub, "created_at", None)
+    had_earlier_by_age = bool(
+        created_at is not None and created_at < period_start - timedelta(hours=12)
+    )
+
+    window_start = period_start - timedelta(days=35)
+    window_end = period_start + timedelta(hours=1)
+    conds = [
+        UsageLedger.user_id == user_id,
+        UsageLedger.status.in_(("reserved", "committed")),
+        UsageLedger.period_end.is_not(None),
+        UsageLedger.period_end >= window_start,
+        UsageLedger.period_end <= window_end,
+        UsageLedger.period_end < period_end,
+    ]
+    if created_at is not None:
+        conds.append(UsageLedger.created_at >= created_at)
+    prev_period_end = (await session.execute(
+        select(func.max(UsageLedger.period_end)).where(and_(*conds))
+    )).scalar_one_or_none()
+
+    if not had_earlier_by_age:
+        # First period unless a prior period ended right at current_period_start
+        # (handles rows where created_at is absent or recreated at renewal).
+        if (prev_period_end is None
+                or abs((prev_period_end - period_start).total_seconds()) > 3600):
+            return _D(0)
+
+    prev_used = _D(0)
+    if prev_period_end is not None:
+        prev_used = await _plan_used_this_period(session, user_id, prev_period_end)
+
+    monthly = _D(sub.minutes_per_period)
+    max_rollover = monthly * _D(max_mult - 1)
+    return max(_D(0), min(max_rollover, monthly - prev_used))
+
+
+async def job_used_topup(job_id: str) -> bool:
+    """True when ``job_id`` reserved or committed any top-up minutes."""
+    if not job_id:
+        return False
+    async with database.session() as session:
+        row = (await session.execute(
+            select(UsageLedger.id).where(and_(
+                UsageLedger.job_id == str(job_id),
+                UsageLedger.minutes_from_topup > 0,
+                UsageLedger.status.in_(("reserved", "committed")),
+            )).limit(1)
+        )).first()
+    return row is not None
+
+
 async def has_processed_before(user_id) -> bool:
     """True once the account has any live (reserved/committed) process job.
 
@@ -833,9 +904,11 @@ async def _balance(session, user_id, user=None):
     """
     sub_row = await _subscription_row(session, user_id)
     sub = sub_row if _entitles(sub_row) else None
+    rollover = _D(0)
     if sub:
         plan_name = sub.plan
-        plan_allowance = _D(sub.minutes_per_period)
+        rollover = await _previous_period_rollover(session, user_id, sub)
+        plan_allowance = _D(sub.minutes_per_period) + rollover
         # During the trial, cap the allowance so a cancel-before-charge account
         # can't burn a whole plan's worth of managed minutes. Kept for
         # grandfathered 'trialing' subscriptions.
@@ -860,14 +933,18 @@ async def _balance(session, user_id, user=None):
 
     topups = await _topups_fifo(session, user_id)
     topup_remaining = sum((_D(t.minutes_total) - _D(t.minutes_consumed) for t in topups), _D(0))
+    watermark_free = bool(sub is not None or topup_remaining > 0)
 
     return {
         "plan": plan_name,
         "plan_allowance": float(plan_allowance),
         "plan_used": float(plan_used),
         "plan_remaining": float(plan_remaining),
+        "rollover_minutes": float(rollover),
         "topup_remaining": float(topup_remaining),
         "remaining": float(plan_remaining + topup_remaining),
+        "watermark_free": watermark_free,
+        "free_download_limit": config.FREE_DOWNLOAD_LIMIT_PER_JOB,
         "period_end": period_end,
         "_sub": sub,
         "_sub_row": sub_row,

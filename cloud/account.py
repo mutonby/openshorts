@@ -29,6 +29,8 @@ accountability, it is retention.
 """
 import asyncio
 import hashlib
+import json
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
@@ -423,3 +425,206 @@ async def purge_stale_deletion_records():
         async with session.begin():
             await session.execute(
                 delete(AccountDeletion).where(AccountDeletion.deleted_at < cutoff))
+
+
+# --------------------------------------------------------------------------- #
+# Brand Kit (per-user vocabulary, censored words, default caption style)
+# --------------------------------------------------------------------------- #
+BRAND_KIT_MAX_VOCAB = 30
+BRAND_KIT_MAX_VOCAB_LEN = 60
+BRAND_KIT_MAX_CENSORED = 50
+BRAND_KIT_MAX_CENSORED_LEN = 40
+BRAND_KIT_MAX_STYLE_LEN = 40
+
+
+def parse_brand_kit(raw: Optional[str]) -> dict:
+    """Parse ``User.brand_kit_json`` safely; returns ``{}`` when unset or invalid."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out = {}
+    if isinstance(parsed.get("vocabulary"), list):
+        out["vocabulary"] = [str(w).strip() for w in parsed["vocabulary"] if isinstance(w, str) and w.strip()]
+    if isinstance(parsed.get("censored_words"), list):
+        out["censored_words"] = [str(w).strip() for w in parsed["censored_words"] if isinstance(w, str) and w.strip()]
+    if isinstance(parsed.get("default_caption_style"), str) and parsed["default_caption_style"].strip():
+        out["default_caption_style"] = parsed["default_caption_style"].strip()
+    return out
+
+
+def _validate_word_list(value, field_name: str, max_items: int, max_len: int) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a list of strings.")
+    cleaned = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise HTTPException(status_code=422, detail=f"Every entry in {field_name} must be a string.")
+        w = item.strip()
+        if not w:
+            continue
+        if len(w) > max_len:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Each entry in {field_name} must be at most {max_len} characters.",
+            )
+        key = w.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(w)
+    if len(cleaned) > max_items:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} may contain at most {max_items} entries.",
+        )
+    return cleaned
+
+
+def validate_brand_kit(payload: dict) -> dict:
+    """Validate and normalize a Brand Kit payload (raises 422 on invalid input)."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Brand kit payload must be a JSON object.")
+    # Accept either flat fields or wrapped under {"brand_kit": {...}}.
+    src = payload["brand_kit"] if isinstance(payload.get("brand_kit"), dict) else payload
+    vocab = _validate_word_list(
+        src.get("vocabulary"), "vocabulary", BRAND_KIT_MAX_VOCAB, BRAND_KIT_MAX_VOCAB_LEN
+    )
+    censored = _validate_word_list(
+        src.get("censored_words"), "censored_words", BRAND_KIT_MAX_CENSORED, BRAND_KIT_MAX_CENSORED_LEN
+    )
+    raw_style = src.get("default_caption_style")
+    if raw_style is None:
+        style = None
+    elif isinstance(raw_style, str):
+        style = raw_style.strip() or None
+        if style and len(style) > BRAND_KIT_MAX_STYLE_LEN:
+            raise HTTPException(
+                status_code=422,
+                detail=f"default_caption_style must be at most {BRAND_KIT_MAX_STYLE_LEN} characters.",
+            )
+    else:
+        raise HTTPException(status_code=422, detail="default_caption_style must be a string.")
+    out = {
+        "vocabulary": vocab,
+        "censored_words": censored,
+    }
+    if style is not None:
+        out["default_caption_style"] = style
+    return out
+
+
+def _censor_replacement(match: re.Match) -> str:
+    word = match.group(0)
+    if len(word) <= 1:
+        return "*"
+    return word[0] + "*" * (len(word) - 1)
+
+
+def mask_censored_text(text: str, censored_words: list[str]) -> str:
+    """Mask ``censored_words`` in ``text`` (case-insensitive whole-word matches)."""
+    if not text or not censored_words:
+        return text
+    result = text
+    for raw in censored_words:
+        w = (raw or "").strip()
+        if not w:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(w)}(?!\w)", re.IGNORECASE)
+        result = pattern.sub(_censor_replacement, result)
+    return result
+
+
+def normalize_vocabulary_text(text: str, vocabulary: list[str]) -> str:
+    """Apply preferred casing from ``vocabulary`` to case-insensitive matches."""
+    if not text or not vocabulary:
+        return text
+    result = text
+    for raw in vocabulary:
+        term = (raw or "").strip()
+        if not term:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
+        result = pattern.sub(lambda _m, t=term: t, result)
+    return result
+
+
+def apply_brand_kit_to_transcript(transcript: Optional[dict], brand_kit: Optional[dict]) -> Optional[dict]:
+    """Return a copy of ``transcript`` with ``brand_kit`` vocabulary and censoring applied."""
+    if not transcript or not isinstance(transcript, dict) or not brand_kit:
+        return transcript
+    vocab = [w for w in (brand_kit.get("vocabulary") or []) if isinstance(w, str) and w.strip()]
+    censored = [w for w in (brand_kit.get("censored_words") or []) if isinstance(w, str) and w.strip()]
+    if not vocab and not censored:
+        return transcript
+
+    def _transform(s: str) -> str:
+        out = normalize_vocabulary_text(s, vocab) if vocab else s
+        out = mask_censored_text(out, censored) if censored else out
+        return out
+
+    new_segments = []
+    for seg in transcript.get("segments", []):
+        seg_copy = dict(seg)
+        if isinstance(seg_copy.get("text"), str):
+            seg_copy["text"] = _transform(seg_copy["text"])
+        if isinstance(seg_copy.get("words"), list):
+            new_words = []
+            for w in seg_copy["words"]:
+                w_copy = dict(w)
+                if isinstance(w_copy.get("word"), str):
+                    w_copy["word"] = _transform(w_copy["word"])
+                new_words.append(w_copy)
+            seg_copy["words"] = new_words
+        new_segments.append(seg_copy)
+
+    out = dict(transcript)
+    out["segments"] = new_segments
+    if isinstance(out.get("text"), str):
+        out["text"] = _transform(out["text"])
+    return out
+
+
+def _brand_kit_response(kit: dict) -> dict:
+    return {
+        "brand_kit": kit,
+        "vocabulary": kit.get("vocabulary", []),
+        "censored_words": kit.get("censored_words", []),
+        "default_caption_style": kit.get("default_caption_style"),
+    }
+
+
+@router.get("/api/account/brand-kit")
+async def get_brand_kit(request: Request):
+    from .auth import get_current_user_required
+    user = await get_current_user_required(request)
+    async with database.session() as session:
+        row = await session.get(User, user.id)
+    kit = parse_brand_kit(getattr(row, "brand_kit_json", None) if row else None)
+    return _brand_kit_response(kit)
+
+
+@router.put("/api/account/brand-kit")
+async def update_brand_kit(request: Request):
+    from .auth import get_current_user_required, forget_current_user
+    user = await get_current_user_required(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid JSON body.")
+    kit = validate_brand_kit(payload)
+    serialized = json.dumps(kit, ensure_ascii=False)
+    async with database.session() as session:
+        async with session.begin():
+            row = await session.get(User, user.id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Account not found.")
+            row.brand_kit_json = serialized
+    forget_current_user(user.id)
+    return {"ok": True, **_brand_kit_response(kit)}

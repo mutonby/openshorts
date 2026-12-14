@@ -42,6 +42,12 @@ def _money(cents, currency="usd") -> str:
     return f"{sym}{(cents or 0) / 100:,.2f} {(currency or 'usd').upper()}"
 
 
+def _period_minutes(plan: str, interval: str) -> int:
+    """Authoritative minutes granted per billing period (12x upfront for yearly)."""
+    monthly = PLAN_MINUTES[plan]
+    return monthly * 12 if interval == "year" else monthly
+
+
 # --------------------------------------------------------------------------- #
 # Catalog (resolved once by lookup_key)
 # --------------------------------------------------------------------------- #
@@ -64,9 +70,13 @@ async def get_catalog(force=False):
             interval = md.get("interval") or p.recurring.get("interval")
             if plan not in PLAN_MINUTES:
                 continue
+            monthly_minutes = PLAN_MINUTES[plan]
+            period_minutes = _period_minutes(plan, interval)
             entry = {
                 "kind": "subscription", "price_id": p.id, "lookup_key": p.lookup_key,
-                "plan": plan, "interval": interval, "minutes": PLAN_MINUTES[plan],
+                "plan": plan, "interval": interval, "minutes": period_minutes,
+                "monthly_minutes": monthly_minutes,
+                "upfront_annual": interval == "year",
                 "amount": p.unit_amount, "currency": p.currency,
             }
             plans.append(entry)
@@ -74,7 +84,8 @@ async def get_catalog(force=False):
             minutes = int(md.get("topup_minutes", 0))
             entry = {
                 "kind": "topup", "price_id": p.id, "lookup_key": p.lookup_key,
-                "minutes": minutes, "amount": p.unit_amount, "currency": p.currency,
+                "minutes": minutes, "watermark_free": True,
+                "amount": p.unit_amount, "currency": p.currency,
             }
             topups.append(entry)
         by_id[p.id] = entry
@@ -496,6 +507,11 @@ async def _apply_topup(session_obj: dict):
             )).scalar_one_or_none()
             acquisition = await _acquisition_properties(s, user_id)
 
+    # Free users who buy a top-up pack immediately get watermark-free clips and
+    # normal paid queue priority (Starter priority = 1; never downgrades Pro).
+    asyncio.create_task(_unmark_after_upgrade(user_id))
+    await _reprioritize_waiting_jobs(user_id, "starter")
+
     amount_txt = ""
     total = session_obj.get("amount_total")
     if total:
@@ -593,7 +609,7 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
         return  # unknown price — ignore
     plan = info["plan"]
     interval = info["interval"]
-    minutes = PLAN_MINUTES[plan]
+    minutes = _period_minutes(plan, interval)
 
     async with database.session() as s:
         async with s.begin():

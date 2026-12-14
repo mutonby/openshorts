@@ -5,6 +5,9 @@ import { track } from '../lib/analytics';
 import { useBackFromStripe } from '../lib/backFromStripe';
 import { useAuth } from '../contexts/AuthContext';
 import Modal from './ui/Modal';
+import SegmentedControl from './ui/SegmentedControl';
+
+const getAmount = (e) => e?.amount ?? e?.unit_amount ?? 0;
 
 // Opens when a job hits a 402 (quota exceeded). This is the highest-intent
 // moment in the product — the user WANTS to clip a video and can't — so it
@@ -66,10 +69,11 @@ const PLAN_BLURBS = {
 export default function TopUpModal({ onClose, required, remaining, partialMinutes = 0, onPartial = null,
                                      context = 'wall', source: sourceOverride = null,
                                      highlight: highlightPlan = 'creator', partialJob = null }) {
-  const [plans, setPlans] = useState([]);
+  const [allPlans, setAllPlans] = useState([]);
+  const [interval, setInterval] = useState('year');
   const [topups, setTopups] = useState([]);
   const { plan: accountPlan, me } = useAuth();
-  const [showTopups, setShowTopups] = useState(false);
+  const [viewMode, setViewMode] = useState('plans'); // 'plans' | 'topups'
   const [busyPrice, setBusyPrice] = useState(null);
   // Same-tick guard against a double click before the buttons re-render.
   const inFlightRef = useRef(false);
@@ -105,7 +109,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
   const nextPlanName = PLAN_ORDER[PLAN_ORDER.indexOf(accountPlan) + 1] || null;
   const nextPlan = packsFirst && me?.interval === 'month' && me?.status === 'active'
     && !me?.cancel_at_period_end && PLAN_ORDER.includes(accountPlan)
-    ? plans.find((p) => p.plan === nextPlanName) || null
+    ? allPlans.find((p) => p.plan === nextPlanName && p.interval === 'month') || null
     : null;
   const switchPlan = async () => {
     if (inFlightRef.current) return;
@@ -128,10 +132,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
                      account_plan: accountPlan || null, packs_first: packsFirst ? '1' : '0' } });
     apiJson('/api/billing/plans')
       .then((d) => {
-        const monthly = (d.plans || []).filter((p) => p.interval === 'month');
-        setPlans(['starter', 'creator', 'pro']
-          .map((name) => monthly.find((p) => p.plan === name))
-          .filter(Boolean));
+        setAllPlans(d.plans || []);
         setTopups(d.topups || []);
       })
       .catch(() => {});
@@ -161,7 +162,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
     if (kind === 'subscription') {
       try {
         localStorage.setItem('os_pending_checkout', JSON.stringify({
-          plan: entry.plan, interval: entry.interval, amount: entry.amount,
+          plan: entry.plan, interval: entry.interval, amount: getAmount(entry),
           currency: entry.currency,
         }));
       } catch (_) { /* ignore storage errors */ }
@@ -271,13 +272,16 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
                 <span className="font-display text-3xl text-ink tabular-nums">+{t.minutes}</span>
                 <span className="readout">min</span>
               </div>
+              <p className="text-xs text-brass font-medium mb-1">
+                No watermark · Priority queue · Minutes never expire
+              </p>
               <p className="text-sm text-ink2 mb-4 flex-1">
-                {fmt(t.amount, t.currency)}, one-time. Added to your account as soon as you pay, on top of your plan.
+                {fmt(getAmount(t), t.currency)}, one-time. Added to your account as soon as you pay.
               </p>
               <button onClick={() => buy(t, 'topup')} disabled={busyPrice !== null} className="w-full btn-primary">
                 {busyPrice === t.price_id
                   ? <Loader2 size={18} className="animate-spin" />
-                  : `Add ${t.minutes} min for ${fmt(t.amount, t.currency)}`}
+                  : `Add ${t.minutes} min for ${fmt(getAmount(t), t.currency)}`}
               </button>
             </div>
           ))}
@@ -294,8 +298,8 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
           <div className="flex-1 text-sm text-ink2">
             <b className="text-ink font-medium">Running out every month?</b>{' '}
             <span className="capitalize">{nextPlan.plan}</span> gives you{' '}
-            <b className="text-ink font-medium">{nextPlan.minutes} min</b> a month for{' '}
-            {fmt(nextPlan.amount, nextPlan.currency)}. Switch now and the new minutes start today;
+            <b className="text-ink font-medium">{nextPlan.monthly_minutes || nextPlan.minutes} min</b> a month for{' '}
+            {fmt(getAmount(nextPlan), nextPlan.currency)}. Switch now and the new minutes start today;
             what is left of your current plan is credited.
           </div>
           <button onClick={switchPlan} disabled={busyPrice !== null} className="btn-ghost whitespace-nowrap">
@@ -306,9 +310,66 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
         </div>
       )}
 
-      {!packsFirst && <div className="grid sm:grid-cols-3 gap-3">
-        {plans.map((entry) => {
+      {/* Mode switcher for Free users: Subscriptions vs One-off packs (prominent, easy to switch) */}
+      {!packsFirst && !isPostWall && (
+        <div className="mb-4 flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div className="w-full sm:w-auto sm:min-w-[260px]">
+            <SegmentedControl
+              size="sm"
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: 'plans', label: 'Plans', hint: 'Save up to 52%' },
+                { value: 'topups', label: 'One-off packs', hint: 'From $9 · no sub' },
+              ]}
+            />
+          </div>
+          {viewMode === 'plans' && (
+            <div className="w-full sm:w-auto sm:min-w-[220px]">
+              <SegmentedControl
+                size="sm"
+                value={interval}
+                onChange={setInterval}
+                options={[
+                  { value: 'year', label: 'Yearly', hint: 'Save 52%' },
+                  { value: 'month', label: 'Monthly' },
+                ]}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {!packsFirst && isPostWall && (
+        <div className="max-w-xs mx-auto mb-4">
+          <SegmentedControl
+            size="sm"
+            value={interval}
+            onChange={setInterval}
+            options={[
+              { value: 'year', label: 'Yearly', hint: 'Save 52%' },
+              { value: 'month', label: 'Monthly' },
+            ]}
+          />
+        </div>
+      )}
+
+      {!packsFirst && (viewMode === 'plans' || isPostWall) && <div className="grid sm:grid-cols-3 gap-3">
+        {PLAN_ORDER.map((planName) => {
+          const monthly = allPlans.find((p) => p.plan === planName && p.interval === 'month');
+          const yearly = allPlans.find((p) => p.plan === planName && p.interval === 'year');
+          const starterMonthlyOnly = interval === 'year' && planName === 'starter';
+          const entry = starterMonthlyOnly ? (monthly || yearly) : (interval === 'year' ? (yearly || monthly) : monthly);
+          if (!entry) return null;
           const highlight = entry.plan === highlightPlan;
+          const isYearlyCard = entry.interval === 'year' && !starterMonthlyOnly;
+          const entryAmount = getAmount(entry);
+          const monthlyAmount = getAmount(monthly);
+          const displayPerMonth = isYearlyCard ? Math.round(entryAmount / 12) : entryAmount;
+          const monthlyMins = entry.monthly_minutes || (entry.upfront_annual || isYearlyCard ? Math.round((entry.minutes || 0) / 12) : entry.minutes);
+          const upfrontMins = isYearlyCard
+            ? (entry.upfront_annual || (entry.minutes && entry.minutes >= monthlyMins * 12) ? entry.minutes : monthlyMins * 12)
+            : null;
           return (
             <div key={entry.price_id}
                  className={`relative card p-5 flex flex-col ${highlight ? 'border-brass' : ''}`}>
@@ -319,10 +380,16 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
               )}
               <h3 className="font-display lowercase text-lg text-ink">{entry.plan}</h3>
               <p className="text-muted text-xs mb-3 lowercase">{PLAN_BLURBS[entry.plan] || ''}</p>
-              <div className="mb-3 flex items-baseline gap-1.5">
-                <span className="font-display text-3xl text-ink tabular-nums">{fmt(entry.amount, entry.currency)}</span>
+              <div className="mb-1 flex items-baseline gap-1.5 flex-wrap">
+                {isYearlyCard && monthlyAmount > displayPerMonth && (
+                  <span className="text-sm text-muted line-through tabular-nums">{fmt(monthlyAmount, entry.currency)}</span>
+                )}
+                <span className="font-display text-3xl text-ink tabular-nums">{fmt(displayPerMonth, entry.currency)}</span>
                 <span className="readout">/mo</span>
               </div>
+              <p className="text-[11px] text-muted mb-3">
+                {isYearlyCard ? `${fmt(entryAmount, entry.currency)} billed yearly` : starterMonthlyOnly ? 'Monthly billing only' : 'Billed monthly'}
+              </p>
               <ul className="space-y-1.5 text-sm text-ink2 mb-4 flex-1">
                 {isPostWall && (
                   <li className="flex items-start gap-2">
@@ -332,11 +399,15 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
                 )}
                 <li className="flex items-start gap-2">
                   <Check size={15} className="text-ok shrink-0 mt-0.5" />
-                  <span><b>{entry.minutes} min</b> every month ({Math.round(entry.minutes / 20)}× your free quota)</span>
+                  {isYearlyCard && upfrontMins ? (
+                    <span><b>{upfrontMins.toLocaleString()} min</b> available instantly</span>
+                  ) : (
+                    <span><b>{monthlyMins} min</b> every month ({Math.round(monthlyMins / 20)}× free)</span>
+                  )}
                 </li>
                 <li className="flex items-start gap-2">
                   <Check size={15} className="text-ok shrink-0 mt-0.5" />
-                  <span>Clips <b>ready to post</b>, with no watermark</span>
+                  <span><b>No watermark</b> · unused minutes roll over</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Check size={15} className="text-ok shrink-0 mt-0.5" />
@@ -344,7 +415,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
                 </li>
                 <li className="flex items-start gap-2">
                   <Zap size={15} className="text-brass shrink-0 mt-0.5" />
-                  <span>Skips the free queue</span>
+                  <span>Priority queue · Auto-post · Brand Kit</span>
                 </li>
               </ul>
               <button onClick={() => buy(entry, 'subscription')} disabled={busyPrice !== null}
@@ -357,40 +428,66 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
             </div>
           );
         })}
-        {plans.length === 0 && (
+        {allPlans.length === 0 && (
           <div className="sm:col-span-3 flex justify-center py-8">
             <Loader2 className="animate-spin text-brass" />
           </div>
         )}
       </div>}
 
-      {/* Secondary escape hatch: one-time packs, deliberately de-emphasized.
-          Not on the post wall: a pack adds minutes, it does not unlock posting. */}
-      {!isPostWall && !packsFirst && <div className="mt-4 text-center">
-        {!showTopups ? (
-          <button onClick={() => setShowTopups(true)}
-                  className="text-xs text-muted underline underline-offset-2 lowercase hover:text-ink2">
-            just need a few extra minutes? one-time packs
-          </button>
-        ) : (
-          <div className="grid grid-cols-2 gap-3 mt-2">
-            {topups.map((t) => (
-              <button key={t.price_id} onClick={() => buy(t, 'topup')} disabled={busyPrice !== null}
-                      className="border border-rule hover:border-brass rounded-card p-3 text-left transition-colors disabled:opacity-50">
-                <div className="text-ink text-sm font-medium flex items-center gap-1.5">
-                  <Clock size={14} className="text-muted" />+{t.minutes} min
+      {/* One-off top-up packs view for Free users — clearly labeled and easy to reach */}
+      {!isPostWall && !packsFirst && viewMode === 'topups' && (
+        <div className="grid sm:grid-cols-2 gap-3">
+          {topups.map((t) => (
+            <div key={t.price_id} className="card p-5 flex flex-col border-brass/50">
+              <div className="mb-1 flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="font-display text-3xl text-ink tabular-nums">+{t.minutes}</span>
+                  <span className="readout">min</span>
                 </div>
-                <div className="readout mt-0.5">{fmt(t.amount, t.currency)} · one-time</div>
-              </button>
-            ))}
-            {topups.length === 0 && (
-              <div className="col-span-2 flex justify-center py-3">
-                <Loader2 className="animate-spin text-brass" size={18} />
+                <span className="font-display text-2xl text-ink tabular-nums">{fmt(getAmount(t), t.currency)}</span>
               </div>
-            )}
+              <p className="text-xs text-brass font-medium mb-2">
+                No watermark · Priority queue · Minutes never expire
+              </p>
+              <p className="text-xs text-muted mb-4 flex-1">
+                One-time payment, no subscription. Unlocks HD downloads without watermark on all your clips immediately.
+              </p>
+              <button onClick={() => buy(t, 'topup')} disabled={busyPrice !== null} className="w-full btn-primary">
+                {busyPrice === t.price_id
+                  ? <Loader2 size={18} className="animate-spin" />
+                  : `Buy ${t.minutes} min pack · ${fmt(getAmount(t), t.currency)}`}
+              </button>
+            </div>
+          ))}
+          {topups.length === 0 && (
+            <div className="sm:col-span-2 flex justify-center py-6">
+              <Loader2 className="animate-spin text-brass" size={18} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Quick strip below plans so even on the Plans tab, Free users see the $9 one-off pack clearly */}
+      {!isPostWall && !packsFirst && viewMode === 'plans' && topups.length > 0 && (
+        <div className="mt-4 rounded-card border border-rule bg-paper px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs">
+            <Clock size={15} className="text-brass shrink-0 mt-0.5" />
+            <div>
+              <span className="text-ink font-medium">
+                Just need 1 video? Grab a one-off pack from {fmt(getAmount(topups[0]), topups[0].currency)} ({topups[0].minutes} min)
+              </span>
+              <span className="block text-muted mt-0.5">No watermark · Priority queue · Minutes never expire</span>
+            </div>
           </div>
-        )}
-      </div>}
+          <button
+            onClick={() => setViewMode('topups')}
+            className="btn-quiet text-xs px-3 py-1.5 whitespace-nowrap shrink-0 border border-rule2 hover:border-brass"
+          >
+            View one-off packs →
+          </button>
+        </div>
+      )}
     </Modal>
   );
 }

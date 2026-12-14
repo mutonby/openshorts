@@ -221,6 +221,15 @@ export function AuthProvider({ children }) {
     resetAnalytics();
   }, []);
 
+  const balance = (me?.balance || me?.minutes)
+    ? {
+        ...(me?.minutes || {}),
+        ...(me?.balance || {}),
+        watermark_free: me?.balance?.watermark_free ?? me?.minutes?.watermark_free ?? me?.watermark_free ?? false,
+        free_download_limit: me?.balance?.free_download_limit ?? me?.minutes?.free_download_limit ?? me?.free_download_limit ?? 2,
+      }
+    : null;
+
   const value = {
     billingEnabled: config.billingEnabled,
     localLlm: config.localLlm || null,
@@ -232,7 +241,8 @@ export function AuthProvider({ children }) {
     me,
     plan: me?.plan || null,
     entitled: !!me?.entitled,
-    minutes: me?.minutes || null,
+    minutes: me?.minutes || me?.balance || null,
+    balance,
     isSignedIn: !!me?.user,
     // Managed = signed-in AND entitled (active plan or top-up credit).
     isManaged: !!(config.billingEnabled && me?.entitled),
