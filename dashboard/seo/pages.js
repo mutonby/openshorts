@@ -249,7 +249,7 @@ const glanceTable = (c) => `<section class="glance">
 <thead><tr><th></th><th>OpenShorts</th><th>${esc(c.name)}</th></tr></thead>
 <tbody>
 <tr><td>Cheapest paid plan</td><td class="os">$${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes, billed monthly, no watermark</td><td>${esc(c.entryPrice)}</td></tr>
-<tr><td>Free</td><td class="os">First video free up to 60 minutes, then ${CLOUD.freeMinutes} min/month, watermarked; self-hosted: unlimited, no watermark</td><td>${esc(c.tiers[0][1])}</td></tr>
+<tr><td>Free</td><td class="os">First video free up to 30 minutes, then ${CLOUD.freeMinutes} min/month, watermarked; self-hosted: unlimited, no watermark</td><td>${esc(c.tiers[0][1])}</td></tr>
 <tr><td>What is metered</td><td class="os">Minutes of source video; nothing when self-hosted</td><td>${esc(c.rows?.['Usage cap'] || 'See the plans below')}</td></tr>
 <tr><td>Open source, self-hostable</td><td class="os">Yes, MIT, Docker</td><td>No, cloud only</td></tr>
 ${c.pick ? `<tr><td>Pick it if</td><td class="os">${esc(c.pick.us[0])}</td><td>${esc(c.pick.them[0])}</td></tr>` : ''}
@@ -538,7 +538,7 @@ linked from the table below.</p>
 <table>
 <thead><tr><th>Tool</th><th>Cheapest paid plan</th><th>Free plan</th><th>Finds moments in long video</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 100 min</td><td class="os">First video free up to 60 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 150 min</td><td class="os">First video free up to 30 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
 ${rows}
 </tbody>
 </table>
@@ -569,7 +569,7 @@ const HUB_FAQ = [
   },
   {
     q: 'Which AI clipping tools have a free plan?',
-    a: 'Opus Clip (60 minutes a month, watermarked), Vizard (60 credits a month, 720p, watermarked), Quso (75 credits a month, 720p), 2short.ai (30 minutes a month, YouTube links only, no watermark), and OpenShorts (first video free up to 60 minutes, then 20 minutes a month, or unlimited self-hosted). Klap gives one free video, SendShort three, and Submagic offers a trial instead of a free plan.',
+    a: 'Opus Clip (60 minutes a month, watermarked), Vizard (60 credits a month, 720p, watermarked), Quso (75 credits a month, 720p), 2short.ai (30 minutes a month, YouTube links only, no watermark), and OpenShorts (first video free up to 30 minutes, then 20 minutes a month, or unlimited self-hosted). Klap gives one free video, SendShort three, and Submagic offers a trial instead of a free plan.',
   },
 ]
 
@@ -590,14 +590,14 @@ const freeClipGenerator = () => ({
   cta: {
     label: 'Start free',
     title: 'Clip your own video in a few minutes',
-    body: 'Paste a YouTube link, get 3 to 15 vertical clips with subtitles. Your first video is free up to 60 minutes, no credit card.',
+    body: 'Paste a YouTube link, get 3 to 15 vertical clips with subtitles. Your first video is free up to 30 minutes, no credit card.',
     button: 'Get free clips',
   },
-  lede: `OpenShorts is a free, open source AI clip generator: free with no watermark and no cap when you self-host it (MIT), or in the browser with your first video clipped free up to 60 minutes (watermarked, no card) and no watermark from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes.`,
+  lede: `OpenShorts is a free, open source AI clip generator: free with no watermark and no cap when you self-host it (MIT), or in the browser with your first video clipped free up to 30 minutes (watermarked, no card) and no watermark from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes.`,
   tldr: [
     'OpenShorts self-hosted is a free AI clip generator under the MIT licence. No watermark, no usage cap, no subscription. You run it with Docker and supply your own Google Gemini API key, whose free tier covers 1,500 requests a day.',
     'It turns a long video into 3 to 15 vertical clips: faster-whisper transcribes at word level, PySceneDetect finds the cuts, Gemini 3.1 Flash-Lite scores the moments, and MediaPipe face tracking reframes each one to 9:16.',
-    'If you do not want to run anything, OpenShorts Cloud is a free AI clipping tool in the browser: your first video is clipped whole up to 60 minutes, then 20 free minutes a month, with a watermark. Paid plans from $12/month remove it, also from the clips you already made.',
+    'If you do not want to run anything, OpenShorts Cloud is a free AI clipping tool in the browser: your first video is clipped whole up to 30 minutes, then 20 free minutes a month, with a watermark. Paid plans from $12/month remove it, also from the clips you already made.',
     'So the short answer to "free, with no watermark": yes when you self-host, yes on any paid Cloud plan, and no on the free Cloud plan. A hosted tool that claims free, unlimited and unwatermarked at once is making one of the three claims temporarily.',
   ],
   body: `
@@ -617,7 +617,7 @@ MIT, and you can read all of it.</p>
 <thead><tr><th>Edition</th><th>Price</th><th>Watermark</th></tr></thead>
 <tbody>
 <tr><td class="os">Self-hosted (MIT, Docker)</td><td class="os">$0, no cap</td><td class="os yes">Never</td></tr>
-<tr><td class="os">Cloud, free plan</td><td class="os">$0: first video up to 60 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">Yes</td></tr>
+<tr><td class="os">Cloud, free plan</td><td class="os">$0: first video up to 30 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">Yes</td></tr>
 <tr><td class="os">Cloud, paid plans</td><td class="os">From $${STARTER.monthly.price}/month</td><td class="os yes">None, and upgrading removes it from clips already made</td></tr>
 </tbody>
 </table>
@@ -637,7 +637,7 @@ run yourself, because nobody is paying for the compute but you.</p>
 <thead><tr><th>Tool</th><th>Free tier</th><th>Cheapest way to remove the watermark</th></tr></thead>
 <tbody>
 <tr><td class="os">OpenShorts self-hosted</td><td class="os yes">Never watermarked, no cap</td><td class="os">Nothing to remove</td></tr>
-<tr><td class="os">OpenShorts Cloud</td><td class="os">Watermarked: first video up to 60 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">$${STARTER.monthly.price}/month, and paying also removes it from clips already made</td></tr>
+<tr><td class="os">OpenShorts Cloud</td><td class="os">Watermarked: first video up to 30 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">$${STARTER.monthly.price}/month, and paying also removes it from clips already made</td></tr>
 <tr><td>Opus Clip</td><td>Watermarked, 60 credits/month, export within 3 days</td><td>Starter, $15/month</td></tr>
 <tr><td>Vizard</td><td>Watermarked, 60 credits/month, 720p, exports up to 10 min</td><td>$14.50/month yearly or $29 monthly</td></tr>
 <tr><td>Quso (Vidyo.ai)</td><td>75 credits/month at 720p, watermark not stated</td><td>$19/month yearly or $29 monthly</td></tr>
@@ -672,7 +672,7 @@ for you.</p>
 <p>All three searches mean the same job: something that watches a long video and
 cuts the good parts into vertical clips without you paying. OpenShorts is that in
 two forms. As a <strong>free clipping website</strong>, openshorts.app clips your
-first video whole up to 60 minutes, then 20 minutes of video a month, in the
+first video whole up to 30 minutes, then 20 minutes of video a month, in the
 browser with no install and no credit card; the clips carry a small watermark. As a <strong>free AI clipper you run
 yourself</strong>, the same code from GitHub has no watermark and no monthly cap.
 Either way the clipping AI is the same: Gemini picks the moments, face tracking
@@ -936,7 +936,7 @@ const PODCAST_TOOLS = `<section>
 <table>
 <thead><tr><th>Tool</th><th>What it is</th><th>Clips from a full episode</th><th>Paid from</th><th>Free plan</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">Open source AI clipper (MIT)</td><td class="os">Yes: 3 to 15 clips, both speakers kept in frame</td><td class="os">$0 self-hosted · $${STARTER.monthly.price}/month hosted for ${STARTER.monthly.minutes} min</td><td class="os">First episode up to 60 min, then ${CLOUD.freeMinutes} min/month, watermarked</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">Open source AI clipper (MIT)</td><td class="os">Yes: 3 to 15 clips, both speakers kept in frame</td><td class="os">$0 self-hosted · $${STARTER.monthly.price}/month hosted for ${STARTER.monthly.minutes} min</td><td class="os">First episode up to 30 min, then ${CLOUD.freeMinutes} min/month, watermarked</td></tr>
 <tr><td>Opus Clip</td><td>Cloud AI clipper</td><td>Yes</td><td>${esc(COMPETITORS['opus-clip'].entryPrice)} for 150 min</td><td>60 min/month, watermarked</td></tr>
 <tr><td>Vizard</td><td>Cloud clipper with a timeline editor</td><td>Yes, then you edit each clip</td><td>${esc(COMPETITORS.vizard.entryPrice)}, 600 min</td><td>60 min/month, 720p, watermarked</td></tr>
 <tr><td>Descript</td><td>Text-based audio and video editor</td><td>"Create clips" on paid plans</td><td>$16/month billed yearly ($24 monthly), 10 media hours</td><td>1 media hour a month, 720p, watermarked</td></tr>
@@ -962,12 +962,12 @@ const podcastToShorts = () => ({
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'Podcast clips' }],
   published: '2026-08-04',
   updated: REVISED,
-  lede: `OpenShorts turns a video podcast into 3 to 15 vertical clips: it transcribes every word, picks the moments that stand alone, and keeps the active speaker in frame when two people talk. Free to self-host under MIT, or hosted from $${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes; your first episode is clipped free up to 60 minutes.`,
+  lede: `OpenShorts turns a video podcast into 3 to 15 vertical clips: it transcribes every word, picks the moments that stand alone, and keeps the active speaker in frame when two people talk. Free to self-host under MIT, or hosted from $${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes; your first episode is clipped free up to 30 minutes.`,
   top: PODCAST_TOOLS,
   cta: {
     label: 'Clip an episode',
     title: 'Paste an episode link, get podcast clips',
-    body: `First episode free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month, watermarked, no credit card. No watermark from $${STARTER.monthly.price}/month, or self-host free under MIT.`,
+    body: `First episode free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month, watermarked, no credit card. No watermark from $${STARTER.monthly.price}/month, or self-host free under MIT.`,
     button: 'Get free clips',
   },
   tldr: [
@@ -1072,7 +1072,7 @@ Audiogram tools such as Headliner serve that case better than any video clipper.
 <table>
 <thead><tr><th>Tool</th><th>How it makes podcast clips</th><th>Free plan</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">Paste the episode link or upload it; AI picks 3 to 15 moments and keeps both speakers in frame</td><td class="os">First video free up to 60 min, then 20 min/month, watermarked; self-hosted unlimited and unwatermarked</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">Paste the episode link or upload it; AI picks 3 to 15 moments and keeps both speakers in frame</td><td class="os">First video free up to 30 min, then 20 min/month, watermarked; self-hosted unlimited and unwatermarked</td></tr>
 <tr><td>Riverside</td><td>Magic Clips, inside the recording studio</td><td>Yes, with a Riverside watermark; Pro ($29/month) removes it</td></tr>
 <tr><td>Opus Clip</td><td>General clipper with a podcast clip maker page</td><td>60 credits/month, watermarked</td></tr>
 <tr><td>Headliner</td><td>Audiograms for audio-only shows, video clipping in beta</td><td>One unwatermarked audiogram a month, the rest watermarked</td></tr>
@@ -1086,7 +1086,7 @@ re-uploading an hour of video.</p>
 ${faqBlock([
   {
     q: 'How do I turn a podcast into clips for free?',
-    a: 'Self-host OpenShorts: clone the MIT-licensed repo, run docker compose up, add a free-tier Google Gemini API key and paste your episode link. No watermark and no cap. If you would rather not run anything, OpenShorts Cloud clips your first episode free up to 60 minutes, then 20 minutes a month, with a watermark; paid plans start at $12/month.',
+    a: 'Self-host OpenShorts: clone the MIT-licensed repo, run docker compose up, add a free-tier Google Gemini API key and paste your episode link. No watermark and no cap. If you would rather not run anything, OpenShorts Cloud clips your first episode free up to 30 minutes, then 20 minutes a month, with a watermark; paid plans start at $12/month.',
   },
   {
     q: 'What is the best podcast clip maker?',
@@ -1135,11 +1135,11 @@ const youtubeConverter = () => ({
   relatedTitle: 'Related tools',
   published: '2026-08-04',
   updated: '2026-12-01',
-  lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'YouTube video link' },
   tldr: [
     'Paste a YouTube link in the box below and get back 3 to 15 vertical clips with subtitles, sized for Shorts, Reels and TikTok. No downloading the source and re-uploading it first.',
-    'The link-first flow is free on both editions: the self-hosted MIT edition has no cap, and the hosted free tier clips your first video whole up to 60 minutes, then 20 minutes a month. Uploads work on every tier too, for sources that are not online.',
+    'The link-first flow is free on both editions: the self-hosted MIT edition has no cap, and the hosted free tier clips your first video whole up to 30 minutes, then 20 minutes a month. Uploads work on every tier too, for sources that are not online.',
     'Convert videos you have the rights to: your own channel, your clients’ with permission, or licensed footage.',
   ],
   body: `
@@ -1679,7 +1679,7 @@ const OS_LANE = {
 const OPUS = COMPETITORS['opus-clip']
 /* Our plan as the first row of every rival tier table: an engine that lifts
  * the table for "opus clip pricing" carries the cheaper open option with it. */
-const OS_TIER_ROW = `<tr><td class="os">OpenShorts (for comparison)</td><td class="os">${esc(OS_PRICE_CLAUSE)}; first video free up to 60 minutes on the hosted free plan</td></tr>`
+const OS_TIER_ROW = `<tr><td class="os">OpenShorts (for comparison)</td><td class="os">${esc(OS_PRICE_CLAUSE)}; first video free up to 30 minutes on the hosted free plan</td></tr>`
 const opusTierTable = (filter = () => true) =>
   `<table>
 <thead><tr><th>Plan</th><th>What it includes</th></tr></thead>
@@ -1717,13 +1717,13 @@ const opusClipPricing = () => ({
   cta: {
     label: 'Before you upgrade',
     title: 'Run one of your videos here first',
-    body: 'Paste a link and compare the output against your last Opus Clip export. First video free up to 60 minutes, no credit card.',
+    body: 'Paste a link and compare the output against your last Opus Clip export. First video free up to 30 minutes, no credit card.',
     button: 'Get free clips',
   },
   tldr: [
     `Opus Clip has four plans (checked ${esc(OPUS.checked)}): <strong>Free</strong> with 60 credits a month and a watermark, <strong>Starter</strong> at $15/month for 150 credits, <strong>Pro</strong> at $29/month or $14.50/month billed yearly for 300 credits, and a custom-priced <strong>Business</strong> plan.`,
     'One credit is one <strong>minute of source video you import</strong>, not one clip you export. A 60-minute podcast costs 60 credits whether it yields 5 clips or 20. Unused credits roll over for two months.',
-    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 100 minutes with no watermark.',
+    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 150 minutes with no watermark.',
   ],
   body: `
 <h2>How much does Opus Clip cost?</h2>
@@ -1802,8 +1802,8 @@ priced the same way, by the minute of source video:</p>
 <table>
 <thead><tr><th></th><th>Opus Clip</th><th>OpenShorts</th></tr></thead>
 <tbody>
-<tr><td>Free</td><td>60 credits/month, watermarked</td><td class="os">Self-hosted: unlimited, no watermark. Cloud: first video free up to 60 min, then 20 min/month, watermarked</td></tr>
-<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 100 minutes, no watermark</td></tr>
+<tr><td>Free</td><td>60 credits/month, watermarked</td><td class="os">Self-hosted: unlimited, no watermark. Cloud: first video free up to 30 min, then 20 min/month, watermarked</td></tr>
+<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 150 minutes, no watermark</td></tr>
 <tr><td>Unit of billing</td><td>1 credit per source minute</td><td class="os">1 minute per source minute, no per-clip or per-call charge</td></tr>
 <tr><td>Self-hosting</td><td>No</td><td class="os">Yes, MIT licence, Docker</td></tr>
 </tbody>
@@ -1849,7 +1849,7 @@ const OPUS_PRICING_FAQ = [
   },
   {
     q: 'What is a cheaper alternative to Opus Clip?',
-    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 100 minutes with no watermark. The hosted free plan clips your first video whole up to 60 minutes, then 20 minutes a month, with no credit card.',
+    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 150 minutes with no watermark. The hosted free plan clips your first video whole up to 30 minutes, then 20 minutes a month, with no credit card.',
   },
 ]
 
@@ -1903,7 +1903,7 @@ stays free when your usage grows.</p>
 <thead><tr><th>Route</th><th>Cost</th><th>Watermark</th><th>Cap</th></tr></thead>
 <tbody>
 <tr><td class="os">OpenShorts self-hosted</td><td class="os">$0</td><td class="os yes">Never</td><td class="os">None, no metering code</td></tr>
-<tr><td class="os">OpenShorts Cloud free</td><td class="os">$0</td><td class="os">Yes</td><td class="os">First video up to 60 min, then ${CLOUD.freeMinutes} min/month</td></tr>
+<tr><td class="os">OpenShorts Cloud free</td><td class="os">$0</td><td class="os">Yes</td><td class="os">First video up to 30 min, then ${CLOUD.freeMinutes} min/month</td></tr>
 <tr><td>Opus Clip free</td><td>$0</td><td>Yes</td><td>60 min/month, export within 3 days</td></tr>
 <tr><td>Opus Clip Pro trial</td><td>$0 for 7 days</td><td>Yes</td><td>Pro allowance, no 4K or posting</td></tr>
 </tbody>
@@ -1940,7 +1940,7 @@ episode of the month.</p>
     faq: [
       {
         q: 'Is there a free alternative to Opus Clip with no watermark?',
-        a: 'Yes: OpenShorts self-hosted. It is MIT-licensed, runs on your own machine with Docker, and never adds a watermark because the self-hosted edition contains no watermark code. You supply a Google Gemini API key, whose free tier covers 1,500 requests a day. Hosted, OpenShorts Cloud clips your first video free up to 60 minutes and then 20 minutes a month with a watermark; paid plans from $12/month have none.',
+        a: 'Yes: OpenShorts self-hosted. It is MIT-licensed, runs on your own machine with Docker, and never adds a watermark because the self-hosted edition contains no watermark code. You supply a Google Gemini API key, whose free tier covers 1,500 requests a day. Hosted, OpenShorts Cloud clips your first video free up to 30 minutes and then 20 minutes a month with a watermark; paid plans from $12/month have none.',
       },
       {
         q: 'Is Opus Clip free to use every month?',
@@ -2048,7 +2048,7 @@ plan. In short:</p>
 ${li([
   'OpenShorts is MIT-licensed and can be self-hosted with Docker, so the source video never leaves your machine. Opus is cloud only.',
   'OpenShorts self-hosted has no meter of any kind. Opus bills credits per minute of source imported, and monthly credits expire after 60 days.',
-  'OpenShorts Cloud starts at $12/month for 100 minutes with no watermark; the hosted free plan clips your first video free up to 60 minutes, then 20 minutes a month.',
+  'OpenShorts Cloud starts at $12/month for 150 minutes with no watermark; the hosted free plan clips your first video free up to 30 minutes, then 20 minutes a month.',
   'Opus has the larger caption-style library and a longer track record. If your clips live or die on animated caption design, that advantage is real.',
 ])}
 
@@ -2133,7 +2133,7 @@ const vizardAi = () => {
     cta: {
       label: 'Compare on your own video',
       title: 'Clip the same video here',
-      body: 'Paste the link you tried in Vizard and compare the clips. First video free up to 60 minutes, no credit card.',
+      body: 'Paste the link you tried in Vizard and compare the clips. First video free up to 30 minutes, no credit card.',
       button: 'Get free clips',
     },
     tldr: [
@@ -2862,7 +2862,7 @@ review every clip for story spoilers before it goes out under their name.</p>`,
   },
   {
     q: 'How much does it cost to clip GTA 6 footage?',
-    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
     detail: pricingParagraph('console'),
   },
 ]
@@ -2873,7 +2873,7 @@ const gta6Clips = () => ({
   description:
     `Turn GTA 6 streams and PS5 or Xbox captures into TikToks, Shorts and Reels: facecam kept, silent gameplay handled. From $${CLOUD.lowPrice}/month, or self-host free.`,
   h1: 'Make GTA 6 clips: turn your streams and console captures into TikToks',
-  lede: `OpenShorts turns GTA 6 footage into vertical clips: paste your Twitch or YouTube VOD, or upload a console capture, and it picks the moments worth posting and cuts them into 15 to 60 second 9:16 clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  lede: `OpenShorts turns GTA 6 footage into vertical clips: paste your Twitch or YouTube VOD, or upload a console capture, and it picks the moments worth posting and cuts them into 15 to 60 second 9:16 clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'GTA 6 clips' }],
   published: '2026-11-04',
   updated: TWITCH_AUTOPILOT_UPDATED,
@@ -3070,7 +3070,7 @@ current version before you rely on it.</p>`,
   },
   {
     q: 'How much does it cost to clip WoW Forever footage?',
-    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
     detail: pricingParagraph('raid'),
   },
 ]
@@ -3081,7 +3081,7 @@ const wowForeverClips = () => ({
   description:
     `Record WoW Forever raids with OBS or Warcraft Recorder, then turn kills, wipes and Twitch VODs into TikToks. From $${CLOUD.lowPrice}/month, or self-host free.`,
   h1: 'WoW Forever clips: turn raids and streams into TikToks, Shorts and Reels',
-  lede: `How to record World of Warcraft: Forever, and how to turn the recording or your Twitch VOD into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels with OpenShorts, facecam kept. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  lede: `How to record World of Warcraft: Forever, and how to turn the recording or your Twitch VOD into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels with OpenShorts, facecam kept. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'WoW Forever clips' }],
   published: '2026-11-04',
   updated: TWITCH_AUTOPILOT_UPDATED,

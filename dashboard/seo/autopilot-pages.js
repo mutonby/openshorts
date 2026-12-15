@@ -116,7 +116,7 @@ node can clip and publish when you ask them in plain language.</p>
 <h2>What it costs</h2>
 <p>Autopilot, the API and MCP all use the same minutes as the app: 20 free
 minutes a month on the free plan (Autopilot itself needs a paid plan), then
-$12/month for 100 minutes, $29 for 300 or $59 for 750, as of 23 September 2026.
+$12/month for 150 minutes, $29 for 300 or $59 for 750, as of 23 September 2026.
 Self-hosting the MIT licensed code is free with no minute cap; you pay for your
 own hardware and API keys.</p>
 
