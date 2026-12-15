@@ -222,7 +222,7 @@ const I18N = {
       guides: 'Guides',
       more: 'More comparisons',
       note: `OpenShorts self-hosted is free and open source under MIT. OpenShorts Cloud
-  is the hosted service: your first video free up to 60 minutes, then 20 free
+  is the hosted service: your first video free up to 30 minutes, then 20 free
   minutes a month, paid plans from $12/month.`,
       lastUpdated: 'Last updated',
     },
@@ -563,12 +563,12 @@ const ATTRIBUTION = `
  * work. */
 /* The line under every "Get free clips" button: the visitor arrives from a
  * "free" or "no watermark" answer, so the button says what free means here. */
-export const CTA_MICROCOPY = `First video free up to 60 min · no card · no watermark from $${EDITIONS.cloud.lowPrice}/month, or self-host free (MIT)`
+export const CTA_MICROCOPY = `First video free up to 30 min · no card · no watermark from $${EDITIONS.cloud.lowPrice}/month, or self-host free (MIT)`
 
 const DEFAULT_CTA = {
   label: 'Try it',
   title: 'Paste a link, get vertical clips',
-  body: 'Your first video free up to 60 minutes, then 20 free minutes a month, no credit card. Or self-host it free under MIT.',
+  body: 'Your first video free up to 30 minutes, then 20 free minutes a month, no credit card. Or self-host it free under MIT.',
   button: 'Get free clips',
 }
 

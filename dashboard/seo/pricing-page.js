@@ -32,7 +32,7 @@ if (PAID[0].monthly.price !== CLOUD.lowPrice || PAID[2].monthly.price !== CLOUD.
 // app.FIRST_VIDEO_MAX_MINUTES, stated inside EDITIONS.cloud.summary.
 const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
-  throw new Error('[pricing-page] EDITIONS.cloud.summary no longer says the first video is free up to 60 minutes')
+  throw new Error('[pricing-page] EDITIONS.cloud.summary no longer says the first video is free up to 30 minutes')
 }
 // cloud/config.py TOPUP_LOOKUP_KEYS (topup_60, topup_200), priced in Stripe.
 const TOPUPS = [
