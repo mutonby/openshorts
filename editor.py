@@ -374,6 +374,11 @@ class VideoEditor:
         s = str(filter_string or "")
         if not s.strip() or any(c in s for c in "@\\[];\n\r\x00"):
             return True
+        # An option written "/name=path" takes its value from that file
+        # (ffmpeg 6.1 and later), whatever the filter: "eq=/contrast=/etc/x".
+        # No expression the builder writes starts an option with a slash.
+        if re.search(r"(?:^|[=:,])\s*'?\s*/", s):
+            return True
         for part in cls._split_filter_chain(s):
             name = part.strip().split("=", 1)[0].strip()
             if name not in cls._ALLOWED_FILTERS:

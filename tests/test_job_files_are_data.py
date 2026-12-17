@@ -52,7 +52,10 @@ def test_every_filter_the_edit_builder_emits_is_allowed():
     "deshake=-1:-1:-1:-1:16:16:0:8:125:0:/path", "ssim@x=/path", "lut3d@x=/path",
     "nnedi=weights=/path", "sendcmd@x=c='0 eq contrast 2'", "eq@a=contrast=1",
     "anullsrc,ladspa@x=/app/output/j/x.png:p,anullsink", "frei0r@x=../../..",
-    "eq=contrast=1;movie=x", "eq=contrast=1\n,movie=x", "gblur=sigma=2", ""])
+    "eq=contrast=1;movie=x", "eq=contrast=1\n,movie=x", "gblur=sigma=2", "",
+    # "/option=file": an allowed filter told to read its option from a file.
+    "eq=/contrast=/etc/hostname", "eq=contrast=1:/brightness=/app/.env",
+    "scale=1080:1920,eq= /contrast=x", "hue='/h'=/tmp/x", "eq=contrast=1,/eq=x"])
 def test_a_filter_string_that_is_not_a_plain_chain_of_our_filters_is_refused(bad):
     editor = pytest.importorskip("editor")
     assert editor.VideoEditor._touches_files(bad)

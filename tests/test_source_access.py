@@ -19,7 +19,7 @@ import pytest
 
 app_module = pytest.importorskip("app")
 
-JOB_ID = "source-access-test-job"
+JOB_ID = "5a0c7e55-0000-4000-8000-00000000a11e"  # job ids are uuid4: /api/source refuses anything else
 
 
 def _get(path):

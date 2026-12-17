@@ -112,6 +112,15 @@ CHILD_ENV_DENYLIST = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
     "OPENPANEL_CLIENT_SECRET", "ELEVENLABS_API_KEY",
     "REMOTE_WORKER_TOKEN",
+    # The support-ops keys write plans and credits; the rest sign in, sign
+    # webhooks, name private storage or read the archived logs. None is of any
+    # use to a process that cuts video (tests/test_audit_hardening.py checks
+    # that every secret cloud/ reads is listed here).
+    "SUPPORT_OPS_READ_KEY", "SUPPORT_OPS_WRITE_KEY",
+    "REVIEW_LOGIN_PASSWORD",
+    "LOG_ARCHIVE_ACCESS_KEY_ID", "LOG_ARCHIVE_SECRET_ACCESS_KEY",
+    "R2_PRIVATE_SECRET",
+    "TWITCH_EVENTSUB_SECRET",
 })
 
 
@@ -1771,8 +1780,8 @@ async def _render_clean_twin(user_id, proj, clean_filename):
     try:
         if not clean_twin.available(job_dir, clean_filename):
             recipe = os.path.basename(clean_twin.recipe_paths(job_dir, clean_filename)[0])
-            key = cloud_storage.job_key(user_id, job_id, recipe)
-            if await asyncio.to_thread(cloud_storage.object_size, key) is None:
+            if await asyncio.to_thread(
+                    cloud_storage.find_job_file, user_id, job_id, recipe) is None:
                 return False
             await _restore_job_files(job_id, proj, str(user_id))
         async with _clean_twin_sem:
@@ -4230,8 +4239,10 @@ async def _track_job_outcome(job, ok, err):
 # --- Job completion webhooks --------------------------------------------------
 # Agents and pipelines (n8n, cron, MCP clients) need push, not poll: a caller
 # passes webhook_url on /api/process and gets one POST when the job reaches a
-# terminal state. The URL goes through assert_public_url both at submit and at
-# delivery time — the second check is what defeats DNS rebinding between them.
+# terminal state. The URL goes through assert_public_url at submit and again
+# at delivery, and the delivery itself connects inside ssrf_guard: a second
+# check alone does not stop a name that changes its answer between the check
+# and the connect (_post_webhook).
 WEBHOOK_TIMEOUT = 10.0
 WEBHOOK_RETRY_DELAYS = (0, 10, 60)  # seconds before each attempt
 
@@ -4276,6 +4287,31 @@ async def _webhook_clip_entries(job_id, job):
     return entries
 
 
+def _url_for_log(url) -> str:
+    """Scheme, host and path of a caller's URL: its query string is often a
+    token of theirs, and the log is archived."""
+    try:
+        return str(url).split("?", 1)[0].split("#", 1)[0]
+    except Exception:
+        return "<url>"
+
+
+def _post_webhook(url, body: bytes, headers) -> int:
+    """One delivery attempt, blocking (run it in a thread). The check and the
+    connection are one resolution: the URL is checked again (the submit-time
+    answer is stale by now) and the request runs inside ssrf_guard, so a name
+    that answers public to the check and private to the connect, with a TTL
+    of zero, does not resolve. Checking first and then letting the HTTP
+    client resolve on its own left that gap open."""
+    import ssrf_guard
+    from security_utils import assert_public_url
+    assert_public_url(url)
+    with ssrf_guard.guarded():
+        with httpx.Client(timeout=WEBHOOK_TIMEOUT, follow_redirects=False,
+                          trust_env=False) as client:
+            return client.post(url, content=body, headers=headers).status_code
+
+
 async def _deliver_webhook(url, body: bytes, secret):
     headers = {"Content-Type": "application/json", "User-Agent": "OpenShorts-Webhook/1.0"}
     if secret:
@@ -4286,21 +4322,17 @@ async def _deliver_webhook(url, body: bytes, secret):
         if delay:
             await asyncio.sleep(delay)
         try:
-            # Re-resolve on every attempt: the submit-time check is stale by now.
-            await loop.run_in_executor(None, assert_public_url, url)
-            async with httpx.AsyncClient(timeout=WEBHOOK_TIMEOUT,
-                                         follow_redirects=False) as client:
-                resp = await client.post(url, content=body, headers=headers)
-            if resp.status_code < 300:
-                print(f"🪝 Webhook delivered to {url} (attempt {attempt})")
+            status = await loop.run_in_executor(None, _post_webhook, url, body, headers)
+            if status < 300:
+                print(f"🪝 Webhook delivered to {_url_for_log(url)} (attempt {attempt})")
                 return
-            print(f"⚠️ Webhook attempt {attempt} to {url}: HTTP {resp.status_code}")
+            print(f"⚠️ Webhook attempt {attempt} to {_url_for_log(url)}: HTTP {status}")
         except UnsafeURLError as e:
             print(f"🛑 Webhook URL no longer safe, dropping: {e}")
             return
         except Exception as e:
-            print(f"⚠️ Webhook attempt {attempt} to {url} failed: {e}")
-    print(f"❌ Webhook to {url} gave up after {len(WEBHOOK_RETRY_DELAYS)} attempts.")
+            print(f"⚠️ Webhook attempt {attempt} to {_url_for_log(url)} failed: {e}")
+    print(f"❌ Webhook to {_url_for_log(url)} gave up after {len(WEBHOOK_RETRY_DELAYS)} attempts.")
 
 
 async def _notify_job_webhook(job_id):
@@ -4779,6 +4811,11 @@ if BILLING_ENABLED:
     app.add_middleware(cloud.support_ops.CorsGuard)
 app.add_middleware(robots_headers.NoindexDocs)
 
+import security_headers
+app.add_middleware(
+    security_headers.SecurityHeaders,
+    hsts=os.environ.get("PUBLIC_API_URL", "").strip().lower().startswith("https://"))
+
 # --- Who may read /videos and /thumbnails ------------------------------------
 # A job id used to be the whole lock on a job's clips and on the untouched
 # source sitting next to them. In cloud mode a request now needs one of:
@@ -4844,9 +4881,13 @@ async def _assert_disk_job_owner(request, job_id: str) -> None:
     resolve the owner from ``.owner`` / the Project row, like /videos does."""
     if not BILLING_ENABLED:
         return
-    owner = await _media_owner("videos", job_id)
+    # Fails closed: every cloud job has an owner (there is no anonymous or
+    # BYOK processing there), so "nobody we know" means a name that is not a
+    # job (uploads/pending_* answered to the id "pending") or files left behind
+    # by a deleted project. Neither is anyone's to read.
+    owner = await _media_owner("videos", job_id) if _is_uuid_id(job_id) else None
     if owner is None:
-        return
+        raise HTTPException(status_code=404, detail="Not found")
     user = await _user_from_request(request)
     if user is None or str(user.id) != owner:
         raise HTTPException(status_code=404, detail="Not found")
@@ -5870,7 +5911,7 @@ async def _worker_body(request: Request) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-@app.post("/internal/worker/claim")
+@app.post("/internal/worker/claim", include_in_schema=False)
 async def worker_claim(request: Request):
     _worker_auth(request)
     body = await _worker_body(request)
@@ -5884,7 +5925,7 @@ async def worker_claim(request: Request):
     return {"job_id": claimed[0], "claim": claimed[1]}
 
 
-@app.get("/internal/worker/jobs/{job_id}")
+@app.get("/internal/worker/jobs/{job_id}", include_in_schema=False)
 async def worker_job(job_id: str, request: Request):
     job_dir, data = _worker_job(request, job_id)
     remote_worker.touch_seen(job_dir)
@@ -5900,7 +5941,7 @@ async def worker_job(job_id: str, request: Request):
     return info
 
 
-@app.get("/internal/worker/jobs/{job_id}/transcript")
+@app.get("/internal/worker/jobs/{job_id}/transcript", include_in_schema=False)
 async def worker_transcript(job_id: str, request: Request):
     """The transcript this host prepared for the job (``main.py
     --prepare-only``), as data: the worker reuses it instead of transcribing
@@ -5915,7 +5956,7 @@ async def worker_transcript(job_id: str, request: Request):
     return Response(content=body, media_type="application/json")
 
 
-@app.get("/internal/worker/jobs/{job_id}/scenes")
+@app.get("/internal/worker/jobs/{job_id}/scenes", include_in_schema=False)
 async def worker_scenes(job_id: str, request: Request):
     """The scene probabilities this host's card prepared for the job's source
     (``main.prepare_scenes``), as data: the worker maps them onto its clips
@@ -5930,7 +5971,7 @@ async def worker_scenes(job_id: str, request: Request):
     return Response(content=body, media_type="application/json")
 
 
-@app.get("/internal/worker/jobs/{job_id}/source")
+@app.get("/internal/worker/jobs/{job_id}/source", include_in_schema=False)
 async def worker_source(job_id: str, request: Request):
     job_dir, data = _worker_job(request, job_id)
     source = data.get("source") if data.get("state") == remote_worker.READY else None
@@ -5977,7 +6018,7 @@ async def _fetch_windows_for_worker(job_id, job_dir):
     _set_window_fetch_state(job_dir, "ready" if ok else "failed")
 
 
-@app.post("/internal/worker/jobs/{job_id}/windows")
+@app.post("/internal/worker/jobs/{job_id}/windows", include_in_schema=False)
 async def worker_windows_ask(job_id: str, request: Request):
     """A worker's light job asks for the full-quality windows around its
     clips (numbers only). Fetched once, here, through this host's routes."""
@@ -5999,7 +6040,7 @@ async def worker_windows_ask(job_id: str, request: Request):
     return {"state": "running"}
 
 
-@app.get("/internal/worker/jobs/{job_id}/windows")
+@app.get("/internal/worker/jobs/{job_id}/windows", include_in_schema=False)
 async def worker_windows_state(job_id: str, request: Request):
     job_dir, data = _worker_job(request, job_id)
     remote_worker.touch_seen(job_dir)
@@ -6019,7 +6060,7 @@ async def worker_windows_state(job_id: str, request: Request):
     return {"state": "ready", "source": plan["source"], "windows": out}
 
 
-@app.get("/internal/worker/jobs/{job_id}/windows/{name}")
+@app.get("/internal/worker/jobs/{job_id}/windows/{name}", include_in_schema=False)
 async def worker_window_file(job_id: str, name: str, request: Request):
     job_dir, data = _worker_job(request, job_id)
     plan = light_source.read_plan(job_dir) if data.get("state") == remote_worker.READY else None
@@ -6074,7 +6115,7 @@ def _source_chunks(path, job_dir):
     remote_worker.touch_seen(job_dir)
 
 
-@app.post("/internal/worker/jobs/{job_id}/log")
+@app.post("/internal/worker/jobs/{job_id}/log", include_in_schema=False)
 async def worker_log(job_id: str, request: Request):
     job_dir, _data = _worker_job(request, job_id)
     lines = (await _worker_body(request)).get("lines")
@@ -6083,7 +6124,7 @@ async def worker_log(job_id: str, request: Request):
     return {"ok": True}
 
 
-@app.put("/internal/worker/jobs/{job_id}/file")
+@app.put("/internal/worker/jobs/{job_id}/file", include_in_schema=False)
 async def worker_file(job_id: str, request: Request):
     """One chunk of an output file (``name``), appended at ``offset``.
     ``size`` on the last chunk: the file is complete and moves into the job
@@ -6134,7 +6175,7 @@ async def worker_file(job_id: str, request: Request):
     return {"ok": True, "received": offset + written}
 
 
-@app.post("/internal/worker/jobs/{job_id}/done")
+@app.post("/internal/worker/jobs/{job_id}/done", include_in_schema=False)
 async def worker_done(job_id: str, request: Request):
     job_dir, data = _worker_job(request, job_id)
     ready = data.get("state") == remote_worker.READY
@@ -6267,7 +6308,12 @@ def _clamp_upload_name(name: str, max_bytes: int = MAX_UPLOAD_NAME_BYTES) -> str
     """Shorten a client-supplied file name so "<id>_<name>" fits the 255-byte
     limit most filesystems put on a name. The limit is in BYTES, not characters,
     and emoji or math-alphabet letters take 4 each. The extension is kept and
-    the cut never lands inside a multi-byte character."""
+    the cut never lands inside a multi-byte character.
+
+    Apostrophes and control characters are dropped on the way: the name
+    becomes the clip's name, which ends up inside quoted ffmpeg filter
+    arguments that cannot carry an apostrophe."""
+    name = "".join(ch for ch in name if ch != "'" and ch >= " " and ch != "\x7f") or "upload"
     if len(name.encode("utf-8")) <= max_bytes:
         return name
     stem, ext = os.path.splitext(name)
@@ -7269,9 +7315,13 @@ def _locate_source(job_id: str):
     the job dir (--keep-original) under the name recorded as ``source_video``
     in metadata.json. Either way it ages out with the normal retention caps.
     """
+    if not _is_uuid_id(job_id):
+        # uploads/ also holds pending_<slot>_* and thumb_<session>_*: a name
+        # that is not a job id must never be turned into a prefix of them.
+        return None
     matches = [
         f for f in glob.glob(os.path.join(UPLOAD_DIR, f"{glob.escape(job_id)}_*"))
-        if not os.path.basename(f).startswith("thumb_")
+        if os.path.isfile(f)
     ]
     if matches:
         return matches[0]
@@ -7419,6 +7469,10 @@ async def get_source_video(job_id: str, request: Request,
     a bearer token on the request. Self-host and ownerless BYOK jobs are
     unchanged: there is no owner to check and no secret to sign with.
     """
+    if not _is_uuid_id(job_id):
+        # The id becomes a glob over uploads/: "pending" matched every upload
+        # slot still waiting for its /api/process.
+        raise HTTPException(status_code=404, detail="Source not found")
     signed = (
         BILLING_ENABLED and sig
         and exp > time.time()
@@ -7543,7 +7597,9 @@ async def download_all_clips(job_id: str, request: Request):
 _restore_locks: Dict[str, asyncio.Lock] = {}
 # Job ids are uuid4 strings; anything else under /videos is not a job dir
 # (thumbnails, stray probes) and must not reach the database.
-_JOB_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+# \Z, not $: "$" also matches before a trailing newline, and these ids become
+# directory names and glob patterns.
+_JOB_ID_RE = re.compile(r'\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 
 
 @app.post("/api/projects/{job_id}/restore")
@@ -7607,6 +7663,9 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
             # (_locate_or_fetch_source) and the preview plays it from R2.
             if _source_archive is not None:
                 keys = [k for k in keys if not _source_archive.is_source_key(k)]
+            # One download per name: a file written before the private folder
+            # existed may still sit at the top of the job next to its new copy.
+            keys = cloud_storage.newest_layout_first(keys)
             if not keys:
                 raise HTTPException(status_code=502,
                                     detail="Project files are no longer available")
@@ -7792,7 +7851,7 @@ async def edit_clip(
             input_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
         
         if not os.path.exists(input_path):
-             raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
+             raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
 
         # Edit the clip WITHOUT its burned captions, then put them back on top —
         # otherwise the captions are baked into the edit and the next subtitle
@@ -9057,6 +9116,13 @@ async def _check_render_body(request, body):
         if record is None:
             raise HTTPException(status_code=404, detail="Job not found")
         await _assert_job_owner(request, record)
+        # Only a file /videos would serve to this caller: the render reads the
+        # disk directly, so on a free job the clean twin would come back out
+        # as an unmarked remotion_ file.
+        from urllib.parse import unquote
+        name = unquote(video_url.rsplit("/", 1)[-1])
+        if "/" in name or "\\" in name or not _media_guard(f"{job_id}/{name}"):
+            raise HTTPException(status_code=400, detail="videoUrl must be a file of this job")
 
 
 @app.post("/api/render")
@@ -9145,7 +9211,7 @@ async def generate_effects_config(
             input_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
 
         if not os.path.exists(input_path):
-            raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
+            raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
 
         def run_effects_generation():
             editor = VideoEditor(api_key=final_api_key)
@@ -9317,7 +9383,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     if not os.path.exists(input_path):
         # Try looking for edited version if url implied it?
         # Just fail if not found.
-        raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
+        raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
 
     # Define outputs
     generation_id = int(time.time())
@@ -9570,7 +9636,7 @@ async def add_hook(req: HookRequest, request: Request):
          
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
-        raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
+        raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
 
     if not req.remove and not (req.text or "").strip():
         raise HTTPException(status_code=400, detail="Hook text is required")
@@ -9741,7 +9807,7 @@ async def translate_clip(
 
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
-        raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
+        raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
 
     # Output video with language suffix.
     # Safety: target_language is now validated against the SUPPORTED_LANGUAGES
@@ -9902,6 +9968,10 @@ async def _claim_free_post(request, job_id):
         return None, None
     user = await _user_from_request(request)
     if user is None or getattr(user, "plan", None) != "free":
+        return None, None
+    if getattr(user, "watermark_free", False):
+        # plan="free" with bought minutes left (an account that is also
+        # eligible for the free plan): bought minutes count as paid.
         return None, None
     allowance = _cloud_config.FREE_SOCIAL_POSTS
     lock = _free_post_locks.setdefault(str(user.id), asyncio.Lock())

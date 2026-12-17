@@ -54,6 +54,19 @@ and "upgrade to remove the watermark" would be false for clips already made.
   second one). While it exists the clean deliverables of that job are refused,
   so the twin cannot be fetched by stripping the prefix off a URL. The editor's
   `temp_*` scratch files and the caption sidecars stay servable.
+- **In storage** (`cloud/storage.job_key`): the bucket is served on a public
+  domain, so a key is a link. Only the served `wm_` copy sits at
+  `users/<uid>/<job>/<name>`; every other file of a job (the clean twin, the
+  raw cut, the transcript and metadata, recipes) goes one folder down, in
+  `p-<40 hex>`: an HMAC of the job id with `R2_PRIVATE_SECRET` (the JWT secret
+  when unset), so knowing a `wm_` link gives no path to the rest. Readers find
+  a file in either place (`find_job_file`, `newest_layout_first`), so objects
+  archived before the change keep working until their purge; deletes cover
+  both (`job_file_keys`).
+- **The dashboard cannot un-mark**: `PUT /api/projects/{id}/state` ignores a
+  `server_file` that would point a marked clip at a file without the mark
+  (`videos._drops_the_mark`), and `/api/render` takes its `videoUrl` only
+  from files `/videos` would serve for that job (`_check_render_body`).
 - **Notice**: `WatermarkModal` shows once per job when the clips land on a free
   account (`source=results`, 2.5 s after the grid) and, if skipped, before the
   first download; tracked as `WatermarkNoticeSeen` / `WatermarkNoticeUpgrade`

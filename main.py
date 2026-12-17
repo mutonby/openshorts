@@ -805,7 +805,9 @@ def sanitize_filename(filename):
     # every clip with a Spanish title. Normalising here fixes the whole chain at
     # its source, and is a no-op for the ASCII names that already worked.
     filename = unicodedata.normalize('NFC', filename)
-    filename = re.sub(r'[<>:"/\\|?*#]', '', filename)
+    # The apostrophe too: the name ends up inside quoted ffmpeg filter
+    # arguments, where nothing can escape it (ffmpeg_utils.escape_filter_value).
+    filename = re.sub(r'[<>:"/\\|?*#\']', '', filename)
     filename = filename.replace(' ', '_')
     return truncate_bytes(filename, MAX_TITLE_BYTES)
 
@@ -3874,7 +3876,9 @@ if __name__ == '__main__':
             print(f"🪶 Light copy downloaded: full quality comes later, only around the clips.")
     else:
         input_video = args.input
-        video_title = os.path.splitext(os.path.basename(input_video))[0]
+        # An upload keeps its file name, minus the one character no ffmpeg
+        # filter argument can carry (ffmpeg_utils.escape_filter_value).
+        video_title = os.path.splitext(os.path.basename(input_video))[0].replace("'", "")
         # A remote worker's light job: the source sent is the light copy and
         # the API host fetches the windows this run asks for.
         if os.environ.get("LIGHT_SOURCE", "").strip() == "1" and not args.skip_analysis:

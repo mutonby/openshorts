@@ -297,6 +297,15 @@ class Settings:
         return os.environ.get("JWT_SECRET", "")
 
     @property
+    def r2_private_secret(self) -> str:
+        """Names the per-job folder of the files a free account must not be
+        able to fetch from the public bucket (cloud/storage.private_segment).
+        Defaults to JWT_SECRET; set R2_PRIVATE_SECRET to the old value before
+        rotating that one, or the files already stored are looked for under a
+        new name."""
+        return os.environ.get("R2_PRIVATE_SECRET", "") or self.jwt_secret
+
+    @property
     def frontend_url(self) -> str:
         return os.environ.get("FRONTEND_URL", "https://openshorts.app").rstrip("/")
 

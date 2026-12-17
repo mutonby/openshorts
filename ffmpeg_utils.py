@@ -390,8 +390,17 @@ def escape_filter_value(value):
     The only reliable answer is to keep apostrophes OUT of any path that is
     interpolated into a filter. Callers generate their own filenames, so they
     control this: use a neutral name, never one derived from a video title.
+
+    So an apostrophe is refused here, not escaped. Inside quotes ``\'`` does
+    not escape anything: the quote ends there, and what follows is read as
+    more filter options. A file named after an upload could add options of
+    its own that way (a second ``filename=``, a ``drawtext`` reading a file
+    of this host), with the ``:`` and ``/`` this very function hands back.
     """
-    return value.replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+    value = str(value)
+    if "'" in value:
+        raise ValueError("a path with an apostrophe cannot go into a filter graph")
+    return value.replace('\\', '/').replace(':', '\\:')
 
 
 # An mp4 that ffmpeg abandoned before writing the moov atom is a few dozen

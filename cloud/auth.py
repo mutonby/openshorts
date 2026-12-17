@@ -529,6 +529,31 @@ async def login_method(payload: LoginMethodRequest):
     return {"password": review_login_enabled() and _is_review_email(email)}
 
 
+# The one password in the product, so the one place a guess can be repeated.
+# Wrong attempts are counted per process (each API process keeps its own
+# count, so the real ceilings are these times the process count): a few per
+# address, and a ceiling for all addresses together that a distributed guess
+# runs into. While either is reached every attempt is refused, the right
+# password included, or the count would stop nobody.
+REVIEW_LOGIN_WINDOW_SECONDS = 15 * 60
+REVIEW_LOGIN_MAX_PER_ADDRESS = 5
+REVIEW_LOGIN_MAX_TOTAL = 60
+_review_failures: list = []     # (monotonic time, address)
+
+
+def _review_login_blocked(address, now=None) -> bool:
+    now = time.monotonic() if now is None else now
+    cutoff = now - REVIEW_LOGIN_WINDOW_SECONDS
+    _review_failures[:] = [f for f in _review_failures if f[0] > cutoff]
+    if len(_review_failures) >= REVIEW_LOGIN_MAX_TOTAL:
+        return True
+    return sum(1 for _t, a in _review_failures if a == address) >= REVIEW_LOGIN_MAX_PER_ADDRESS
+
+
+def _review_login_failed(address, now=None) -> None:
+    _review_failures.append((time.monotonic() if now is None else now, address))
+
+
 @router.post("/api/auth/review-login")
 async def review_login(payload: ReviewLoginRequest, request: Request = None):
     """Password sign-in for the single account named by REVIEW_LOGIN_EMAIL.
@@ -537,10 +562,15 @@ async def review_login(payload: ReviewLoginRequest, request: Request = None):
     cannot open a magic link sent to our test inbox. Only that existing account
     can sign in this way, and only while both env vars are set."""
     email = email_policy.normalize_email(payload.email)
+    address = request.client.host if request is not None and request.client else None
+    if review_login_enabled() and _review_login_blocked(address):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     ok = (review_login_enabled()
           and _is_review_email(email)
           and hmac.compare_digest(payload.password.encode(), settings.review_login_password.encode()))
     if not ok:
+        if review_login_enabled():
+            _review_login_failed(address)
         raise HTTPException(status_code=401, detail="Wrong email or password.")
     async with database.session() as session:
         async with session.begin():

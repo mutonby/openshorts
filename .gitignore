@@ -26,6 +26,16 @@ output/
 
 # Secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*cookies*.txt
+secrets/
+
+# Local drafts and notes
+PROMO_DRAFTS_*.md
 
 # Generated metadata
 *_metadata.json

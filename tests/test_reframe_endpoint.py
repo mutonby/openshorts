@@ -16,7 +16,7 @@ import pytest
 app_module = pytest.importorskip("app")
 import recut  # noqa: E402
 
-JOB_ID = "reframe-endpoint-test-job"
+JOB_ID = "4e0f7a52-1b6c-4d3e-9a8f-5c2d7e9b1a34"
 
 TRANSCRIPT = {
     "language": "en",

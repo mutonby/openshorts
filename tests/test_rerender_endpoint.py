@@ -18,7 +18,7 @@ import pytest
 app_module = pytest.importorskip("app")
 import recut  # noqa: E402
 
-JOB_ID = "recut-endpoint-test-job"
+JOB_ID = "4ec07e55-0000-4000-8000-00000000c0de"  # job ids are uuid4: the source lookup refuses anything else
 
 TRANSCRIPT = {
     "language": "en",

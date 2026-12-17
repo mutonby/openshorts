@@ -502,6 +502,13 @@ class TestFreePostsArePaid:
         with pytest.raises(HTTPException):
             asyncio.run(app_module._claim_free_post(_req(), "j"))
 
+    def test_bought_minutes_are_a_paid_plan_here_too(self, cloud_user, ledger):
+        cloud_user.plan = "free"
+        cloud_user.watermark_free = True       # top-up minutes left
+        for _ in range(6):
+            assert asyncio.run(app_module._claim_free_post(_req(), "j")) == (None, None)
+        assert ledger.rows == {}
+
     def test_paid_plans_and_self_host_are_not_counted(self, cloud_user, ledger, monkeypatch):
         cloud_user.plan = "creator"
         assert asyncio.run(app_module._claim_free_post(_req(), "j")) == (None, None)

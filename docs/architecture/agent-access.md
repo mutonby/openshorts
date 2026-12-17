@@ -122,6 +122,10 @@ stuck in a loop. Agent upload slots (`POST /api/uploads`) are capped at
 `POST /api/process` takes `webhook_url` + optional `webhook_secret`
 (HMAC-SHA256, `X-OpenShorts-Signature`). Validated with
 `security_utils.assert_public_url` at submit AND at delivery (DNS rebinding).
+The delivery itself (`app._post_webhook`) runs inside `ssrf_guard.guarded()`,
+which checks the address the socket connects to: the check before it and the
+connection are two DNS lookups. No redirect is followed, no proxy from the
+environment is used, and the log keeps the URL without its query string.
 Fired once per job from `run_job_wrapper` after the R2 archive so the payload can
 carry durable download links; survives redeploys via the resume manifest.
 `PUBLIC_API_URL` sets the absolute-URL base when behind a proxy.

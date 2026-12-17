@@ -205,3 +205,34 @@ class TestDiskOwnerFallback:
         assert _call("get", f"/api/source/{job_id}", headers=_auth(ATTACKER)).status_code == 404
         assert _call("get", f"/api/source/{job_id}").status_code == 404
         assert _call("get", f"/api/source/{job_id}", headers=_auth(OWNER)).status_code == 200
+
+    def test_source_never_serves_a_pending_upload(self, cloud, monkeypatch):
+        # uploads/ also holds pending_<slot>_<name>: the id "pending" used to be
+        # turned into the glob uploads/pending_*, with no owner to check.
+        slot = uuid.uuid4().hex
+        with open(os.path.join(app_module.UPLOAD_DIR, f"pending_{slot}_private.mp4"), "wb") as f:
+            f.write(b"someone else's upload")
+        with open(os.path.join(app_module.UPLOAD_DIR, "thumb_session_video.mp4"), "wb") as f:
+            f.write(b"thumbnail studio source")
+        monkeypatch.setattr(app_module, "_job_record", lambda jid: None)
+        for job_id in ("pending", "thumb", f"pending_{slot}", "pending%0A", "*", "x"):
+            for headers in ({}, _auth(ATTACKER)):
+                resp = _call("get", f"/api/source/{job_id}", headers=headers)
+                assert resp.status_code == 404, (job_id, resp.status_code)
+        assert app_module._locate_source("pending") is None
+        assert app_module._locate_source("thumb") is None
+
+    def test_source_of_a_job_nobody_owns_is_refused(self, cloud, monkeypatch):
+        # A cloud job always has an owner: files with none (a deleted project's
+        # leftovers) are nobody's to read, signed in or not.
+        job_id = str(uuid.uuid4())
+        with open(os.path.join(app_module.UPLOAD_DIR, f"{job_id}_src.mp4"), "wb") as f:
+            f.write(b"src")
+        monkeypatch.setattr(app_module, "_job_record", lambda jid: None)
+        assert _call("get", f"/api/source/{job_id}").status_code == 404
+        assert _call("get", f"/api/source/{job_id}", headers=_auth(ATTACKER)).status_code == 404
+
+    def test_a_job_id_with_a_trailing_newline_is_not_a_job_id(self):
+        job_id = str(uuid.uuid4())
+        assert app_module._is_uuid_id(job_id)
+        assert not app_module._is_uuid_id(job_id + "\n")

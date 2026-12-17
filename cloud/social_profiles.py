@@ -169,6 +169,11 @@ def require_paid_plan_to_connect(user) -> None:
     plan = getattr(user, "plan", None)
     if plan not in (None, "free") or (plan is None and getattr(user, "entitled", False)):
         return
+    # An account that is also eligible for the free plan carries plan="free"
+    # even with bought minutes left: those count as paid here, as they do for
+    # the watermark.
+    if getattr(user, "watermark_free", False):
+        return
     raise HTTPException(status_code=402, detail={
         "error": CONNECT_WALL,
         "message": ("Connecting your social accounts is part of the paid plans. Pick a plan "

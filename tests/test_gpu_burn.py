@@ -17,11 +17,16 @@ def _watermark(vw, vh, video="[0:v]", logo="[1:v]", out=""):
 
 class TestParse:
     def test_reads_back_the_ass_filter_subtitles_builds(self, tmp_path):
-        ass = tmp_path / "it's: a.ass"
+        ass = tmp_path / "its: a.ass"
         vf = subtitles.subtitles_filter(str(ass))
         path, fonts = gpu_burn.parse_ass(vf)
         assert path == str(ass)
         assert fonts.endswith("fonts")
+
+    def test_a_name_with_an_apostrophe_builds_no_filter(self, tmp_path):
+        # Nothing escapes it inside the quotes: the caller names the file.
+        with pytest.raises(ValueError):
+            subtitles.subtitles_filter(str(tmp_path / "it's: a.ass"))
 
     def test_srt_with_forced_style_is_not_taken(self, tmp_path):
         assert gpu_burn.parse_ass(subtitles.subtitles_filter(str(tmp_path / "a.srt"))) is None
