@@ -339,6 +339,8 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         if verdict == email_policy.MX_NONE:
             raise HTTPException(status_code=400, detail=(
                 "That email domain can't receive mail. Please double-check the address."))
+        if await _domain_signups_full(email):
+            raise HTTPException(status_code=400, detail=disposable_msg)
     else:
         # The account keeps signing in, but eligibility for the free minutes
         # is re-checked: a temp-mail front whose MX joined disposable_mx.txt
@@ -349,6 +351,30 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
     link = f"{settings.frontend_url}/#/auth/verify?ml={raw_token}"
     await send_magic_link_email(email, link)
     return {"ok": True}
+
+
+async def _domain_signups_full(email: str, now=None) -> bool:
+    """True when this address's domain already brought
+    ``email_policy.DOMAIN_SIGNUPS_PER_WEEK`` email accounts in the last 7 days
+    (email_policy explains the rule). Fails open: a count that cannot be made
+    never refuses a sign-up."""
+    if not email_policy.signup_velocity_applies(email):
+        return False
+    domain = email.rsplit("@", 1)[-1].strip().lower()
+    pattern = "%@" + domain.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    since = (now or _now()) - timedelta(days=7)
+    try:
+        async with database.session() as session:
+            count = (await session.execute(
+                select(func.count(User.id)).where(
+                    User.google_sub.is_(None),
+                    User.created_at >= since,
+                    User.email.like(pattern, escape="\\"))
+            )).scalar_one()
+    except Exception as e:
+        print(f"⚠️ sign-up domain count failed: {e}")
+        return False
+    return count >= email_policy.DOMAIN_SIGNUPS_PER_WEEK
 
 
 async def _deny_free_if_disposable_mx(email: str):

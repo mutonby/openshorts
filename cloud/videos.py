@@ -5,6 +5,7 @@ import asyncio
 import glob
 import os
 import re
+import uuid
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
@@ -723,6 +724,10 @@ async def warn_free_expiring():
             user = await s.get(User, user_id)
         if not user or not user.email or getattr(user, "marketing_opt_out", False):
             continue
+        # Their clips expire like anyone's, but a temp-mail inbox only bounces.
+        from .email_policy import is_disposable
+        if is_disposable(user.email):
+            continue
         # Record the warning BEFORE sending. A duplicate email is the failure we
         # are fixing; a warning row for a mail that then failed to send only
         # costs that user one notice, which is the cheaper way to be wrong.
@@ -741,6 +746,87 @@ async def warn_free_expiring():
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")
 
 
+ORPHAN_SWEEP_EVERY_SECONDS = 24 * 3600
+_last_orphan_sweep = 0.0
+
+
+def _job_prefixes(cutoff):
+    """``{(user_id, job_id): newest}`` for every job folder in the bucket whose
+    newest object is older than ``cutoff``."""
+    newest = {}
+    for key, modified, _size in storage.iter_objects("users/"):
+        parts = key.split("/")
+        if len(parts) < 4 or not parts[1] or not parts[2]:
+            continue
+        k = (parts[1], parts[2])
+        if modified is not None and (k not in newest or modified > newest[k]):
+            newest[k] = modified
+    return {k: m for k, m in newest.items() if m < cutoff}
+
+
+async def purge_orphan_jobs(now=None, force=False) -> int:
+    """Delete job folders in the bucket that no row points at any more.
+
+    The free sweep works from ``user_videos`` and ``projects``: a job archived
+    without a project row, or whose rows went while its folder stayed, was
+    never deleted again, clean twins and transcript included. A folder is
+    removed only when nothing of it changed for the free retention plus the
+    plan's grace, no row names the job, and its owner is gone or is on the
+    free expiry outside a plan's grace. Paid accounts' folders are left alone.
+    Self-throttled to once a day; returns the count of folders deleted.
+    """
+    global _last_orphan_sweep
+    import time
+    from datetime import datetime, timezone
+    if not settings.r2_configured:
+        return 0
+    started = time.time()
+    if not force and started - _last_orphan_sweep < ORPHAN_SWEEP_EVERY_SECONDS:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=FREE_CLIP_RETENTION_DAYS + VIDEO_RETENTION_GRACE_DAYS)
+    try:
+        stale = await asyncio.to_thread(_job_prefixes, cutoff)
+        if not stale:
+            _last_orphan_sweep = started
+            return 0
+        async with database.session() as s:
+            named = set()
+            for model in (Project, UserVideo):
+                rows = await s.execute(select(model.user_id, model.job_id))
+                named.update((str(u), str(j)) for u, j in rows.all())
+            users = {str(u) for u in (await s.execute(select(User.id))).scalars()}
+        orphans = [k for k in stale if k not in named]
+        deleted = 0
+        verdict = {}
+        for user_id, job_id in orphans:
+            try:
+                uuid.UUID(user_id)
+            except ValueError:
+                continue
+            if user_id not in verdict:
+                if user_id not in users:
+                    verdict[user_id] = True
+                else:
+                    uid = uuid.UUID(user_id)
+                    async with database.session() as s:
+                        verdict[user_id] = (
+                            await metering.is_free_user(s, uid)
+                            and not await metering.in_paid_grace(
+                                s, uid, VIDEO_RETENTION_GRACE_DAYS))
+            if not verdict[user_id]:
+                continue
+            await asyncio.to_thread(storage.delete_prefix, f"users/{user_id}/{job_id}/")
+            deleted += 1
+        if deleted:
+            print(f"🗑️  Orphan sweep: deleted {deleted} job folder(s) no row named.")
+        _last_orphan_sweep = started
+        return deleted
+    except Exception as e:
+        print(f"⚠️  Orphan job sweep failed: {e}")
+        return 0
+
+
 _SWEEP_INTERVAL = 6 * 3600  # every 6 hours
 
 
@@ -751,6 +837,7 @@ async def _sweeper_loop():
             await warn_free_expiring()
             await purge_expired()
             await purge_free_expired()
+            await purge_orphan_jobs()
             from .auth import purge_stale_magic_tokens
             await purge_stale_magic_tokens()
             from .account import purge_stale_deletion_records

@@ -159,8 +159,17 @@ kept `VIDEO_RETENTION_GRACE_DAYS` (7) after the plan ends, as the Terms
 (section 13), the privacy policy and the History tab say. An account that
 falls back to the free plan is skipped by `purge_free_expired` (and by the
 "deleted tomorrow" warning) while `metering.in_paid_grace` holds, then follows
-the free 7-days-per-clip expiry like any other; an account that cannot be free
-is emptied by `purge_expired` after the same grace. The end is
+the free 7-days-per-clip expiry like any other. "Free" for retention
+(`metering.is_free_user`) is any account without a live plan or a month on
+hold, whether or not it may have free minutes: an account on a disposable
+domain is not eligible for minutes and its clips still expire. Only a
+deployment with no free plan has no free libraries; there an account whose
+plan ended is emptied by `purge_expired` after the same grace. Once a day
+`purge_orphan_jobs` walks the bucket for job folders no `projects` or
+`user_videos` row names (an archive without a project row, rows deleted while
+the folder stayed): untouched for the free retention plus the grace, they go
+whole when the owner is gone or on the free expiry; a paid account's are kept.
+The end is
 `metering.plan_ended_at`: the webhook that cancelled it or marked it unpaid,
 never later than the paid period; a checkout that never charged
 (`incomplete*`) was never a plan and gets no grace. A change to this period
