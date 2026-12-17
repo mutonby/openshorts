@@ -167,7 +167,7 @@ def _keyframe_faces(path):
 
 
 def _keyframe_faces_locked(path):
-    import mediapipe as mp
+    import mediapipe_tasks
     sw, sh = 270, 480
     proc = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-skip_frame", "nokey", "-i", path, "-an",
@@ -176,8 +176,7 @@ def _keyframe_faces_locked(path):
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     samples = []
     size = sw * sh * 3
-    detector = mp.solutions.face_detection.FaceDetection(
-        model_selection=1, min_detection_confidence=0.5)
+    detector = mediapipe_tasks.create_face_detector(min_detection_confidence=0.5, lazy=False)
     try:
         while True:
             buf = proc.stdout.read(size)
@@ -334,15 +333,14 @@ def source_segments(keep, segments):
 def face_track(path, width, height):
     """Per sample (TRACK_FPS a second): None, or (faces, centre x, centre y,
     box height) in pixels of the clip."""
-    import mediapipe as mp
+    import mediapipe_tasks
     sw, sh = 270, 480
     proc = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-i", path, "-an",
          "-vf", f"fps={TRACK_FPS},scale={sw}:{sh}", "-f", "rawvideo",
          "-pix_fmt", "rgb24", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    detector = mp.solutions.face_detection.FaceDetection(
-        model_selection=1, min_detection_confidence=0.5)
+    detector = mediapipe_tasks.create_face_detector(min_detection_confidence=0.5, lazy=False)
     out = []
     size = sw * sh * 3
     try:
@@ -696,12 +694,12 @@ class Look:
 
     def __init__(self, width, height):
         import cv2
-        import mediapipe as mp
+        import mediapipe_tasks
         self.cv2 = cv2
         self.size = (width, height)
         self.lut = grade_lut()
         self.static = static_gain(width, height)
-        self.segmenter = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=0)
+        self.segmenter = mediapipe_tasks.create_selfie_segmenter(lazy=False)
         self.mask = None
         self.gain = None
         self.age = 0
