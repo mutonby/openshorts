@@ -28,7 +28,7 @@ cryptography==50.0.2
 ctranslate2==4.8.5
 cycler==0.12.1
 distro==1.9.0
-dnspython==2.7.0
+dnspython==2.9.2
 email_validator==2.2.0
 fastapi==0.136.1
 faster-whisper==1.2.1
@@ -89,7 +89,7 @@ PyJWT==2.15.1
 pyparsing==3.3.3
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
-python-multipart==0.0.27
+python-multipart==0.0.36
 PyYAML==6.0.3
 requests==2.34.2
 s3transfer==0.17.1

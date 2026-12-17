@@ -255,3 +255,55 @@ class TestLibrary:
         assert asyncio.run(videos._clean_size("u", P, "subtitled_3_t_clip_1.mp4")) == 7
         assert asyncio.run(videos._clean_size("u", P, "broken.mp4")) is None
         assert asked == ["subtitled_3_t_clip_1.mp4", "broken.mp4"]
+
+
+class TestTheClipNameNeverReachesTheFilterGraph:
+    """The recipe is named after the clip, the clip after an upload's file
+    name. A name like ``x'y:filename=other.ass,drawtext=textfile=/app/.env``
+    closed the quote of ``ass=filename='...'`` and added options of its own."""
+
+    HOSTILE = "x'y:filename=other.ass,drawtext=textfile=secret.txt:x=0,metadata=add:key=k:value='_clip_1.mp4"
+
+    def test_the_filter_is_built_from_a_name_made_here(self, tmp_path, monkeypatch):
+        import gpu_burn
+        import hooks
+        clean = f"subtitled_3_{self.HOSTILE}"
+        (tmp_path / "t_clip_1.mp4").write_bytes(b"video")
+        ass = tmp_path / "captions.ass"
+        ass.write_text(ASS)
+        clean_twin.write_recipe(str(tmp_path / clean), str(tmp_path / "t_clip_1.mp4"), str(ass))
+        seen = {}
+
+        def fake_burn(source, outputs, hook=None, ass_vf=None):
+            seen["vf"] = ass_vf
+            seen["copy_existed"] = any(n.endswith(".ass") and n.startswith(".part_")
+                                       for n in os.listdir(tmp_path))
+            with open(outputs[0][1], "wb") as f:
+                f.write(b"twin")
+            return True
+        monkeypatch.setattr(gpu_burn, "burn", fake_burn)
+        monkeypatch.setattr(hooks, "has_recipe", lambda *a, **k: False)
+
+        assert clean_twin.materialize(str(tmp_path), clean)
+        assert seen["copy_existed"]
+        for piece in ("drawtext", "textfile", "other.ass", "metadata", "x'y"):
+            assert piece not in seen["vf"], piece
+        assert seen["vf"].count("'") % 2 == 0
+        # The working copy is gone and the twin has the clip's own name.
+        assert not [n for n in os.listdir(tmp_path) if n.startswith(".part_")]
+        assert (tmp_path / clean).read_bytes() == b"twin"
+
+    def test_an_apostrophe_is_refused_by_the_escaping_itself(self):
+        from ffmpeg_utils import escape_filter_value
+        with pytest.raises(ValueError):
+            escape_filter_value("/out/x'y:filename=other.ass")
+        assert escape_filter_value("C:\\out\\subs.ass") == "C\\:/out/subs.ass"
+
+    def test_names_lose_their_apostrophes_at_the_door(self):
+        main = pytest.importorskip("main")
+        assert "'" not in main.sanitize_filename("Don't stop: the 'best' of")
+        app_module = pytest.importorskip("app")
+        assert app_module._clamp_upload_name(self.HOSTILE + ".mp4").count("'") == 0
+        assert app_module._clamp_upload_name("plain name.mp4") == "plain name.mp4"
+        assert app_module._clamp_upload_name("a\nb\x00c'.mp4") == "abc.mp4"
+        assert app_module._clamp_upload_name("'''") == "upload"

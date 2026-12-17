@@ -239,3 +239,33 @@ class TestRenderBody:
             "videoUrl": f"https://api.example.test{CLIP}?mt=abc.123.def"}}
         asyncio.run(app_module._check_render_body(None, body))
         assert body["props"]["videoUrl"] == f"https://api.example.test{CLIP}"
+
+    def test_a_free_job_cannot_render_from_its_clean_twin(self, tmp_path, monkeypatch):
+        # The render service reads the file from disk: handed the clean twin
+        # of a marked job it wrote an unmarked remotion_ file back.
+        import watermarked
+        job_dir = tmp_path / JOB
+        job_dir.mkdir()
+        watermarked.mark_job(str(job_dir))
+        monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "_job_record", lambda job_id: {"user_id": None})
+
+        async def no_check(request, record):
+            return None
+        monkeypatch.setattr(app_module, "_assert_job_owner", no_check)
+
+        def body(name):
+            return {"jobId": JOB, "props": {
+                "durationInFrames": 30, "fps": 30, "width": 1080, "height": 1920,
+                "videoUrl": f"https://api.example.test/videos/{JOB}/{name}"}}
+
+        asyncio.run(app_module._check_render_body(None, body("wm_t_clip_1.mp4")))
+        for name in ("t_clip_1.mp4", "subtitled_3_t_clip_1.mp4", "t_metadata.json",
+                     ".owner", "t%5Fclip_1.mp4"):
+            with pytest.raises(app_module.HTTPException) as e:
+                asyncio.run(app_module._check_render_body(None, body(name)))
+            assert e.value.status_code == 400, name
+        # Once the owner pays the marker goes and the twins are theirs.
+        watermarked.unmark_job(str(job_dir))
+        asyncio.run(app_module._check_render_body(None, body("t_clip_1.mp4")))

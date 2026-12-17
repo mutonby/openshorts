@@ -126,12 +126,14 @@ def register_clean_render(fn):
     _clean_render = fn
 
 
-async def _head_with_retry(clean_key: str):
-    """Fetch R2 object size with one retry on transient network/R2 errors."""
+async def _find_with_retry(user_id, job_id, name):
+    """``((key, size) or None, error)`` of a job's file in R2, with one retry
+    on transient network/R2 errors. It looks in the job's private folder and
+    then at the top of the job, where files written before 17-dec-2026 are."""
     last_err = None
     for attempt in range(2):
         try:
-            return await asyncio.to_thread(storage.object_size, clean_key), None
+            return await asyncio.to_thread(storage.find_job_file, user_id, job_id, name), None
         except Exception as e:
             last_err = e
             if attempt == 0:
@@ -139,26 +141,33 @@ async def _head_with_retry(clean_key: str):
     return None, last_err
 
 
-async def _clean_size(user_id, proj, clean):
-    """Size of ``clean`` in R2, encoding it from its recipe first if it is
-    not there (a free clip from CLEAN_LAZY); None when it cannot be had."""
-    clean_key = storage.job_key(user_id, proj.job_id, clean)
-    size, err = await _head_with_retry(clean_key)
+async def _clean_object(user_id, proj, clean):
+    """``(key, size)`` of ``clean`` in R2, encoding it from its recipe first
+    if it is not there (a free clip from CLEAN_LAZY); None when it cannot be
+    had."""
+    label = f"{proj.job_id}/{clean}"
+    found, err = await _find_with_retry(user_id, proj.job_id, clean)
     if err is not None:
-        print(f"⚠️  R2 head failed after retry for {clean_key}: {err}")
+        print(f"⚠️  R2 head failed after retry for {label}: {err}")
         return None
-    if size is None and _clean_render is not None:
+    if found is None and _clean_render is not None:
         try:
             rendered = await _clean_render(user_id, proj, clean)
         except Exception as e:
-            print(f"⚠️  Clean twin render failed for {clean_key}: {e}")
+            print(f"⚠️  Clean twin render failed for {label}: {e}")
             return None
         if rendered:
-            size, err = await _head_with_retry(clean_key)
+            found, err = await _find_with_retry(user_id, proj.job_id, clean)
             if err is not None:
-                print(f"⚠️  R2 head failed after clean render for {clean_key}: {err}")
+                print(f"⚠️  R2 head failed after clean render for {label}: {err}")
                 return None
-    return size
+    return found
+
+
+async def _clean_size(user_id, proj, clean):
+    """Size of ``clean`` in R2 (see ``_clean_object``), or None."""
+    found = await _clean_object(user_id, proj, clean)
+    return found[1] if found else None
 
 
 async def unmark_user_library(user_id, job_id=None) -> int:
@@ -192,12 +201,11 @@ async def unmark_user_library(user_id, job_id=None) -> int:
         applied = []
         skipped = []
         for index, wm_name, clean in changes:
-            size = await _clean_size(user_id, proj, clean)
-            if size is None:
+            found = await _clean_object(user_id, proj, clean)
+            if found is None:
                 skipped.append((index, clean))
                 continue
-            applied.append((index, wm_name, clean,
-                            storage.job_key(user_id, proj.job_id, clean), size))
+            applied.append((index, wm_name, clean, found[0], found[1]))
         if skipped:
             print(f"⚠️  Unmark skipped {len(skipped)} clip(s) in {proj.job_id} for {user_id}: "
                   f"clean twin unavailable ({', '.join(c for _, c in skipped)})")
@@ -437,9 +445,10 @@ async def archive_clip_edit(user_id, job_id, clip_index, output_dir, new_filenam
                     clips_state.append(entry)
                 prev = entry.get("server_file")
                 superseded = [
-                    storage.job_key(user_id, job_id, name) for name in
+                    key for name in
                     _superseded_names(prev, entry.get("original_file"), new_filename,
-                                      base_name, clip_index)]
+                                      base_name, clip_index)
+                    for key in storage.job_file_keys(user_id, job_id, name)]
                 entry["server_file"] = new_filename
                 state["clips"] = clips_state
                 proj.state = state
@@ -484,6 +493,14 @@ async def list_projects(request: Request):
     } for p in projs]}
 
 
+def _drops_the_mark(entry, new_name) -> bool:
+    """True when ``new_name`` would turn a clip that is served watermarked
+    into one that is not."""
+    marked = any(watermarked.is_marked(entry.get(k) or "")
+                 for k in ("server_file", "original_file"))
+    return marked and not watermarked.is_marked(new_name)
+
+
 @router.put("/api/projects/{job_id}/state")
 async def save_project_state(job_id: str, request: Request):
     """Persist the browser-only edit state of a project's clips.
@@ -518,7 +535,13 @@ async def save_project_state(job_id: str, request: Request):
                     by_index[idx] = entry
                 entry["active_layers"] = c.get("active_layers")
                 if c.get("server_file"):
-                    entry["server_file"] = os.path.basename(str(c["server_file"]))
+                    name = os.path.basename(str(c["server_file"]))
+                    # The browser reports which file it shows; it does not get
+                    # to say the clip lost its mark. Only unmark_user_library
+                    # moves a marked clip to its clean twin: a restore reads
+                    # this state to decide whether the job is still marked.
+                    if not _drops_the_mark(entry, name):
+                        entry["server_file"] = name
             state["clips"] = clips_state
             proj.state = state
     return {"success": True}

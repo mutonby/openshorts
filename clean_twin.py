@@ -136,9 +136,14 @@ def materialize(output_dir, clean_name):
         source_path = hook[0]
     elif not os.path.exists(source_path):
         return False
-    vf = subtitles.subtitles_filter(ass_path)
+    # The recipe is named after the clip, and the clip after an upload's file
+    # name or a video's title: text someone else chose. What goes into the
+    # filter graph is a copy under a name made here.
+    ass_work = os.path.join(output_dir, f".part_{uuid.uuid4().hex[:12]}.ass")
     tmp = os.path.join(output_dir, f".part_{uuid.uuid4().hex[:8]}_{clean_name}")
     try:
+        shutil.copyfile(ass_path, ass_work)
+        vf = subtitles.subtitles_filter(ass_work)
         if gpu_burn.burn(source_path, [("ass", tmp)], hook=hook[1:] if hook else None,
                          ass_vf=vf):
             os.replace(tmp, path)
@@ -158,5 +163,6 @@ def materialize(output_dir, clean_name):
         print(f"   🧼 Clean twin encoded: {clean_name}")
         return True
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for leftover in (tmp, ass_work):
+            if os.path.exists(leftover):
+                os.remove(leftover)

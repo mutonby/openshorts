@@ -558,10 +558,27 @@ def _route_name(proxy, proxies) -> str:
         return "proxy"
 
 
+# What a "direct file" link may turn out to be. No playlist format (hls, dash,
+# concat): those make ffprobe fetch further URLs of the file's own choosing.
+_PROBE_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,flv,"
+                  "asf,mp3,wav,aac,ogg,flac")
+
+
 def _ffprobe_url_seconds(url: str, timeout: int = 30) -> float:
+    """Duration of a direct media link, read by ffprobe over range requests.
+
+    ffprobe resolves names and follows redirects itself, out of reach of
+    ssrf_guard: a public link that redirects to an address inside the network,
+    or a playlist that lists one, made this host fetch it. So the redirects
+    are followed here first (every hop checked), ffprobe gets the final
+    address with redirects off, and only single-file containers are read.
+    """
+    import ssrf_guard
+    url = ssrf_guard.final_public_url(url, timeout=min(timeout, 10))
     out = subprocess.check_output(
         ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
          "-user_agent", "Mozilla/5.0 (OpenShorts probe)",
+         "-max_redirects", "0", "-format_whitelist", _PROBE_FORMATS,
          "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", url],
         stderr=subprocess.STDOUT, timeout=timeout + 5,

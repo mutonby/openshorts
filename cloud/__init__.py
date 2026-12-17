@@ -28,7 +28,8 @@ def setup_sync(app):
 
     # SessionMiddleware backs the OAuth state handshake.
     from starlette.middleware.sessions import SessionMiddleware
-    app.add_middleware(SessionMiddleware, secret_key=settings.jwt_secret)
+    app.add_middleware(SessionMiddleware, secret_key=settings.jwt_secret,
+                       https_only=settings.public_api_url.startswith("https://"))
 
     from . import (auth, oauth, billing, social_profiles, videos, api_keys,
                    account, mcp_oauth, marketing, autopilot, lifecycle, cancellation,  # noqa: F401

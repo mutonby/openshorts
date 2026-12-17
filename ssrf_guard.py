@@ -105,6 +105,54 @@ def guarded():
         _state.depth -= 1
 
 
+_REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def final_public_url(url: str, max_hops: int = 5, timeout: float = 10.0) -> str:
+    """Follow the redirects of ``url`` here, every hop checked and resolved
+    under the guard, and return the address that answers with something else.
+
+    For a URL about to be handed to a program that resolves and redirects on
+    its own (ffprobe): given this address and told not to follow redirects,
+    it is left with one host that was just seen to be public. Raises
+    ``UnsafeURLError`` for a hop that is not public or a chain that does not
+    end; a host that answers with an error is returned as it is, for the
+    caller's tool to report.
+    """
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urljoin
+    from security_utils import UnsafeURLError
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    # No ProxyHandler: the hop must be resolved here, not by an env proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    for _hop in range(max_hops + 1):
+        assert_public_url(url)
+        request = urllib.request.Request(url, headers={
+            "Range": "bytes=0-0", "User-Agent": "Mozilla/5.0 (OpenShorts probe)"})
+        try:
+            with guarded():
+                opener.open(request, timeout=timeout).close()
+            return url
+        except urllib.error.HTTPError as e:
+            location = e.headers.get("Location") if e.headers else None
+            if e.code in _REDIRECTS and location:
+                url = urljoin(url, location)
+                continue
+            return url
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, BlockedAddressError):
+                raise UnsafeURLError(str(e.reason)) from e
+            return url
+        except (OSError, ValueError):
+            return url
+    raise UnsafeURLError("Too many redirects")
+
+
 def assert_public_urls(info) -> None:
     """Check every URL an extracted yt-dlp ``info`` would hand to an external
     downloader (ffmpeg resolves and redirects on its own, past the hook)."""

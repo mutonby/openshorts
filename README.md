@@ -229,6 +229,11 @@ docker compose up --build
 ### 4. Open Dashboard
 Navigate to **`http://localhost:5175`**
 
+The ports are published on this machine only. Self-host has no login, so to
+reach it from another machine set `BIND_ADDRESS` in `.env` (for example
+`0.0.0.0`) and put your own access control in front (VPN, reverse proxy with
+auth).
+
 1. Go to **Settings** and enter your API keys (Gemini, fal.ai, ElevenLabs, Upload-Post)
 2. **Clip Generator**: Upload a long-form video to generate viral shorts
 3. **AI Shorts**: Describe your product or paste a URL to generate UGC marketing videos

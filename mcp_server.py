@@ -427,8 +427,14 @@ for _tool in TOOLS:
 # --------------------------------------------------------------------------- #
 def _client(request: Request) -> httpx.AsyncClient:
     headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD_HEADERS}
+    # The in-process call would otherwise arrive from 127.0.0.1: every MCP
+    # user would share one address for the per-network rules (first video,
+    # queue lane, the rights declaration's record).
+    peer = getattr(request, "client", None)
+    caller = (peer.host, peer.port or 0) if peer else ("127.0.0.1", 0)
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False),
+        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False,
+                                      client=caller),
         base_url="http://openshorts.internal",
         headers=headers,
         timeout=300.0,
