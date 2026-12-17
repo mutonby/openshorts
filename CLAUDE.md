@@ -15,6 +15,7 @@ cd dashboard && npm install
 npm run dev                      # dev server with HMR (:5173)
 npm run build                    # production build (CI runs this)
 npm run lint                     # ESLint, --max-warnings 0
+npm run smoke                    # after build: opens #/app, #/login, #/ in headless Chrome (CI runs it; CHROME=... locally)
 
 pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8000

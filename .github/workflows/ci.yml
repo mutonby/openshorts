@@ -78,3 +78,7 @@ jobs:
         run: npm run lint
       - name: Build
         run: npm run build
+      # Lint and build never run the app: open the built pages in headless
+      # Chrome and fail on a blank page or an uncaught error at start.
+      - name: Smoke test the built app
+        run: npm run smoke
