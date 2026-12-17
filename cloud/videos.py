@@ -746,6 +746,90 @@ async def warn_free_expiring():
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")
 
 
+UNMARK_RETRY_EVERY_SECONDS = 24 * 3600
+_last_unmark_retry = 0.0
+
+
+async def retry_paid_unmarks(force=False) -> int:
+    """Finish the unmark of every live plan whose library still serves ``wm_``.
+
+    The upgrade unmarks once, and a clip whose clean twin could not be had at
+    that moment (an encode that failed, storage that did not answer) kept its
+    mark for good. Once a day: ``unmark_user_library`` again for those
+    accounts, then a history row still on a ``wm_`` file while its project
+    clip already serves a clean file in storage follows the project. Returns
+    the number of history rows that no longer point at a marked file.
+    """
+    global _last_unmark_retry
+    import time
+    if not settings.r2_configured:
+        return 0
+    started = time.time()
+    if not force and started - _last_unmark_retry < UNMARK_RETRY_EVERY_SECONDS:
+        return 0
+    fixed = 0
+    try:
+        async with database.session() as s:
+            rows = (await s.execute(
+                select(UserVideo.user_id, UserVideo.r2_key)
+                .join(Subscription, Subscription.user_id == UserVideo.user_id)
+                .where(Subscription.status.in_(("active", "trialing")))
+            )).all()
+        owners = sorted({u for u, key in rows
+                         if watermarked.is_marked((key or "").rsplit("/", 1)[-1])}, key=str)
+        for user_id in owners:
+            try:
+                fixed += await unmark_user_library(user_id)
+                fixed += await _follow_project(user_id)
+            except Exception as e:
+                print(f"⚠️  Unmark retry failed for {user_id}: {e}")
+        if fixed:
+            print(f"🏷️  Unmark retry: {fixed} clip(s) of {len(owners)} paying account(s) now clean.")
+        _last_unmark_retry = started
+        return fixed
+    except Exception as e:
+        print(f"⚠️  Unmark retry sweep failed: {e}")
+        return 0
+
+
+async def _follow_project(user_id) -> int:
+    """History rows of ``user_id`` on a ``wm_`` file whose project clip serves
+    an unmarked file that storage holds: point them at that file (a partial
+    unmark that moved the project and not the row)."""
+    async with database.session() as s:
+        videos_ = [v for v in (await s.execute(
+            select(UserVideo).where(UserVideo.user_id == user_id))).scalars()
+            if watermarked.is_marked((v.r2_key or "").rsplit("/", 1)[-1])]
+        states = {p.job_id: p.state for p in (await s.execute(
+            select(Project).where(Project.user_id == user_id,
+                                  Project.job_id.in_({v.job_id for v in videos_}))
+        )).scalars()} if videos_ else {}
+    moved = []
+    for v in videos_:
+        clip = next((c for c in (states.get(v.job_id) or {}).get("clips", [])
+                     if c.get("index") == v.clip_index), None)
+        served = (clip or {}).get("server_file") or ""
+        if not served or watermarked.is_marked(served) or "/" in served:
+            continue
+        found, err = await _find_with_retry(user_id, v.job_id, served)
+        if err is not None or found is None:
+            continue
+        moved.append((v.id, v.r2_key, found[0], found[1], v.job_id))
+    if not moved:
+        return 0
+    async with database.session() as s:
+        async with s.begin():
+            for vid_id, _old, key, size, _job in moved:
+                row = await s.get(UserVideo, vid_id)
+                if row is not None:
+                    row.r2_key, row.size_bytes = key, size
+    # The marked object stays: the project may still name it (an edit's
+    # "back to the original"), and the job's folder goes with the library.
+    for job in {m[4] for m in moved}:
+        media_redirect.forget(job)
+    return len(moved)
+
+
 ORPHAN_SWEEP_EVERY_SECONDS = 24 * 3600
 _last_orphan_sweep = 0.0
 
@@ -838,6 +922,7 @@ async def _sweeper_loop():
             await purge_expired()
             await purge_free_expired()
             await purge_orphan_jobs()
+            await retry_paid_unmarks()
             from .auth import purge_stale_magic_tokens
             await purge_stale_magic_tokens()
             from .account import purge_stale_deletion_records
