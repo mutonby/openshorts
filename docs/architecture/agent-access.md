@@ -3,7 +3,10 @@
 ## Main endpoints
 
 - `POST /api/process`: submit a video for processing. Optional `source_start` /
-  `source_end` (seconds) clip and bill only that stretch.
+  `source_end` (seconds) clip and bill only that stretch. In the cloud a
+  caller that submits in a loop gets a 429 with `Retry-After`
+  (`SUBMITS_PER_CREDENTIAL` per credential and `SUBMITS_PER_ADDRESS` per
+  address in `SUBMIT_WINDOW_SECONDS`), counted before anything else runs.
 - `GET /api/status/{job_id}`: poll job status and logs.
 - `POST /api/edit`: apply AI video effects.
 - `POST /api/subtitle`: generate and apply subtitles (auto-transcribes dubbed videos).

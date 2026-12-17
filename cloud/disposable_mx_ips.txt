@@ -72,3 +72,5 @@
 51.38.251.14
 # unblock.news (tmpnator.live, psnator.com...)
 165.22.255.46
+# rotating fronts with their own mail.<domain> on one droplet (datingbomb.com, diycharm.com, daastore.com...), dec-2026
+134.199.179.253

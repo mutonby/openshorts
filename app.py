@@ -394,6 +394,47 @@ async def _ai_edit_minutes(request, job_id=""):
     return _cloud_config.EDITOR_ACTION_MINUTES
 
 
+# Submissions per caller, before anything else of /api/process runs. A client
+# retrying a refused submission in a loop costs an auth lookup each time and
+# fills the logs; real use, agents included, stays far below this, and the
+# per-plan job limit already turns away a faster batch. In-memory like the
+# probe limiter: the engine is the only process that serves the route.
+SUBMIT_WINDOW_SECONDS = 600
+SUBMITS_PER_CREDENTIAL = 60
+SUBMITS_PER_ADDRESS = 120
+_submit_times: dict = {}  # key -> [monotonic timestamps]
+
+
+def _check_submit_rate(request, now=None):
+    if not BILLING_ENABLED:
+        return
+    now = time.monotonic() if now is None else now
+    credential = (request.headers.get("Authorization", "")
+                  + "\n" + request.headers.get("X-API-Key", "")).strip()
+    keys = []
+    if credential:
+        digest = hashlib.sha256(credential.encode("utf-8", "replace")).hexdigest()[:32]
+        keys.append(("c:" + digest, SUBMITS_PER_CREDENTIAL))
+    address = request.client.host if request.client else ""
+    if address:
+        keys.append(("a:" + address, SUBMITS_PER_ADDRESS))
+    if len(_submit_times) > 50_000:
+        for k in [k for k, ts in _submit_times.items()
+                  if not ts or now - ts[-1] >= SUBMIT_WINDOW_SECONDS]:
+            _submit_times.pop(k, None)
+    for key, limit in keys:
+        times = _submit_times.setdefault(key, [])
+        times[:] = [t for t in times if now - t < SUBMIT_WINDOW_SECONDS]
+        if len(times) >= limit:
+            wait = int(SUBMIT_WINDOW_SECONDS - (now - times[0])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail="Too many submissions in the last few minutes. Do not retry in a loop.",
+                headers={"Retry-After": str(max(wait, 1))})
+    for key, _limit in keys:
+        _submit_times[key].append(now)
+
+
 def _check_probe_rate(user_id):
     now = time.monotonic()
     times = _probe_times.setdefault(str(user_id), [])
@@ -6635,6 +6676,7 @@ async def process_endpoint(
     source_start: Optional[str] = Form(None),
     source_end: Optional[str] = Form(None),
 ):
+    _check_submit_rate(request)
     api_key = await resolve_gemini(request)
     if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
         # Self-host with an OpenAI-compatible server configured needs no

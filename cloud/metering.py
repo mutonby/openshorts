@@ -749,9 +749,11 @@ async def in_paid_grace(session, user_id, days: int, now: datetime | None = None
 async def is_free_user(session, user_id) -> bool:
     """User currently on the free tier (no active/trialing sub).
 
-    Used by the retention sweeps: an account whose free minutes were withdrawn
-    (``free_plan_denied``) still keeps its library on the free 7-day expiry,
-    not forever.
+    Used by the retention sweeps only. Without a live plan a library is on the
+    free 7-day expiry whether or not the account may have free minutes: an
+    account that may not (``free_plan_denied``, an address on a disposable
+    domain, an existing account whose domain joined that list later) used to
+    read as "not free" here and kept its clips forever.
     """
     if await _active_subscription(session, user_id):
         return False
@@ -760,10 +762,9 @@ async def is_free_user(session, user_id) -> bool:
     row = await _subscription_row(session, user_id)
     if row is not None and row.status == config.ON_HOLD:
         return False
-    user = await session.get(User, user_id)
-    if user is not None and getattr(user, "free_plan_denied", None):
-        return True
-    return free_plan_eligible(user)
+    # A deployment without a free plan has no free libraries: an account
+    # without a plan there is a lapsed one (purge_expired).
+    return config.FREE_PLAN_MINUTES > 0
 
 
 async def _plan_used_this_period(session, user_id, period_end) -> Decimal:
