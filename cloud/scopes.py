@@ -38,6 +38,8 @@ _MCP_ROUTES = tuple((method, re.compile(pattern)) for method, pattern in (
     ("POST", r"/api/clip/rerender"),
     ("POST", r"/api/social/post"),
     ("POST", r"/api/agent-feedback"),
+    ("GET", r"/api/translate/languages"),
+    ("POST", r"/api/translate"),
     # Getting the results out.
     ("GET", r"/videos/.+"),
     ("GET", r"/thumbnails/.+"),
