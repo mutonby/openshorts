@@ -172,7 +172,21 @@ outright.
   account with `YT_ACCOUNT_REST_STRIKES` (3) such answers in a row rests
   `YT_ACCOUNT_REST_SECONDS` (900) while the others carry the load; with every
   account resting, the one closest to waking is used, never none. The session
-  watcher (`cloud/alerts.py`) only checks the first account.
+  watcher (`cloud/alerts.py`) probes the first account; the others are
+  reported from what the jobs saw (below).
+- **An account YouTube signed out.** When Google rotates a session, yt-dlp
+  only warns ("cookies are no longer valid") and every request with those
+  cookies goes out anonymous: the statics answer "Sign in to confirm you're
+  not a bot" and the video failed on every route while the other accounts
+  worked. yt-dlp writes the jar back to the cookie file when it closes, and
+  YouTube clears `LOGIN_INFO` from it (the same test yt-dlp's warning uses):
+  `Session.signed_out()` sees that after a request, sets the account aside for
+  every process until its cookies change (`.yt-account-signed-out-N` holds a
+  fingerprint of the cookies it was judged on, so a redeploy with a fresh
+  export brings it back), and `Session.move_on()` gives the video to an
+  account it has not tried. The probe and the download both do it. The
+  watcher alerts once per account ("YouTube account N signed out"); with
+  every account signed out, downloads run without cookies.
 - **Age-restricted videos.** YouTube opens them only to an age-verified
   account ("Sorry, this content is age-restricted ... provide more info so we
   can be sure you're an adult"; anonymous: "Sign in to confirm your age").

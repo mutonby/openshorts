@@ -475,6 +475,10 @@ _static_cookie_src = None
 # had been warning "cookies are no longer valid" in every job log. The watch
 # page carries the same signal yt-dlp reads: ytcfg "LOGGED_IN".
 _COOKIE_TARGET = "YouTube session cookies"
+# The other accounts (YOUTUBE_COOKIES_2..), judged by what the jobs saw
+# (yt_account.signed_out): the probe above carries the first one only, and on
+# 18-dec-2026 a second signed-out account went unreported.
+_ACCOUNT_TARGET = "YouTube account"
 _session_seen = {"logged_in": None}
 
 
@@ -597,6 +601,14 @@ def _watch_severity(name):
     safety net, not an outage: the first version of this alert said "jobs
     will keep failing" for that case and read as the platform being down
     (27-aug-2026, a single ReadTimeout on the paid proxy)."""
+    if name.startswith(_ACCOUNT_TARGET):
+        return "🟠", f"{name} signed out", (
+            "YouTube ended this account's session (its cookies were rotated): a "
+            "job that sent them saw LOGIN_INFO cleared. Jobs now set the account "
+            "aside and move their videos to the other accounts, so fewer accounts "
+            "carry the load until it is back. Fix: log in to YouTube in a private "
+            "window, export the cookies, close the window without logging out, "
+            "update this account's YOUTUBE_COOKIES variable and redeploy.")
     if name == _COOKIE_TARGET:
         return "🟠", "YouTube session cookies expired", (
             "YouTube no longer recognises the session in YOUTUBE_COOKIES, so every "
@@ -662,7 +674,7 @@ async def _watch_update(name, ok, detail):
     # A rotated session or a spent fair-usage cap is deterministic (the same
     # answer on every IP), so it does not get the benefit of the doubt a
     # flaky proxy gets.
-    strikes = 1 if (name == _COOKIE_TARGET or (
+    strikes = 1 if (name == _COOKIE_TARGET or name.startswith(_ACCOUNT_TARGET) or (
         name == _STATIC_TARGET and _static_capped["since"])) else _PROXY_STRIKES
     if not _watch_down.get(name):
         if _watch_strikes[name] < strikes:
@@ -724,6 +736,16 @@ async def proxy_watch_tick():
         await _watch_update(_COOKIE_TARGET, _session_seen["logged_in"],
                             'watch page ytcfg says "LOGGED_IN":false with the '
                             'configured cookies attached')
+    try:
+        import yt_account
+        texts = yt_account.accounts()
+        for i in range(1, len(texts)):
+            await _watch_update(f"{_ACCOUNT_TARGET} {i + 1}",
+                                not yt_account.signed_out(i, texts),
+                                "the cookie file a job sent came back without LOGIN_INFO "
+                                "(yt-dlp: \"cookies are no longer valid\")")
+    except Exception as e:
+        print(f"⚠️  YouTube account watch error: {type(e).__name__}")
     await _static_budget_tick()
 
 

@@ -489,6 +489,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(url, download=False)
                 if authed:
+                    session.signed_out()    # sets a signed-out account aside
                     session.ok()
                 from yt_clients import LiveStreamOnAir, live_not_ready
                 if live_not_ready(info):
@@ -518,7 +519,9 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     raise
                 last_err = e
                 route_errors.append(str(e)[:300])
-                if authed and yt_account.is_rate_limit(str(e)):
+                if authed and session.signed_out():
+                    session.move_on()   # its requests were anonymous: another account
+                elif authed and yt_account.is_rate_limit(str(e)):
                     session.limited()   # moves to another account if one is awake
                 elif authed and yt_account.is_age_gate(str(e)):
                     session.age_gated()  # an age-verified account may open it

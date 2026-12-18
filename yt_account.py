@@ -32,6 +32,11 @@ on. A video whose account is limited moves to another one that is not resting
 before it gives up. With every account resting the one closest to waking is
 used: no cookies at all is worse than a limited account.
 
+An account whose session YouTube ended (the cookies were rotated: every
+request with them is anonymous, and the static IPs get "Sign in to confirm
+you're not a bot") is set aside by every process until its cookies change
+(``signed_out``), and the video moves to another account.
+
 Fail-open everywhere: a state directory that cannot be written, a lock that
 never frees, a clock that jumped: the request goes ahead as it always did.
 """
@@ -97,6 +102,7 @@ REST_WAIT = _float_env("YT_ACCOUNT_REST_WAIT", 600)
 _COOLDOWN_FILE = ".yt-account.cooldown"
 _REST_FILE = ".yt-account-rest-{}"
 _TURN_FILE = ".yt-account.turn"
+_SIGNED_OUT_FILE = ".yt-account-signed-out-{}"
 _STRIKES_FILE = ".yt-account.strikes"
 _PACE_FILE = ".yt-account.pace"
 _SLOT_FILE = ".yt-account-{}.lock"
@@ -421,12 +427,64 @@ def _turn():
 def all_resting(count=None, now=None) -> float:
     """Seconds until the first account wakes when every one of them rests, 0
     when at least one is awake (or there is none, or a single one: it never
-    rests)."""
+    rests). An account YouTube signed out is not waited for."""
     count = len(accounts()) if count is None else count
     if count < 2:
         return 0.0
-    left = [resting(i, now) for i in range(count)]
-    return min(left) if all(x > 0 for x in left) else 0.0
+    left = [resting(i, now) for i in range(count) if not signed_out(i)]
+    return min(left) if left and all(x > 0 for x in left) else 0.0
+
+
+# --- an account YouTube signed out -------------------------------------------
+#
+# 18-dec-2026: the sessions of two accounts were rotated. yt-dlp only
+# warned ("The provided YouTube account cookies are no longer valid"), every
+# request with them ran anonymously, and the videos that drew them failed on
+# every route with "Sign in to confirm you're not a bot" while the other four
+# accounts worked. yt-dlp's own test is the one used here: the LOGIN_INFO
+# cookie, which YouTube clears when it ends the session. yt-dlp writes the jar
+# back to the cookie file when it closes, so the file a request used tells.
+
+def _cookie_names(text):
+    return {fields[5] for fields in (ln.split("\t") for ln in str(text or "").splitlines()
+                                     if ln and not ln.startswith("#"))
+            if len(fields) == 7}
+
+
+def _fingerprint(text):
+    import hashlib
+    return hashlib.sha256(str(text or "").strip().encode()).hexdigest()[:32]
+
+
+def signed_out(account, texts=None) -> bool:
+    """Whether YouTube ended the session of this account's current cookies.
+    New cookies for the account (a redeploy with a fresh export) clear it."""
+    if account is None:
+        return False
+    texts = accounts() if texts is None else texts
+    if not 0 <= int(account) < len(texts):
+        return False
+    try:
+        with open(os.path.join(state_dir(), _SIGNED_OUT_FILE.format(int(account)))) as f:
+            return f.read().strip() == _fingerprint(texts[int(account)])
+    except (OSError, ValueError):
+        return False
+
+
+def note_signed_out(account, text):
+    """Set this account aside, for every process, until its cookies change."""
+    try:
+        path = os.path.join(state_dir(), _SIGNED_OUT_FILE.format(int(account)))
+        with open(path, "w") as f:
+            f.write(_fingerprint(text))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def signed_out_accounts(texts=None):
+    """The accounts set aside, numbered from 1 as the job log names them."""
+    texts = accounts() if texts is None else texts
+    return [i + 1 for i in range(len(texts)) if signed_out(i, texts)]
 
 
 def wait_for_awake(max_wait=None, sleep=time.sleep, say=None) -> float:
@@ -465,9 +523,11 @@ def home_exit(account, exits) -> int:
 def pick(exclude=(), awake_only=False, count=None, now=None):
     """Which account the next video uses: the next in turn among those not
     resting. With all of them resting, the one closest to waking (or None
-    with ``awake_only``). None when there is no account left to pick."""
+    with ``awake_only``). None when there is no account left to pick; one
+    YouTube signed out is never picked."""
     count = len(accounts()) if count is None else count
-    candidates = [i for i in range(count) if i not in exclude]
+    texts = accounts()
+    candidates = [i for i in range(count) if i not in exclude and not signed_out(i, texts)]
     if not candidates:
         return None
     left = {i: resting(i, now) for i in candidates}
@@ -574,6 +634,34 @@ class Session:
         moves to an account it has not tried, one that is awake first. True
         when it moved; with none left the video is protected for everybody."""
         note_account_limited(self.account)
+        n = len(self._texts)
+        nxt = pick(exclude=self._tried, awake_only=True, count=n)
+        if nxt is None:
+            nxt = pick(exclude=self._tried, awake_only=False, count=n)
+        return self._use(nxt)
+
+    def signed_out(self) -> bool:
+        """Whether YouTube ended this account's session during the requests
+        that used the cookie file: the account had LOGIN_INFO and the jar
+        yt-dlp wrote back has lost it. The account is then set aside for
+        every process until its cookies change. Ask right after a request
+        that sent the cookies."""
+        if self.account is None or not self.path:
+            return False
+        try:
+            with open(self.path) as f:
+                now = _cookie_names(f.read())
+        except OSError:
+            return False
+        given = self._texts[self.account]
+        if not now or "LOGIN_INFO" in now or "LOGIN_INFO" not in _cookie_names(given):
+            return False
+        note_signed_out(self.account, given)
+        return True
+
+    def move_on(self) -> bool:
+        """The video moves to an account it has not tried, one that is awake
+        first. True when it moved."""
         n = len(self._texts)
         nxt = pick(exclude=self._tried, awake_only=True, count=n)
         if nxt is None:
