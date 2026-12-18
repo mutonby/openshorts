@@ -45,15 +45,24 @@ def _parse_json(text):
     return obj
 
 
-def _frame_parts(video_path, n=TITLE_FRAMES, width=TITLE_FRAME_WIDTH):
-    """Evenly spaced frames as Gemini image parts (empty list on any failure)."""
+def _gemini_client(api_key):
+    return genai.Client(api_key=api_key) if api_key else None
+
+
+def _sample_frame_bytes(video_path, n=TITLE_FRAMES, width=TITLE_FRAME_WIDTH):
+    """Evenly spaced frames as raw JPEG bytes (empty list on any failure)."""
     try:
         from layout_picker import sample_frames
-        return [types.Part.from_bytes(data=b, mime_type="image/jpeg")
-                for b in sample_frames(video_path, n=n, width=width)]
+        return sample_frames(video_path, n=n, width=width)
     except Exception as e:
         print(f"⚠️ [Thumbnail] Could not sample frames: {e}")
         return []
+
+
+def _frame_parts(video_path, n=TITLE_FRAMES, width=TITLE_FRAME_WIDTH):
+    """Evenly spaced frames as Gemini image parts (empty list on any failure)."""
+    return [types.Part.from_bytes(data=b, mime_type="image/jpeg")
+            for b in _sample_frame_bytes(video_path, n=n, width=width)]
 
 
 # ---------------------------------------------------------------------------
@@ -75,8 +84,9 @@ def analyze_video_for_titles(api_key, video_path, transcript=None):
     else:
         print("🎬 [Thumbnail] Using pre-computed transcript (Whisper already done)...")
 
-    client = genai.Client(api_key=api_key)
-    frames = _frame_parts(video_path)
+    use_openrouter = llm_route.wants_openrouter("thumbnail")
+    client = _gemini_client(api_key)
+    frame_bytes = _sample_frame_bytes(video_path)
     language = transcript.get("language", "en")
     segments = transcript.get("segments", [])
     video_duration = segments[-1]["end"] if segments else 0
@@ -115,15 +125,30 @@ OUTPUT JSON:
 }}"""
 
     print("🤖 [Thumbnail] Brainstorming titles...")
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=frames + [brainstorm_prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    try:
-        draft = _parse_json(response.text)
-    except (json.JSONDecodeError, AttributeError):
-        print(f"❌ [Thumbnail] Failed to parse brainstorm JSON: {getattr(response, 'text', '')}")
+    draft = None
+    if use_openrouter:
+        try:
+            draft = llm_route.openrouter_json(
+                brainstorm_prompt, images=frame_bytes, stage="thumbnail",
+            )
+        except Exception as e:
+            if client is not None:
+                print(f"   ↩️ OpenRouter thumbnail brainstorm failed ({e}); answering it with Gemini.")
+            else:
+                print(f"❌ [Thumbnail] OpenRouter brainstorm failed: {e}")
+    if draft is None and client is not None:
+        frames = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in frame_bytes]
+        response = client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=frames + [brainstorm_prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        try:
+            draft = _parse_json(response.text)
+        except (json.JSONDecodeError, AttributeError):
+            print(f"❌ [Thumbnail] Failed to parse brainstorm JSON: {getattr(response, 'text', '')}")
+            draft = None
+    if draft is None:
         return {
             "titles": ["Could not generate titles - please try again"],
             "thumbnail_texts": [],
@@ -164,20 +189,35 @@ OUTPUT JSON:
 }}"""
 
     print("🧐 [Thumbnail] Scoring titles...")
-    response = llm_route.respond(
-        "text", critic_prompt,
-        lambda: client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[critic_prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        ))
+    picked = None
+    if use_openrouter:
+        try:
+            picked = llm_route.openrouter_json(critic_prompt, stage="thumbnail")
+        except Exception as e:
+            if client is not None:
+                print(f"   ↩️ OpenRouter thumbnail critic failed ({e}); answering it with Gemini.")
+            else:
+                print(f"⚠️ [Thumbnail] OpenRouter critic failed, falling back to the brainstorm: {e}")
+    if picked is None and client is not None:
+        response = llm_route.respond(
+            "text", critic_prompt,
+            lambda: client.models.generate_content(
+                model=TEXT_MODEL,
+                contents=[critic_prompt],
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            ))
+        try:
+            picked = _parse_json(response.text)
+        except (json.JSONDecodeError, AttributeError):
+            print(f"⚠️ [Thumbnail] Critic failed, falling back to the brainstorm: {getattr(response, 'text', '')[:300]}")
+            picked = None
     try:
-        picked = _parse_json(response.text)
+        if not isinstance(picked, dict):
+            raise ValueError("no critic result")
         titles = [t for t in picked.get("titles", []) if isinstance(t, str) and t.strip()]
         if not titles:
             raise ValueError("no titles")
-    except (json.JSONDecodeError, AttributeError, ValueError):
-        print(f"⚠️ [Thumbnail] Critic failed, falling back to the brainstorm: {getattr(response, 'text', '')[:300]}")
+    except ValueError:
         titles = candidates[:10]
         picked = {"thumbnail_texts": [], "recommended": []}
 
@@ -200,7 +240,8 @@ def refine_titles(api_key, context, user_message, conversation_history=None):
     """
     Takes video context + user feedback and returns refined title suggestions.
     """
-    client = genai.Client(api_key=api_key)
+    use_openrouter = llm_route.wants_openrouter("thumbnail")
+    client = _gemini_client(api_key)
 
     history_text = ""
     if conversation_history:
@@ -234,26 +275,38 @@ OUTPUT JSON:
     "language": "ISO 639-1 code of the language the titles are written in"
 }}"""
 
-    response = llm_route.respond(
-        "text", prompt,
-        lambda: client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json"
-            )
-        ))
+    result = None
+    if use_openrouter:
+        try:
+            result = llm_route.openrouter_json(prompt, stage="thumbnail")
+        except Exception as e:
+            if client is not None:
+                print(f"   ↩️ OpenRouter refine titles failed ({e}); answering it with Gemini.")
+            else:
+                print(f"❌ [Thumbnail] OpenRouter refine titles failed: {e}")
+    if result is None and client is not None:
+        response = llm_route.respond(
+            "text", prompt,
+            lambda: client.models.generate_content(
+                model=TEXT_MODEL,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json"
+                )
+            ))
+        try:
+            result = _parse_json(response.text)
+        except (json.JSONDecodeError, AttributeError):
+            print(f"❌ [Thumbnail] Failed to parse refined titles: {getattr(response, 'text', '')}")
+            result = None
 
-    try:
-        result = _parse_json(response.text)
+    if isinstance(result, dict):
         titles = [t for t in result.get("titles", []) if isinstance(t, str) and t.strip()]
         texts = [str(t) for t in result.get("thumbnail_texts", [])][:len(titles)]
         texts += [""] * (len(titles) - len(texts))
         return {"titles": titles, "thumbnail_texts": texts,
                 "language": str(result.get("language") or "")[:5]}
-    except (json.JSONDecodeError, AttributeError):
-        print(f"❌ [Thumbnail] Failed to parse refined titles: {response.text}")
-        return {"titles": ["Could not refine titles - please try again"], "thumbnail_texts": [], "language": ""}
+    return {"titles": ["Could not refine titles - please try again"], "thumbnail_texts": [], "language": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -408,19 +461,30 @@ Per concept give:
 OUTPUT JSON:
 {{"concepts": [{{"text": "...", "text_position": "left", "text_color": "yellow", "scene": "...", "why": "..."}}, ...]}}"""
 
-    response = llm_route.respond(
-        "text", prompt,
-        lambda: client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        ))
-    try:
-        concepts = _parse_json(response.text).get("concepts", [])
-    except (json.JSONDecodeError, AttributeError):
-        print(f"⚠️ [Thumbnail] Concept JSON unreadable, using a generic concept: {getattr(response, 'text', '')[:200]}")
-        concepts = []
-    return normalise_concepts(concepts, count, title, thumbnail_text_hint)
+    concepts = None
+    if llm_route.wants_openrouter("thumbnail"):
+        try:
+            parsed = llm_route.openrouter_json(prompt, stage="thumbnail")
+            concepts = parsed.get("concepts", []) if isinstance(parsed, dict) else []
+        except Exception as e:
+            if client is not None:
+                print(f"   ↩️ OpenRouter thumbnail concepts failed ({e}); answering it with Gemini.")
+            else:
+                print(f"⚠️ [Thumbnail] OpenRouter concept planning failed, using a generic concept: {e}")
+    if concepts is None and client is not None:
+        response = llm_route.respond(
+            "text", prompt,
+            lambda: client.models.generate_content(
+                model=TEXT_MODEL,
+                contents=[prompt],
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            ))
+        try:
+            concepts = _parse_json(response.text).get("concepts", [])
+        except (json.JSONDecodeError, AttributeError):
+            print(f"⚠️ [Thumbnail] Concept JSON unreadable, using a generic concept: {getattr(response, 'text', '')[:200]}")
+            concepts = []
+    return normalise_concepts(concepts or [], count, title, thumbnail_text_hint)
 
 
 def normalise_concepts(concepts, count, title, thumbnail_text_hint=""):
@@ -599,12 +663,27 @@ def finalize_thumbnail(img, out_path):
     return out_path
 
 
+def _image_bytes(path):
+    """Re-encoded JPEG bytes for the image model (handles HEIC/PNG/odd modes)."""
+    buf = io.BytesIO()
+    Image.open(path).convert("RGB").save(buf, "JPEG", quality=92)
+    return buf.getvalue()
+
+
 def _image_part(path):
     """A JPEG byte part for the image model (re-encoded so HEIC/PNG uploads
     and odd modes all arrive the same way)."""
-    buf = io.BytesIO()
-    Image.open(path).convert("RGB").save(buf, "JPEG", quality=92)
-    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+    return types.Part.from_bytes(data=_image_bytes(path), mime_type="image/jpeg")
+
+
+def _part_to_bytes(item):
+    """Normalize raw JPEG bytes or a google.genai Part to bytes."""
+    if isinstance(item, (bytes, bytearray)):
+        return bytes(item)
+    inline = getattr(item, "inline_data", None)
+    if inline is not None and getattr(inline, "data", None):
+        return bytes(inline.data)
+    return None
 
 
 def _generate_one(client, concept, reference_images, out_path, burn_text):
@@ -632,6 +711,24 @@ Style: high contrast, saturated colours, crisp subject separation, cinematic lig
                    "identical face shape, skin, eyes, glasses, facial hair, hairstyle and hair length, age and "
                    "body type. Photorealistic, like a photo of them; do not idealize, slim, rejuvenate or "
                    "stylize them. Expression may change slightly but must stay natural and true to their face.")
+
+    if llm_route.wants_openrouter("thumbnail"):
+        ref_bytes = [b for b in (_part_to_bytes(r) for r in reference_images) if b]
+        try:
+            raw = llm_route.openrouter_generate_image(
+                prompt, reference_images=ref_bytes, aspect_ratio="16:9",
+            )
+            pil = Image.open(io.BytesIO(raw))
+            if burn_text:
+                pil = burn_thumbnail_text(pil, concept["text"], concept["text_position"], concept["text_color"])
+            return finalize_thumbnail(pil, out_path)
+        except Exception as e:
+            if client is None:
+                raise RuntimeError(str(e)) from e
+            print(f"   ↩️ OpenRouter thumbnail image failed ({e}); answering it with Gemini.")
+
+    if client is None:
+        raise RuntimeError("No Gemini API key configured for thumbnail generation")
 
     response = client.models.generate_content(
         model=IMAGE_MODEL,
@@ -667,7 +764,7 @@ def generate_thumbnail(api_key, title, session_id, face_image_path=None, bg_imag
     person reference when the user picked a frame instead of uploading a photo.
     Returns [{"url", "text", "why"}] (only the ones that rendered).
     """
-    client = genai.Client(api_key=api_key)
+    client = _gemini_client(api_key)
     output_dir = os.path.join("output", "thumbnails", session_id)
     os.makedirs(output_dir, exist_ok=True)
 
@@ -739,7 +836,8 @@ def generate_youtube_description(api_key, title, transcript_segments, language, 
     Uses Gemini to generate a YouTube description with chapter markers from transcript segments.
     Returns: { "description": "full description text with chapters" }
     """
-    client = genai.Client(api_key=api_key)
+    use_openrouter = llm_route.wants_openrouter("thumbnail")
+    client = _gemini_client(api_key)
 
     # Format segments for the prompt
     formatted_segments = []
@@ -783,12 +881,23 @@ REQUIREMENTS:
 OUTPUT: Return ONLY the description text (no JSON wrapper, no markdown code blocks). The description should be ready to paste directly into YouTube."""
 
     print("🤖 [Thumbnail] Generating YouTube description with chapters...")
-    response = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=[prompt],
-    )
-
-    description = response.text.strip()
+    description = None
+    if use_openrouter:
+        try:
+            description, _ = llm_route.openrouter_chat(prompt, stage="thumbnail")
+            description = description.strip()
+        except Exception as e:
+            if client is None:
+                raise RuntimeError(str(e)) from e
+            print(f"   ↩️ OpenRouter description failed ({e}); answering it with Gemini.")
+    if description is None:
+        if client is None:
+            raise RuntimeError("No Gemini API key configured for description generation")
+        response = client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=[prompt],
+        )
+        description = response.text.strip()
     # Clean up any accidental markdown wrappers
     if description.startswith("```"):
         lines = description.split("\n")
