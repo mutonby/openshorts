@@ -1650,6 +1650,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     if cookies_path:
         print(f"🍪 Using YouTube account {yt_session.account + 1} of "
               f"{len(yt_account.accounts())}.")
+    elif yt_account.accounts():
+        print("⚠️ YouTube signed out every configured account: downloading without cookies.")
     else:
         print("⚠️ YOUTUBE_COOKIES env var not found.")
     
@@ -2010,6 +2012,11 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 print(f"📥 Download attempt: {label}" + (f" (retry {retry})" if retry else ""))
                 sanitized_title = _attempt(ea, fmt, proxy, cookies)
                 if cookies and cookies_path:
+                    if yt_session.signed_out():
+                        # It came through anonymously; the next videos
+                        # should not draw this account.
+                        print(f"🔒 YouTube ended the session of account "
+                              f"{yt_session.account + 1}: setting it aside.")
                     yt_session.ok()
                 # Only bytes through the PER-GB proxy cost money; direct and
                 # the flat-rate static proxies are free bandwidth for the
@@ -2044,6 +2051,16 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                                     "static": _via_static(proxy),
                                     "error": str(e)[:300]})
                 print(f"⚠️  Download attempt '{label}' failed: {str(e)[:200]}")
+                if cookies and cookies_path and yt_session.signed_out():
+                    # The request went out anonymously ("Sign in to confirm
+                    # you're not a bot" on every IP): another account, not
+                    # another route with these cookies, gets the video.
+                    print(f"🔒 YouTube ended the session of account "
+                          f"{yt_session.account + 1}: setting it aside.")
+                    if yt_session.move_on():
+                        print(f"🔁 Moving this video to YouTube account "
+                              f"{yt_session.account + 1}.")
+                        break
                 if cookies and yt_account.is_rate_limit(str(e)):
                     account_limited = True
                     if yt_session.limited():
