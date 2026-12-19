@@ -327,7 +327,9 @@ def titles(monkeypatch):
 
     monkeypatch.setattr(app_module, "refine_titles", _refine)
     monkeypatch.setattr(app_module, "thumbnail_sessions", {
-        "s1": {"user_id": None, "context": "c", "titles": [], "language": "en",
+        # Owned by cloud_user's account: in cloud an ownerless session is
+        # nobody's to use (_assert_job_owner fails closed).
+        "s1": {"user_id": "u1", "context": "c", "titles": [], "language": "en",
                "conversation": []}})
     monkeypatch.setattr(app_module, "_thumbnail_text_times", {})
     return calls
