@@ -1,0 +1,3 @@
+# Dependências apenas para GERAR o executável (o programa em si usa
+# somente a biblioteca padrão do Python — nada para instalar).
+pyinstaller>=6.0

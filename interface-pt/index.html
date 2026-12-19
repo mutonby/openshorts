@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OpenShorts em Português — Transforme vídeos longos em Shorts virais</title>
+<meta name="description" content="Interface em português do OpenShorts: transforme vídeos longos do YouTube ou arquivos em Shorts, TikToks e Reels verticais 9:16 com legendas automáticas." />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header class="topo">
+  <div class="topo-inner">
+    <div class="marca">
+      <span class="marca-icone" aria-hidden="true">✂️</span>
+      <div>
+        <strong>OpenShorts</strong>
+        <span class="marca-sub">em português · vídeos longos → Shorts virais</span>
+      </div>
+    </div>
+    <div class="topo-acoes">
+      <span id="status-backend" class="status status--verificando" title="Estado da conexão com o servidor OpenShorts">● verificando servidor…</span>
+      <button type="button" class="btn btn--fantasma" id="btn-ajuda">? Como usar</button>
+    </div>
+  </div>
+  <nav class="passos-nav" aria-label="Etapas">
+    <a href="#passo-1" data-nav="1"><b>1</b> Configuração</a>
+    <a href="#passo-2" data-nav="2"><b>2</b> Vídeo</a>
+    <a href="#passo-3" data-nav="3"><b>3</b> Opções</a>
+    <a href="#passo-4" data-nav="4"><b>4</b> Processamento</a>
+    <a href="#passo-5" data-nav="5"><b>5</b> Resultados</a>
+    <a href="#passo-6" data-nav="6"><b>6</b> Publicar</a>
+  </nav>
+</header>
+
+<main class="conteudo">
+
+  <!-- ===================== PASSO 1 ===================== -->
+  <section class="cartao" id="passo-1" aria-labelledby="titulo-1">
+    <div class="cartao-cabecalho">
+      <span class="numero">1</span>
+      <div>
+        <h2 id="titulo-1">Configuração</h2>
+        <p>Conecte a interface ao servidor OpenShorts e informe sua chave de IA. Só precisa fazer isso uma vez — a chave fica salva no seu navegador.</p>
+      </div>
+    </div>
+
+    <div class="grade-2">
+      <div class="campo">
+        <label for="api-base">Endereço do servidor (API)</label>
+        <input id="api-base" type="url" placeholder="http://localhost:8000" autocomplete="off" />
+        <small>Deixe <strong>vazio</strong> para usar o servidor desta mesma página (recomendado quando você roda o <code>server.py</code> desta interface ou o Docker). Preencha apenas se o backend estiver em outro endereço.</small>
+      </div>
+
+      <div class="campo">
+        <label for="chave-gemini">Chave da API do Google Gemini <span class="obrigatorio">*</span></label>
+        <div class="linha-input">
+          <input id="chave-gemini" type="password" placeholder="Cole aqui sua chave do Gemini" autocomplete="off" />
+          <button type="button" class="btn btn--pequeno" id="btn-mostrar-chave" aria-label="Mostrar ou ocultar a chave">👁️</button>
+        </div>
+        <small>É a chave que faz a IA encontrar os melhores trechos. Grátis em <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">aistudio.google.com/app/apikey</a>. Ela é enviada só ao seu servidor, nunca é compartilhada. Se o servidor já tiver uma chave configurada (variável <code>GEMINI_API_KEY</code>), você pode deixar este campo vazio.</small>
+      </div>
+    </div>
+
+    <div class="campo">
+      <label for="chave-uploadpost">Chave do Upload-Post <span class="opcional">(opcional — só para publicar automaticamente)</span></label>
+      <input id="chave-uploadpost" type="password" placeholder="Cole aqui sua chave do Upload-Post" autocomplete="off" />
+      <small>Permite postar os Shorts direto no TikTok, Instagram, YouTube e outras redes. Grátis em <a href="https://upload-post.com" target="_blank" rel="noopener">upload-post.com</a> (10 publicações/mês grátis). Se não for publicar agora, deixe vazio.</small>
+    </div>
+
+    <div class="linha-acoes">
+      <button type="button" class="btn btn--primario" id="btn-testar">Testar conexão</button>
+      <span id="resultado-teste" class="feedback" role="status"></span>
+    </div>
+
+    <details class="modo-demo">
+      <summary>🧪 Sem servidor no momento? Teste a interface no <strong>modo demonstração</strong></summary>
+      <p>Ative o modo demonstração para conhecer todas as telas sem instalar o backend pesado. O processamento é simulado e os clipes de exemplo usam o vídeo de demonstração que já vem neste repositório (<code>demo-openshorts.mp4</code>). Para gerar Shorts de verdade, siga o <a href="#ajuda">guia passo a passo</a> e suba o servidor com Docker.</p>
+      <label class="checkbox">
+        <input type="checkbox" id="modo-demo" />
+        <span>Ativar modo demonstração</span>
+      </label>
+    </details>
+  </section>
+
+  <!-- ===================== PASSO 2 ===================== -->
+  <section class="cartao" id="passo-2" aria-labelledby="titulo-2">
+    <div class="cartao-cabecalho">
+      <span class="numero">2</span>
+      <div>
+        <h2 id="titulo-2">Escolha o vídeo</h2>
+        <p>Cole o link de um vídeo do YouTube <strong>ou</strong> envie um arquivo do seu computador. O vídeo precisa ter pelo menos <strong>45 segundos</strong>.</p>
+      </div>
+    </div>
+
+    <div class="abas" role="tablist" aria-label="Tipo de fonte">
+      <button type="button" class="aba aba--ativa" id="aba-url" role="tab" aria-selected="true">🔗 Link do YouTube</button>
+      <button type="button" class="aba" id="aba-arquivo" role="tab" aria-selected="false">📁 Enviar arquivo</button>
+    </div>
+
+    <div id="painel-url" role="tabpanel">
+      <div class="campo">
+        <label for="url-video">Link do vídeo do YouTube</label>
+        <input id="url-video" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" />
+        <small>Exemplo: <code>https://www.youtube.com/watch?v=dQw4w9WgXcQ</code> — cole o link de <strong>um único vídeo</strong> (não playlist nem canal).</small>
+      </div>
+    </div>
+
+    <div id="painel-arquivo" role="tabpanel" hidden>
+      <div class="campo">
+        <label for="arquivo-video">Arquivo de vídeo</label>
+        <div class="arrastar" id="area-arrastar" tabindex="0">
+          <p>Arraste o vídeo aqui ou clique para escolher</p>
+          <p class="arrastar-sub">MP4, MOV, MKV, WEBM… até 2 GB</p>
+          <input id="arquivo-video" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.avi" hidden />
+        </div>
+        <small id="arquivo-info" class="feedback"></small>
+      </div>
+    </div>
+
+    <label class="checkbox checkbox--destaque">
+      <input type="checkbox" id="confirmar-direitos" />
+      <span>Confirmo que tenho os direitos ou autorização para processar este conteúdo. <span class="obrigatorio">(obrigatório)</span></span>
+    </label>
+  </section>
+
+  <!-- ===================== PASSO 3 ===================== -->
+  <section class="cartao" id="passo-3" aria-labelledby="titulo-3">
+    <div class="cartao-cabecalho">
+      <span class="numero">3</span>
+      <div>
+        <h2 id="titulo-3">Opções dos Shorts</h2>
+        <p>Ajuste como você quer os clipes. Se não souber o que escolher, deixe tudo como está — o padrão já é bom.</p>
+      </div>
+    </div>
+
+    <div class="grade-2">
+      <div class="campo">
+        <label for="formato">Formato do vídeo</label>
+        <select id="formato">
+          <option value="vertical" selected>Vertical 9:16 — Shorts, TikTok e Reels (recomendado)</option>
+          <option value="square">Quadrado 1:1 — feed do Instagram</option>
+          <option value="horizontal">Horizontal 16:9 — YouTube normal</option>
+          <option value="auto">Automático — o servidor decide</option>
+        </select>
+      </div>
+
+      <div class="campo">
+        <label for="num-clipes">Quantos clipes gerar?</label>
+        <input id="num-clipes" type="number" min="1" max="15" value="5" />
+        <small>De 1 a 15. A IA escolhe os melhores trechos do vídeo.</small>
+      </div>
+
+      <div class="campo">
+        <label for="dur-min">Duração mínima de cada clipe (segundos)</label>
+        <input id="dur-min" type="number" min="5" max="175" value="15" />
+      </div>
+
+      <div class="campo">
+        <label for="dur-max">Duração máxima de cada clipe (segundos)</label>
+        <input id="dur-max" type="number" min="10" max="180" value="60" />
+        <small>Shorts bons costumam ter entre 15 e 60 segundos.</small>
+      </div>
+    </div>
+
+    <div class="grade-2">
+      <label class="checkbox">
+        <input type="checkbox" id="legendas" checked />
+        <span><strong>Legendas automáticas</strong> — texto na tela sincronizado com a fala</span>
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" id="hook-auto" checked />
+        <span><strong>Texto de gancho (hook)</strong> — frase de impacto no começo do clipe</span>
+      </label>
+    </div>
+
+    <div class="campo" id="campo-estilo-hook">
+      <label for="estilo-hook">Estilo do texto de gancho</label>
+      <select id="estilo-hook">
+        <option value="classic" selected>Clássico</option>
+        <option value="bold">Negrito e grande</option>
+        <option value="minimal">Minimalista</option>
+        <option value="neon">Neon</option>
+      </select>
+    </div>
+
+    <details>
+      <summary>🎬 Layouts especiais <span class="opcional">(opcional — para vídeos com 2 pessoas ou tela compartilhada)</span></summary>
+      <p class="ajuda-texto">Marque apenas se o seu vídeo tiver essas características. Deixe desmarcado para o comportamento padrão.</p>
+      <div class="grade-2">
+        <label class="checkbox"><input type="checkbox" class="layout" value="split" /><span><strong>Duas pessoas empilhadas</strong> — quando há 2 falantes na tela</span></label>
+        <label class="checkbox"><input type="checkbox" class="layout" value="screencast" /><span><strong>Tela compartilhada</strong> — slides ou tela sobre o apresentador</span></label>
+        <label class="checkbox"><input type="checkbox" class="layout" value="speaker_cut" /><span><strong>Cortes por falante</strong> — corta para quem está falando</span></label>
+        <label class="checkbox"><input type="checkbox" class="layout" value="punch_in" /><span><strong>Zoom nos momentos-chave</strong> — pequeno zoom de impacto</span></label>
+      </div>
+    </details>
+  </section>
+
+  <!-- ===================== PASSO 4 ===================== -->
+  <section class="cartao" id="passo-4" aria-labelledby="titulo-4">
+    <div class="cartao-cabecalho">
+      <span class="numero">4</span>
+      <div>
+        <h2 id="titulo-4">Gerar os Shorts</h2>
+        <p>Envie o vídeo e acompanhe o processamento ao vivo. Em um computador comum, um vídeo de 8 minutos leva de 5 a 8 minutos; com placa de vídeo, cerca de 1 minuto.</p>
+      </div>
+    </div>
+
+    <div class="linha-acoes">
+      <button type="button" class="btn btn--primario btn--grande" id="btn-gerar">✂️ Gerar Shorts agora</button>
+      <span id="feedback-gerar" class="feedback" role="status"></span>
+    </div>
+
+    <div id="progresso" hidden>
+      <div class="barra-externa" role="progressbar" aria-label="Progresso do processamento" aria-valuemin="0" aria-valuemax="100">
+        <div class="barra-interna" id="barra-interna"></div>
+      </div>
+      <p id="texto-progresso" class="texto-progresso">Na fila…</p>
+      <p id="info-job" class="info-job"></p>
+      <details class="logs-detalhes" open>
+        <summary>📋 Registro do processamento (logs)</summary>
+        <pre id="logs" class="logs" aria-live="polite"></pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- ===================== PASSO 5 ===================== -->
+  <section class="cartao" id="passo-5" aria-labelledby="titulo-5">
+    <div class="cartao-cabecalho">
+      <span class="numero">5</span>
+      <div>
+        <h2 id="titulo-5">Seus Shorts estão prontos! 🎉</h2>
+        <p>Assista, baixe cada clipe ou baixe todos de uma vez em um arquivo ZIP. Copie o título e a descrição para colar na rede social.</p>
+      </div>
+    </div>
+
+    <div id="sem-resultados" class="vazio">
+      <p>😊 Nenhum clipe ainda. Volte aqui depois de gerar — os vídeos aparecem nesta tela.</p>
+    </div>
+
+    <div id="resultados" hidden>
+      <div class="linha-acoes">
+        <button type="button" class="btn btn--primario" id="btn-baixar-tudo">⬇️ Baixar todos (ZIP)</button>
+        <button type="button" class="btn" id="btn-novo">↺ Gerar novos Shorts</button>
+      </div>
+      <div class="grade-clipes" id="grade-clipes"></div>
+    </div>
+  </section>
+
+  <!-- ===================== PASSO 6 ===================== -->
+  <section class="cartao" id="passo-6" aria-labelledby="titulo-6">
+    <div class="cartao-cabecalho">
+      <span class="numero">6</span>
+      <div>
+        <h2 id="titulo-6">Publicar nas redes sociais <span class="opcional">(opcional)</span></h2>
+        <p>Envie um clipe direto para TikTok, Instagram, YouTube e outras redes, usando sua chave do Upload-Post (passo 1). Se preferir, baixe o vídeo e publique manualmente.</p>
+      </div>
+    </div>
+
+    <div class="grade-2">
+      <div class="campo">
+        <label for="clipe-publicar">Qual clipe publicar?</label>
+        <select id="clipe-publicar"><option value="">— gere um clipe primeiro —</option></select>
+      </div>
+      <div class="campo">
+        <label>Redes sociais</label>
+        <div class="grade-redes" id="redes">
+          <label class="checkbox"><input type="checkbox" class="rede" value="tiktok" checked /><span>TikTok</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="instagram" checked /><span>Instagram</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="youtube" checked /><span>YouTube</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="facebook" /><span>Facebook</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="linkedin" /><span>LinkedIn</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="threads" /><span>Threads</span></label>
+          <label class="checkbox"><input type="checkbox" class="rede" value="bluesky" /><span>Bluesky</span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="campo">
+      <label for="titulo-publicar">Título / legenda</label>
+      <input id="titulo-publicar" type="text" placeholder="Ex.: 3 erros que você comete no YouTube 😳" />
+    </div>
+    <div class="campo">
+      <label for="descricao-publicar">Descrição</label>
+      <textarea id="descricao-publicar" rows="3" placeholder="Texto que acompanha a publicação…"></textarea>
+    </div>
+
+    <div class="linha-acoes">
+      <button type="button" class="btn btn--primario" id="btn-publicar">🚀 Publicar agora</button>
+      <span id="feedback-publicar" class="feedback" role="status"></span>
+    </div>
+  </section>
+
+  <footer class="rodape">
+    <p>Interface em português do <strong>OpenShorts</strong> — projeto de código aberto (MIT) que transforma vídeos longos em Shorts virais. Os vídeos são processados no seu próprio servidor; nada é enviado para terceiros além das APIs de IA que você configurar.</p>
+    <p><a href="#ajuda" id="link-ajuda-rodape">Ver o guia passo a passo</a> · <a href="https://github.com/mutonby/openshorts" target="_blank" rel="noopener">Repositório original no GitHub</a></p>
+  </footer>
+</main>
+
+<!-- ===================== AJUDA ===================== -->
+<div class="modal-fundo" id="modal-ajuda" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="titulo-ajuda">
+    <div class="modal-cabecalho">
+      <h2 id="titulo-ajuda">📖 Guia passo a passo — como usar o OpenShorts</h2>
+      <button type="button" class="btn btn--pequeno" id="btn-fechar-ajuda" aria-label="Fechar ajuda">✕</button>
+    </div>
+    <div class="modal-corpo">
+      <h3>Parte A — Preparar o servidor (uma única vez)</h3>
+      <ol>
+        <li>Instale o <strong>Docker</strong> e o <strong>Docker Compose</strong> no seu computador (Windows, Mac ou Linux). Baixe em <a href="https://www.docker.com" target="_blank" rel="noopener">docker.com</a>.</li>
+        <li>Abra o terminal na pasta deste repositório e rode:
+          <pre>git clone https://github.com/mutonby/openshorts.git
+cd openshorts
+docker compose up --build</pre>
+          Na primeira vez, o download pode levar alguns minutos.</li>
+        <li>Enquanto o Docker sobe, pegue sua <strong>chave gratuita do Google Gemini</strong> em <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">aistudio.google.com/app/apikey</a> (clique em “Create API key”).</li>
+        <li>Suba esta interface em português (em outro terminal, na mesma pasta do repositório):
+          <pre>python3 interface-pt/server.py</pre>
+          Depois abra <strong>http://localhost:8080</strong> no navegador. (O servidor OpenShorts fica em <code>http://localhost:8000</code> e esta interface repassa as chamadas para ele automaticamente.)</li>
+      </ol>
+
+      <h3>Parte B — Gerar seus primeiros Shorts (5 minutos)</h3>
+      <ol>
+        <li><strong>Passo 1 — Configuração:</strong> cole sua chave do Gemini no campo indicado e clique em <em>Testar conexão</em>. Você deve ver “Servidor conectado!”.</li>
+        <li><strong>Passo 2 — Vídeo:</strong> cole o link de um vídeo do YouTube (ex.: um podcast ou aula de 10 a 60 minutos) <strong>ou</strong> arraste um arquivo do computador. Marque a caixinha confirmando que você tem direitos sobre o conteúdo.</li>
+        <li><strong>Passo 3 — Opções:</strong> deixe o padrão (vertical 9:16, 5 clipes, 15–60 s, legendas e gancho ligados) e clique em <em>Gerar Shorts agora</em>.</li>
+        <li><strong>Passo 4 — Processamento:</strong> acompanhe a barra de progresso e o registro. Não feche a página — você pode deixar a aba aberta e voltar depois.</li>
+        <li><strong>Passo 5 — Resultados:</strong> assista aos clipes, baixe um por um ou todos em ZIP, e copie título/descrição com um clique.</li>
+        <li><strong>Passo 6 — Publicar (opcional):</strong> com a chave do Upload-Post, envie direto para TikTok/Instagram/YouTube — ou baixe e publique manualmente.</li>
+      </ol>
+
+      <h3>Problemas comuns</h3>
+      <ul>
+        <li><strong>“Servidor não encontrado”</strong> → o Docker não está rodando. Rode <code>docker compose up</code> e aguarde o backend responder em <code>http://localhost:8000/health</code>.</li>
+        <li><strong>“Missing X-Gemini-Key” / chave inválida</strong> → cole a chave do Gemini no passo 1 e clique em <em>Testar conexão</em> de novo.</li>
+        <li><strong>“Vídeo muito curto”</strong> → o vídeo precisa de pelo menos 45 segundos. Use vídeos mais longos.</li>
+        <li><strong>Processamento lento</strong> → é normal sem placa de vídeo (5–8 min para 8 min de vídeo). Com GPU NVIDIA, cai para ~1 min.</li>
+        <li><strong>Quero só conhecer a tela</strong> → ative o <em>modo demonstração</em> no passo 1: tudo funciona de forma simulada, sem servidor.</li>
+      </ul>
+
+      <p class="ajuda-texto">Quer usar sem instalar nada? A versão na nuvem em <a href="https://www.openshorts.app" target="_blank" rel="noopener">openshorts.app</a> é o mesmo programa rodando nos servidores deles (plano grátis com marca d’água).</p>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
