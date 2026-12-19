@@ -192,12 +192,22 @@ async def _cancel_subscriptions(user_id) -> Optional[str]:
     return plan
 
 
+# Waits between attempts at deleting the Upload-Post profile (seconds).
+PROFILE_DELETE_RETRY_DELAYS = (1.0, 3.0)
+
+
 async def _delete_upload_post_profile(user_id):
     """Remove the user's white-label profile (and its connected socials) at
-    Upload-Post. Best effort: a stale empty profile there holds no content of
-    ours, and failing the whole erasure over a third-party 500 would be worse.
+    Upload-Post. Deleting it also kills every connect link minted for it.
+
+    It does not stop the erasure: failing it over a third-party 500 would be
+    worse. But a profile left there keeps the person's socials connected to
+    the managed account after they are gone, so it is tried a few times and,
+    if it still stands, the admin is told its name (opaque, no personal data)
+    to delete it by hand: once the rows are erased nothing else knows it.
     """
     import httpx
+    from . import alerts
     from .social_profiles import API_BASE, _auth_headers
 
     if not settings.managed_upload_post_key:
@@ -208,17 +218,32 @@ async def _delete_upload_post_profile(user_id):
             return
         username = prof.profile_username
 
+    outcome = "not tried"
+    for attempt, delay in enumerate((0.0,) + tuple(PROFILE_DELETE_RETRY_DELAYS)):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.request(
+                    "DELETE", f"{API_BASE}/uploadposts/users",
+                    headers={**_auth_headers(), "Content-Type": "application/json"},
+                    json={"username": username},
+                )
+            if resp.status_code in (200, 204, 404):
+                return
+            outcome = f"HTTP {resp.status_code}"
+        except Exception as e:
+            outcome = type(e).__name__
+        print(f"⚠️  Upload-Post profile delete attempt {attempt + 1} failed for {username}: {outcome}")
+
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.request(
-                "DELETE", f"{API_BASE}/uploadposts/users",
-                headers={**_auth_headers(), "Content-Type": "application/json"},
-                json={"username": username},
-            )
-        if resp.status_code not in (200, 204, 404):
-            print(f"⚠️  Upload-Post profile delete returned {resp.status_code} for {username}")
+        await alerts.send_admin_alert(
+            "⚠️ Erased account left its Upload-Post profile behind",
+            f"{alerts.user_ref(user_id)} was erased, but deleting Upload-Post profile "
+            f"{username} failed ({outcome}). Its socials are still connected to the "
+            "managed account: delete the profile by hand (DELETE /api/uploadposts/users).")
     except Exception as e:
-        print(f"⚠️  Upload-Post profile delete failed for {username}: {e}")
+        print(f"⚠️  Could not alert about the leftover profile {username}: {type(e).__name__}")
 
 
 async def _erase_rows(user_id, email, stripe_customer_id, plan, r2_deleted, reason) -> bool:

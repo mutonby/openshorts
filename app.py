@@ -998,20 +998,39 @@ async def _assert_job_owner(request, record):
     """Cloud multi-tenant guard: reject unless the caller owns this in-memory
     job/session record.
 
-    No-op for self-host (BILLING off) and for records with no owner stamped
-    (BYOK / self-host jobs never set ``user_id``). Returns 404 rather than 403 so
-    a non-owner can't even confirm the id exists. UUID ids already make these
-    stores hard to enumerate; this closes the gap for a shared/leaked id.
+    No-op for self-host (BILLING off: BYOK jobs never set ``user_id``). Returns
+    404 rather than 403 so a non-owner can't even confirm the id exists. UUID
+    ids already make these stores hard to enumerate; this closes the gap for a
+    shared/leaked id (job ids travel in every /videos link).
+
+    Fails closed in cloud: every job and session there is made by a signed-in
+    account and stamped with it, so a record with no owner (a folder recovered
+    without ``.owner``) takes its owner from the disk / the Project row, and
+    one nobody owns is nobody's to use, not everybody's.
     """
     if not BILLING_ENABLED:
         return
     owner = record.get("user_id") if isinstance(record, dict) else None
     if owner is None:
-        return
+        owner = await _record_disk_owner(record)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Not found")
     # Compare as strings: live jobs store a uuid.UUID, but jobs recovered from
     # the .owner sidecar store its string form — UUID != str is always True.
     if await _owner_id_from_request(request) != str(owner):
         raise HTTPException(status_code=404, detail="Not found")
+
+
+async def _record_disk_owner(record) -> Optional[str]:
+    """The owner of an unstamped job record, from its folder's ``.owner`` or
+    the Project row, or None. Only for a folder directly under OUTPUT_DIR."""
+    output_dir = record.get("output_dir") if isinstance(record, dict) else None
+    if not isinstance(output_dir, str) or not output_dir:
+        return None
+    real = os.path.realpath(output_dir)
+    if os.path.dirname(real) != os.path.realpath(OUTPUT_DIR):
+        return None
+    return await _media_owner("videos", os.path.basename(real))
 
 
 # Who the caller of a GET is, remembered per credential for the owner check
@@ -10081,6 +10100,41 @@ def _parse_upload_post_error(response) -> tuple[int, str]:
     return status, f"Upload-Post error (HTTP {status})"
 
 
+# Upload-Post answers about the managed account itself (its key, plan,
+# permissions, rate budget) or fails on its side: none of that is the
+# caller's to read.
+_VENDOR_ACCOUNT_STATUSES = (401, 402, 403, 429)
+VENDOR_UNAVAILABLE = "Posting to your socials is temporarily unavailable. Please try again later."
+
+
+def _vendor_error(response, context: str = "Upload-Post") -> HTTPException:
+    """The HTTPException for a non-2xx Upload-Post reply.
+
+    Self-host (BYOK) shows the vendor's own words, as always: it is the
+    caller's account. Cloud goes through one shared managed account, so the
+    caller only gets the message about their own request (a format refused,
+    a login to reconnect); one about the account or a vendor outage becomes a
+    generic 503, and the raw body only reaches the log.
+    """
+    status, detail = _parse_upload_post_error(response)
+    raw = " ".join(str(getattr(response, "text", "") or "").split())[:500]
+    print(f"❌ {context} error ({getattr(response, 'status_code', '?')}): {raw}")
+    if not BILLING_ENABLED:
+        return HTTPException(status_code=status, detail=detail)
+    if status in _VENDOR_ACCOUNT_STATUSES or status >= 500:
+        return HTTPException(status_code=503, detail=VENDOR_UNAVAILABLE)
+    return HTTPException(status_code=status, detail=detail[:300])
+
+
+def _post_failed(e: Exception, context: str) -> HTTPException:
+    """A 500 for an unexpected error while posting: its text (paths, vendor
+    URLs) stays in the log in cloud."""
+    print(f"❌ {context} exception: {type(e).__name__}: {e}")
+    if BILLING_ENABLED:
+        return HTTPException(status_code=500, detail="Posting failed. Please try again.")
+    return HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/social/post")
 async def post_to_socials(req: SocialPostRequest, request: Request):
     req.platforms = _checked_platforms(req.platforms)
@@ -10199,9 +10253,7 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
             break
 
         if response.status_code not in (200, 201, 202):
-            err_status, err_detail = _parse_upload_post_error(response)
-            print(f"❌ Upload-Post Error ({response.status_code}): {response.text}")
-            raise HTTPException(status_code=err_status, detail=err_detail)
+            raise _vendor_error(response, "Upload-Post upload")
 
         out = response.json()
         if isinstance(out, dict) and out.get("request_id"):
@@ -10215,8 +10267,7 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
         raise
     except Exception as e:
         await _give_back_free_post(free_claim)
-        print(f"❌ Social Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _post_failed(e, "Social post")
 
 
 @app.get("/api/social/post-status/{request_id}")
@@ -10415,7 +10466,7 @@ async def _upload_post_get(api_key: str, url: str, params: dict):
     async with social_platforms.upload_post_client(60.0) as client:
         resp = await client.get(url, headers=headers, params=params)
     if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Vendor API Error: {resp.text}")
+        raise _vendor_error(resp, "Upload-Post read")
     return resp.json()
 
 
@@ -10621,8 +10672,7 @@ async def social_cancel_scheduled(job_id: str, request: Request, user: Optional[
             f"https://api.upload-post.com/api/uploadposts/schedule/{job_id}",
             headers=headers)
     if resp.status_code not in (200, 202, 204):
-        raise HTTPException(status_code=resp.status_code,
-                            detail=f"Vendor API Error: {resp.text}")
+        raise _vendor_error(resp, "Upload-Post cancel")
     return {"success": True, "job_id": job_id}
 
 
@@ -11381,8 +11431,7 @@ async def thumbnail_publish(
                 response = client.post(upload_url, headers=headers, data=data_payload, files=files)
 
             if response.status_code not in [200, 201, 202]:
-                err = f"Upload-Post API Error ({response.status_code}): {response.text}"
-                print(f"❌ {err}")
+                err = _vendor_error(response, "[Thumbnail] Upload-Post upload").detail
                 publish_jobs[publish_id]["status"] = "failed"
                 publish_jobs[publish_id]["error"] = err
             else:
@@ -11391,8 +11440,7 @@ async def thumbnail_publish(
                 publish_jobs[publish_id]["result"] = response.json()
 
         except Exception as e:
-            err = str(e)
-            print(f"❌ Thumbnail Publish Background Error: {err}")
+            err = _post_failed(e, "[Thumbnail] Publish").detail
             publish_jobs[publish_id]["status"] = "failed"
             publish_jobs[publish_id]["error"] = err
 
@@ -11749,15 +11797,14 @@ async def saasshorts_post_to_socials(req: SaaSPostRequest, request: Request):
         )
 
         if response.status_code not in [200, 201, 202]:
-            raise HTTPException(status_code=response.status_code, detail=f"Upload-Post Error: {response.text}")
+            raise _vendor_error(response, "[AI Shorts] Upload-Post upload")
 
         return response.json()
 
     except HTTPException:
         raise
     except Exception as e:
-        print(f"❌ [AI Shorts] Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _post_failed(e, "[AI Shorts] Post")
 
 
 # The gallery and the per-video pages are rendered by this API service, but the

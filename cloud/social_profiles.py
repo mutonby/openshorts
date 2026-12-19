@@ -9,6 +9,7 @@ Docs: https://docs.upload-post.com/guides/user-profile-integration
 import httpx
 import social_platforms
 from fastapi import APIRouter, Request, HTTPException
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .config import settings
@@ -46,6 +47,27 @@ def profile_username_for(user_id) -> str:
     return f"os_{user_id.hex[:12]}"
 
 
+def _username_candidates(user_id):
+    """The names a user's profile may take, in order. The short one is what
+    every existing profile has; the full id is the way out if another
+    account already holds the short one (12 hex digits can collide)."""
+    return (profile_username_for(user_id), f"os_{user_id.hex}")
+
+
+PROFILE_UNAVAILABLE = ("Connecting socials is temporarily unavailable for this account. "
+                       "Please contact support.")
+
+
+async def _unclaimed_username(session, user_id) -> str:
+    """The first candidate name no other account has on record."""
+    for name in _username_candidates(user_id):
+        holder = await session.scalar(
+            select(UploadPostProfile.user_id).where(UploadPostProfile.profile_username == name))
+        if holder is None or str(holder) == str(user_id):
+            return name
+    raise HTTPException(status_code=503, detail=PROFILE_UNAVAILABLE)
+
+
 async def _create_remote_profile(username: str):
     """Create the profile in Upload-Post. Treat 'already exists' as success."""
     async with social_platforms.upload_post_client(20) as client:
@@ -75,19 +97,31 @@ async def _create_remote_profile(username: str):
 
 
 async def ensure_profile(user) -> str:
-    """Return the user's Upload-Post profile username, creating it if needed."""
+    """Return the user's Upload-Post profile username, creating it if needed.
+
+    Every profile lives under one managed Upload-Post account, and the name is
+    all that tells them apart: a name another account holds is never handed
+    out, because Upload-Post's "already exists" would quietly give this user
+    the other one's connected socials. The name is picked from those no
+    account has on record (``_unclaimed_username``), and a row that ends up
+    not being this user's is a refusal, never a fallback.
+    """
     async with database.session() as s:
         prof = await s.get(UploadPostProfile, user.id)
         if prof:
             return prof.profile_username
+        username = await _unclaimed_username(s, user.id)
 
-    username = profile_username_for(user.id)
+    # "Already exists" from Upload-Post still counts as created: a name no
+    # account has on record can only be this user's own earlier attempt whose
+    # row was never written.
     await _create_remote_profile(username)
 
     # Two near-simultaneous connects both get here: the re-check under the
     # transaction can't see the other's uncommitted row, so a plain INSERT made
     # the loser hit the primary key and answer 500. ON CONFLICT DO NOTHING makes
-    # the loser a no-op; it then returns whatever row won.
+    # the loser a no-op; it then returns whatever row won. It also swallows
+    # the unique name: then the row that won is another account's.
     async with database.session() as s:
         async with s.begin():
             result = await s.execute(
@@ -98,7 +132,10 @@ async def ensure_profile(user) -> str:
             if result.rowcount:
                 return username
             prof = await s.get(UploadPostProfile, user.id)
-            return prof.profile_username if prof else username
+    if prof is None:
+        print("🔒 Upload-Post profile name already held by another account: refused")
+        raise HTTPException(status_code=503, detail=PROFILE_UNAVAILABLE)
+    return prof.profile_username
 
 
 # Where the connect page sends the user back to. A closed list: the value
@@ -122,6 +159,10 @@ async def get_connect_url(username: str, return_to: str = "account") -> str:
         "redirectButtonText": "Back to OpenShorts",
         "platforms": platforms,
         "showCalendar": True,  # keep the scheduling calendar available in the page
+        # The link's token sits in the user's browser and works against
+        # Upload-Post directly for 48 h: a new link kills the ones before it,
+        # so at most one is alive per profile.
+        "revoke_previous_links": True,
     }
     async with social_platforms.upload_post_client(20) as client:
         resp = await client.post(
