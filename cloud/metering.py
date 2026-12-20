@@ -26,6 +26,7 @@ import random
 import time
 import subprocess
 
+import ssrf_guard
 import yt_account
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
@@ -565,8 +566,7 @@ def _route_name(proxy, proxies) -> str:
 
 # What a "direct file" link may turn out to be. No playlist format (hls, dash,
 # concat): those make ffprobe fetch further URLs of the file's own choosing.
-_PROBE_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,flv,"
-                  "asf,mp3,wav,aac,ogg,flac")
+_PROBE_FORMATS = ssrf_guard.PLAIN_MEDIA_FORMATS
 
 
 def _ffprobe_url_seconds(url: str, timeout: int = 30) -> float:
@@ -574,20 +574,23 @@ def _ffprobe_url_seconds(url: str, timeout: int = 30) -> float:
 
     ffprobe resolves names and follows redirects itself, out of reach of
     ssrf_guard: a public link that redirects to an address inside the network,
-    or a playlist that lists one, made this host fetch it. So the redirects
-    are followed here first (every hop checked), ffprobe gets the final
-    address with redirects off, and only single-file containers are read.
+    a playlist that lists one, or a name that answers public to the check and
+    private to ffprobe's own lookup made this host fetch it. So the redirects
+    are followed here first (every hop checked), and ffprobe reads the final
+    address through a loopback relay (``ssrf_guard.local_relay``) that makes
+    each of its requests here, resolved under the guard; redirects off, and
+    only single-file containers are read.
     """
-    import ssrf_guard
     url = ssrf_guard.final_public_url(url, timeout=min(timeout, 10))
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
-         "-user_agent", "Mozilla/5.0 (OpenShorts probe)",
-         "-max_redirects", "0", "-format_whitelist", _PROBE_FORMATS,
-         "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", url],
-        stderr=subprocess.STDOUT, timeout=timeout + 5,
-    )
+    with ssrf_guard.local_relay(url, timeout=min(timeout, 10)) as relayed:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
+             "-protocol_whitelist", "http,tcp",
+             "-max_redirects", "0", "-format_whitelist", _PROBE_FORMATS,
+             "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", relayed],
+            stderr=subprocess.STDOUT, timeout=timeout + 5,
+        )
     return float(out.decode().strip() or 0)
 
 
