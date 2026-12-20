@@ -340,6 +340,20 @@ def _maybe_send_quota_email(user):
     asyncio.create_task(send_out_of_minutes_email(user.email, upgrade_url, user.id))
 
 
+def _failed(e: Exception, context: str, message: str = "Something went wrong. Please try again.",
+            status_code: int = 500) -> HTTPException:
+    """The error for an unexpected failure in a route. In cloud its text (a
+    provider's error body, file paths, ffmpeg's output, internal URLs) stays
+    in the log and the client gets ``message``; self-host keeps the text. An
+    HTTPException the route raised itself goes out as it is."""
+    if isinstance(e, HTTPException):
+        return e
+    print(f"❌ {context}: {type(e).__name__}: {e}")
+    if BILLING_ENABLED:
+        return HTTPException(status_code=status_code, detail=message)
+    return HTTPException(status_code=status_code, detail=str(e))
+
+
 # Free editor actions (reserve_managed_action with 0 minutes): same in-memory
 # window as the probes, sized well above real use (cloud.config).
 _editor_action_times: dict = {}  # owner id -> [monotonic timestamps]
@@ -7806,7 +7820,8 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
                 await asyncio.gather(*(_download(k) for k in keys))
             except Exception as e:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise HTTPException(status_code=502, detail=f"Restore download failed: {e}")
+                raise _failed(e, "project restore", "Restore download failed. Please try again.",
+                              status_code=502)
             def _settle():
                 # Owner sidecar keeps the multi-tenant guard after a server restart.
                 with open(os.path.join(tmp_dir, ".owner"), "w") as f:
@@ -8110,7 +8125,7 @@ async def edit_clip(
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ Edit Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/edit")
 
 class CaptionWordIn(BaseModel):
     """One user-edited caption word, clip-relative ms — the same shape the
@@ -8565,7 +8580,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ Rerender Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/clip/rerender")
 
 
 # --- Pro mode -----------------------------------------------------------------
@@ -9011,7 +9026,7 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
             orig_w, orig_h, scenes_out, preview_name = await loop.run_in_executor(None, build)
         except Exception as e:
             print(f"Scene listing error: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _failed(e, "/api/clip/{job_id}/{clip_index}/scenes")
 
     # Width of the crop window as a fraction of the source width: the editor
     # draws the rectangle with it and needs no pixel arithmetic of its own.
@@ -9190,7 +9205,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"Reframe Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/clip/reframe")
 
 
 # --- Remotion Render Proxy ---
@@ -9265,7 +9280,7 @@ async def proxy_render(request: Request):
     except Exception as e:
         if reservation_id:
             await _metering.release_reservation(reservation_id)
-        raise HTTPException(status_code=502, detail=f"Render service unavailable: {e}")
+        raise _failed(e, "render service", "Render service unavailable.", status_code=502)
 
 @app.get("/api/render/{render_id}")
 async def proxy_render_status(render_id: str, request: Request):
@@ -9286,7 +9301,7 @@ async def proxy_render_status(render_id: str, request: Request):
             resp = await client.get(f"{RENDER_SERVICE_URL}/render/{render_id}")
             return resp.json()
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Render service unavailable: {e}")
+        raise _failed(e, "render service", "Render service unavailable.", status_code=502)
 
 
 class EffectsGenerateRequest(BaseModel):
@@ -9408,7 +9423,7 @@ async def generate_effects_config(
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ Effects Generation Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/effects/generate")
 
 
 @app.post("/api/subtitle")
@@ -9600,7 +9615,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         # it is an answer about the clip, not a server error.
         if isinstance(e, HTTPException):
             raise
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/subtitle")
 
     if reservation_id:
         await _metering.commit_reservation(reservation_id)
@@ -9805,7 +9820,7 @@ async def add_hook(req: HookRequest, request: Request):
             print(f"❌ Hook Error: {e}")
             if reservation_id:
                 await _metering.release_reservation(reservation_id)
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _failed(e, "/api/hook")
 
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
@@ -9953,7 +9968,7 @@ async def translate_clip(
 
     except Exception as e:
         print(f"❌ Translation Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/translate")
 
     # AI Act art. 50(2): the voice in this file was synthesised, so the file
     # says so in a way a machine can read. Best-effort by design — see
@@ -10186,10 +10201,7 @@ def _vendor_error(response, context: str = "Upload-Post") -> HTTPException:
 def _post_failed(e: Exception, context: str) -> HTTPException:
     """A 500 for an unexpected error while posting: its text (paths, vendor
     URLs) stays in the log in cloud."""
-    print(f"❌ {context} exception: {type(e).__name__}: {e}")
-    if BILLING_ENABLED:
-        return HTTPException(status_code=500, detail="Posting failed. Please try again.")
-    return HTTPException(status_code=500, detail=str(e))
+    return _failed(e, f"{context} exception", "Posting failed. Please try again.")
 
 
 @app.post("/api/social/post")
@@ -10478,7 +10490,7 @@ async def get_social_user(request: Request):
             
             
         except Exception as e:
-             raise HTTPException(status_code=500, detail=str(e))
+             raise _failed(e, "/api/social/user")
 
 
 # --- Social analytics (thin proxies over Upload-Post) ---
@@ -11010,7 +11022,9 @@ async def thumbnail_analyze(
             await transcript_event.wait()
 
         if session.get("transcript_error"):
-            raise HTTPException(status_code=500, detail=f"Transcription failed: {session['transcript_error']}")
+            raise HTTPException(status_code=500, detail=(
+                "Transcription failed. Please try again." if BILLING_ENABLED
+                else f"Transcription failed: {session['transcript_error']}"))
 
         video_path = session["video_path"]
         if not video_path or not os.path.exists(video_path):
@@ -11085,7 +11099,7 @@ async def thumbnail_analyze(
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ Thumbnail Analyze Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/thumbnail/analyze")
 
 
 def _cloud_cfg():
@@ -11214,7 +11228,7 @@ async def thumbnail_titles(
 
     except Exception as e:
         print(f"❌ Thumbnail Titles Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/thumbnail/titles")
 
 
 @app.post("/api/thumbnail/generate")
@@ -11324,7 +11338,7 @@ async def thumbnail_generate(
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ Thumbnail Generate Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/thumbnail/generate")
 
 
 @app.get("/api/thumbnail/frames/{session_id}")
@@ -11401,7 +11415,7 @@ async def thumbnail_describe(
 
     except Exception as e:
         print(f"❌ Thumbnail Describe Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/thumbnail/describe")
 
 
 @app.post("/api/thumbnail/publish")
@@ -11636,7 +11650,7 @@ async def saasshorts_analyze(
         if reservation_id:
             await _metering.release_reservation(reservation_id)
         print(f"❌ [AI Shorts] saasshorts_analyze failed: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/saasshorts/analyze")
 
 
 class SaaSActorRequest(BaseModel):
@@ -11684,7 +11698,7 @@ async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/saasshorts/actor-upload")
 
 
 _ACTOR_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
@@ -11767,7 +11781,7 @@ async def saasshorts_actor_options(
 
     except Exception as e:
         print(f"❌ [AI Shorts] saasshorts_actor_options failed: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/saasshorts/actor-options")
 
 
 @app.get("/api/saasshorts/gallery")
@@ -11779,7 +11793,7 @@ async def saasshorts_video_gallery(limit: int = 50):
         return {"videos": videos, "total": len(videos)}
     except Exception as e:
         print(f"❌ [AI Shorts] saasshorts_video_gallery failed: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/saasshorts/gallery")
 
 
 class SaaSPostRequest(BaseModel):
@@ -12132,7 +12146,7 @@ async def saasshorts_actor_gallery(request: Request):
         return {"images": images}
     except Exception as e:
         print(f"❌ [AI Shorts] saasshorts_actor_gallery failed: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _failed(e, "/api/saasshorts/actor-gallery")
 
 
 class SaaSGenerateRequest(BaseModel):
@@ -12322,7 +12336,9 @@ async def saasshorts_generate(
             print(f"[SaaSShorts] ❌ Job {job_id} failed: {e}")
             if job_id in saas_jobs:
                 saas_jobs[job_id]["status"] = "failed"
-                saas_jobs[job_id]["logs"].append(f"Error: {str(e)}")
+                saas_jobs[job_id]["logs"].append(
+                    "Error: the video could not be generated. Please try again."
+                    if BILLING_ENABLED else f"Error: {str(e)}")
         finally:
             concurrency_semaphore.release()
 
