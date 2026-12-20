@@ -75,13 +75,16 @@ class CurrentUser:
     """
 
     def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None,
-                 watermark_free=False):
+                 watermark_free=False, scope=None):
         self.id = id
         self.email = email
         self.entitled = entitled
         self.plan = plan
         self.upload_post_profile = upload_post_profile
         self.watermark_free = watermark_free
+        # The scope of the API key that authenticated this request
+        # (cloud/scopes.py); None for a session or a hand-made key.
+        self.scope = scope
 
 
 SUSPENDED_DETAIL = "This account is suspended. Contact info@openshorts.app."
@@ -205,8 +208,11 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
                 "call this endpoint. Use the MCP tools, or create an API key in the "
                 "dashboard for full API access."))
         async with database.session() as session:
-            return await _refuse_banned(session, user_id,
-                                        await _load_current_user(session, user_id))
+            current = await _refuse_banned(session, user_id,
+                                           await _load_current_user(session, user_id))
+        if current is not None:
+            current.scope = scope
+        return current
 
     if not token:
         return None
