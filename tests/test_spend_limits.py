@@ -617,3 +617,40 @@ def test_free_ai_edit_allowance_is_read_from_the_ledger(monkeypatch):
         assert asyncio.run(app_module._ai_edit_minutes(None, "j")) == 0
     monkeypatch.setattr(app_module, "_ai_edit_counts", {})  # a restart
     assert asyncio.run(app_module._ai_edit_minutes(None, "j")) == config.MANAGED_ANALYSIS_MINUTES
+
+
+def test_free_ai_edits_sent_together_take_only_the_allowance(monkeypatch):
+    """Ten edits at once used to all read the same count before any of them
+    recorded its row, and each got a free one."""
+    rows = []
+
+    class _M:
+        @staticmethod
+        async def free_actions_today(uid, job_type):
+            n = sum(1 for r in rows if r == (uid, job_type))
+            await asyncio.sleep(0.01)          # the database round trip
+            return n
+
+        @staticmethod
+        async def record_free_action(uid, job_id, job_type):
+            await asyncio.sleep(0.01)
+            rows.append((uid, job_type))
+
+    async def _owner(request):
+        return "u1"
+
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "_cloud_config", config)
+    monkeypatch.setattr(app_module, "_metering", _M)
+    monkeypatch.setattr(app_module, "_owner_id", _owner)
+    monkeypatch.setattr(app_module, "_ai_edit_counts", {})
+    monkeypatch.setattr(app_module, "_ai_edit_locks", {})
+
+    async def burst():
+        return await asyncio.gather(*[app_module._ai_edit_minutes(None, "j") for _ in range(10)])
+
+    minutes = asyncio.run(burst())
+    free = config.AI_EDITS_FREE_PER_DAY
+    assert len(rows) == free
+    assert sorted(minutes) == sorted([config.EDITOR_ACTION_MINUTES] * free
+                                     + [config.MANAGED_ANALYSIS_MINUTES] * (10 - free))
