@@ -254,3 +254,23 @@ class TestRefreshAndRevoke:
         c, _ = self._client(monkeypatch, [key])
         assert c.post("/oauth/revoke", data={"token": "osk_" + "z" * 40}).status_code == 200
         assert key.revoked_at is None
+
+
+def test_refresh_forgets_the_old_access_token_at_once(monkeypatch):
+    """The owner check of a GET remembers a credential for OWNER_ID_TTL: the
+    secret a refresh replaces must stop there too, not only at the database."""
+    from types import SimpleNamespace
+    from cloud import owner_cache
+    forgotten = []
+    monkeypatch.setattr(owner_cache, "forget_user", forgotten.append)
+    rt = SimpleNamespace(client_id="c1", api_key_id="k1", last_used_at=None)
+    key = SimpleNamespace(id="k1", key_hash="old", prefix="osk_old", revoked_at=None,
+                          scope="openshorts", name="Claude · connected via OAuth", user_id="u1")
+    sess = _FakeSession([rt, key])
+    monkeypatch.setattr(mcp_oauth.database, "session", lambda: sess)
+    app = FastAPI()
+    app.include_router(mcp_oauth.router)
+    r = TestClient(app).post("/oauth/token", data={"grant_type": "refresh_token",
+                                                   "refresh_token": "osr_x", "client_id": "c1"})
+    assert r.status_code == 200, r.text
+    assert forgotten == ["u1"]
