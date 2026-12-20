@@ -210,3 +210,40 @@ def test_a_session_jwt_without_expiry_or_subject_is_refused(monkeypatch):
     expired = pyjwt.encode({"sub": UID, "exp": datetime.now(timezone.utc) - timedelta(seconds=5)},
                            SECRET_JWT, algorithm=auth.JWT_ALGO)
     assert auth._decode_jwt(expired) is None
+
+
+# --- 7. A missing job and someone else's job get the same answer -------------
+
+def test_missing_and_foreign_jobs_are_indistinguishable(monkeypatch, tmp_path):
+    import uuid
+    import httpx
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+
+    async def _caller(request):
+        return "someone"
+
+    async def _nothing(*a, **kw):
+        return None
+
+    monkeypatch.setattr(app_module, "_owner_id_from_request", _caller)
+    monkeypatch.setattr(app_module, "_ensure_job_files", _nothing)
+    monkeypatch.setattr(app_module, "require_managed_entitlement", _nothing)
+    foreign, missing = str(uuid.uuid4()), str(uuid.uuid4())
+    app_module.jobs[foreign] = {"user_id": "owner-1", "status": "completed", "logs": [],
+                                "output_dir": str(tmp_path / foreign)}
+
+    def _ask(job_id):
+        async def _do():
+            transport = httpx.ASGITransport(app=app_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                return [await c.get(f"/api/status/{job_id}"),
+                        await c.get(f"/api/clip/{job_id}/0/transcript"),
+                        await c.post("/api/subtitle", json={"job_id": job_id, "clip_index": 0})]
+        return [(r.status_code, r.json()) for r in asyncio.run(_do())]
+    try:
+        theirs, nobodys = _ask(foreign), _ask(missing)
+    finally:
+        app_module.jobs.pop(foreign, None)
+    assert theirs == nobodys
+    assert all(answer == (404, {"detail": "Not found"}) for answer in theirs)

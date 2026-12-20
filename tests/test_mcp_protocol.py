@@ -118,7 +118,7 @@ class TestExpiredJobs:
                 on_disk.append(True)
                 return httpx.Response(200, json={"status": "completed"})
             if not on_disk:
-                return httpx.Response(404, json={"detail": "Job not found"})
+                return httpx.Response(404, json={"detail": "Not found"})
             return httpx.Response(200, json={"status": "completed", "result": {"clips": []}})
         return httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                  base_url="http://api"), calls

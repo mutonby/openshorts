@@ -500,7 +500,7 @@ async def _tool_create_upload(client, args):
 
 async def _job_call(client, method, path, job_id, **kw):
     # Cloud jobs leave local disk an hour after they finish (their clips live
-    # on in R2), so an agent coming back later gets 404 "Job not found". Bring
+    # on in R2), so an agent coming back later gets a 404. Bring
     # the project back the way the dashboard reopens one, then retry once.
     send = getattr(client, method.lower())
     resp = await send(path, **kw)
