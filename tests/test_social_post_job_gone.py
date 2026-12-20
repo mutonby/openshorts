@@ -33,7 +33,7 @@ def test_job_dropped_during_key_resolution_is_a_404(monkeypatch):
     finally:
         app_module.jobs.pop(job_id, None)
     assert resp.status_code == 404
-    assert resp.json()["detail"] == "Job not found"
+    assert resp.json()["detail"] == "Not found"
 
 
 def test_a_clip_pointing_at_a_file_never_written_posts_the_one_it_has(tmp_path, monkeypatch):

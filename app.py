@@ -999,7 +999,9 @@ async def _assert_job_owner(request, record):
     job/session record.
 
     No-op for self-host (BILLING off: BYOK jobs never set ``user_id``). Returns
-    404 rather than 403 so a non-owner can't even confirm the id exists. UUID
+    404 "Not found" rather than 403 so a non-owner can't even confirm the id
+    exists: the same answer a job that does not exist gets, so a route never
+    answers a missing job with a message of its own. UUID
     ids already make these stores hard to enumerate; this closes the gap for a
     shared/leaked id (job ids travel in every /videos link).
 
@@ -2039,7 +2041,7 @@ def _recover_jobs_from_disk():
 
     Jobs live in memory, so a restart used to orphan finished clips that are
     still on disk: the frontend restores the job_id from localStorage but every
-    endpoint answers 404 "Job not found". Rebuild a minimal completed record
+    endpoint answers 404 "Not found". Rebuild a minimal completed record
     for each job directory that has a metadata JSON.
     """
     recovered = 0
@@ -7406,7 +7408,7 @@ async def get_status(job_id: str, request: Request):
     if job is None:
         job = _job_view_from_disk(job_id)
     if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     await _assert_job_owner(request, job)
     _logs_view = _visible_logs_timed(job['logs'])
@@ -7561,7 +7563,7 @@ async def get_source_url(job_id: str, request: Request):
         if BILLING_ENABLED:
             owner = await _media_owner("videos", job_id) if _JOB_ID_RE.match(job_id or "") else None
             if owner is None:
-                raise HTTPException(status_code=404, detail="Source not found")
+                raise HTTPException(status_code=404, detail="Not found")
             await _assert_disk_job_owner(request, job_id)
             if await _archived_source(job_id) is None:
                 raise HTTPException(status_code=404, detail="Source not found")
@@ -7639,7 +7641,7 @@ async def download_all_clips(job_id: str, request: Request):
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
     if not json_files:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     with open(json_files[0], 'r', encoding='utf-8') as f:
         data = json.load(f)
@@ -7940,7 +7942,7 @@ async def edit_clip(
 
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
@@ -8155,7 +8157,7 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
     """Return word-level captions for a specific clip, formatted for Remotion."""
     await _ensure_job_files(job_id, request)
     if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     await _assert_job_owner(request, jobs[job_id])
     output_dir = os.path.join(OUTPUT_DIR, job_id)
@@ -8265,7 +8267,7 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
     cuts outside the original range."""
     await _ensure_job_files(job_id, request)
     if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[job_id]
     await _assert_job_owner(request, job)
 
@@ -8385,7 +8387,7 @@ async def rerender_clip(req: RerenderRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
 
@@ -8635,7 +8637,7 @@ async def set_clip_mode(req: ClipModeRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
     if job.get('status') != 'completed':
@@ -8873,7 +8875,7 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(job_id, request)
     if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[job_id]
     await _assert_job_owner(request, job)
     # An hourly editor budget of its own: each call cuts the clip from
@@ -9040,7 +9042,7 @@ async def reframe_clip(req: ReframeRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
 
@@ -9230,7 +9232,7 @@ async def _check_render_body(request, body):
         props["videoUrl"] = video_url
         record = _job_record(job_id)
         if record is None:
-            raise HTTPException(status_code=404, detail="Job not found")
+            raise HTTPException(status_code=404, detail="Not found")
         await _assert_job_owner(request, record)
         # Only a file /videos would serve to this caller: the render reads the
         # disk directly, so on a free job the clean twin would come back out
@@ -9305,7 +9307,7 @@ async def generate_effects_config(
 
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
@@ -9422,7 +9424,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     
     # Reload job data from disk just in case metadata was updated
     job = jobs[req.job_id]
@@ -9657,7 +9659,7 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
     _check_editor_rate(await _owner_id(request))
@@ -9722,7 +9724,7 @@ async def add_hook(req: HookRequest, request: Request):
     await require_managed_entitlement(request)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
@@ -9880,7 +9882,7 @@ async def translate_clip(
 
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     job = jobs[req.job_id]
     await _assert_job_owner(request, job)
@@ -10195,7 +10197,7 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
     req.platforms = _checked_platforms(req.platforms)
     await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     # Resolve the Upload-Post key + profile. For managed users the server key is
     # used and their own profile is forced (body api_key / user_id are ignored).
@@ -10207,7 +10209,7 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
     # The awaits above can let cleanup or an account delete drop the job.
     job = jobs.get(req.job_id)
     if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
     await _assert_job_owner(request, job)
     if not isinstance(job.get('result'), dict) or 'clips' not in job['result']:
         raise HTTPException(status_code=400, detail="Job result not available")
@@ -11796,7 +11798,7 @@ async def saasshorts_post_to_socials(req: SaaSPostRequest, request: Request):
     """Post an AI Shorts video to social media via Upload-Post."""
     req.platforms = _checked_platforms(req.platforms)
     if req.job_id not in saas_jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=404, detail="Not found")
 
     upload_key, forced_profile = await resolve_upload_post(request, req.api_key)
     if not upload_key:
