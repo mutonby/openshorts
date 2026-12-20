@@ -110,6 +110,15 @@ class TestCloudModeAuth:
         assert resp.headers.get("www-authenticate").startswith("Bearer resource_metadata=")
         assert "/.well-known/oauth-protected-resource" in resp.headers.get("www-authenticate")
         assert "osk_" in resp.json()["error"]  # the fix is named in the message
+        assert resp.headers.get("cache-control") == "no-store"
+
+    def test_401_names_the_public_origin_not_a_foreign_host(self, monkeypatch):
+        monkeypatch.setenv("BILLING_ENABLED", "1")
+        monkeypatch.setenv("PUBLIC_API_URL", "https://api.example.com")
+        resp = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == (
+            'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"')
 
     def test_resolvable_user_passes(self, monkeypatch):
         monkeypatch.setenv("BILLING_ENABLED", "1")
