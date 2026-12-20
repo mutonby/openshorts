@@ -818,10 +818,20 @@ def is_youtube_url(url):
     5-10x faster from the server's own IP than through the ISP proxies."""
     try:
         from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except Exception:
-        return True
-    return host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
+        return False
+    # The domain itself or a subdomain of it: a host that only ends in the
+    # same letters is another site, with none of YouTube's routes.
+    return any(host == d or host.endswith("." + d) for d in
+               ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
+
+
+# A link of another site is fetched only by yt-dlp's own downloaders, never
+# ranged through ffmpeg; a capped one stops at a byte budget (generic_source.py).
+from generic_source import (GenericSourceRefused, SourceByteCapReached,  # noqa: E402
+                            byte_budget_hook as _byte_budget_hook,
+                            generic_byte_budget, keep_capped_part as _keep_capped_part)
 
 
 # A ranged download is ffmpeg reading each stream in one long HTTP request
@@ -1631,6 +1641,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # SSRF guard: block non-http(s) schemes and private/loopback/metadata hosts
     # before handing the URL to yt-dlp.
     from security_utils import assert_public_url
+    import ssrf_guard
     assert_public_url(url)
     # Throwaway hosts agents fall back to (tmpfiles.org) hand out short-lived
     # signed links; refresh through the host's page so yt-dlp gets the file.
@@ -1770,6 +1781,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # proxy and a job stuck downloading for tens of minutes. Past the cap (or
     # with no known duration) only the paid range plus a margin is fetched;
     # cap_source_duration still makes the exact cut afterwards.
+    # A link of another site: fetched by yt-dlp's own downloaders only, never
+    # ranged (GENERIC_SOURCE_MBPS).
+    _generic = not is_youtube_url(url)
     _range_cap = None
     if cap_minutes is not None:
         _range_cap = float(cap_minutes) * 60.0 + 60.0
@@ -1800,7 +1814,17 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             }
             # Own thread: the guard is per thread, so it is entered again here.
             import ssrf_guard
-            with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
+            scope = contextlib.ExitStack()
+            if _generic:
+                # As the download itself (_attempt): own downloaders only, no
+                # infrastructure but this route's proxy, the same budget.
+                scope.enter_context(ssrf_guard.exempt_only([proxy] if proxy else []))
+                scope.enter_context(ssrf_guard.native_fetch_only())
+                opts['external_downloader'] = {'default': 'native'}
+                if _range_cap:
+                    opts['progress_hooks'] = [_byte_budget_hook(
+                        generic_byte_budget(_range_cap, info.get('duration')))]
+            with scope, ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.process_ie_result(copy.deepcopy(info), download=True)
             path = ((res.get('requested_downloads') or [{}])[0].get('filepath')
                     or res.get('filepath'))
@@ -1812,6 +1836,17 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                   f"transcribing once the video is in.")
 
     def _attempt(extractor_args, fmt, proxy, cookies=True, info=None):
+        if not _generic:
+            return _fetch(extractor_args, fmt, proxy, cookies, info)
+        # A link of another site: yt-dlp's own downloaders only, and of the
+        # infrastructure only this route's proxy resolves (a redirect to the
+        # PO-token provider or another proxy is refused like any internal
+        # address).
+        import ssrf_guard
+        with ssrf_guard.exempt_only([proxy] if proxy else []), ssrf_guard.native_fetch_only():
+            return _fetch(extractor_args, fmt, proxy, cookies, info)
+
+    def _fetch(extractor_args, fmt, proxy, cookies=True, info=None):
         _dl_bytes["total"] = 0
         _dl_bytes["partial"] = 0
         # Extracted ONCE, unprocessed, and handed to the download below: a
@@ -1842,11 +1877,16 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # on a 19-min cap took 8 min ranged against ~30 s whole (prod,
         # 25-sep-2026); a finished 6.7 h livestream is ~13 GB whole.
         ranged = False
+        budget = None
         # A light copy is fetched whole (a tenth of the bytes) and cut after:
         # a ranged fetch crawls through ffmpeg and may be cut short.
         if _range_cap and not isinstance(light_out, dict):
             _dur = info.get('duration')
-            ranged = not _dur or float(_dur) > max(3 * _range_cap, _range_cap + 2700)
+            if _generic:
+                # Never through ffmpeg: whole, natively, up to a byte budget.
+                budget = generic_byte_budget(_range_cap, _dur)
+            else:
+                ranged = not _dur or float(_dur) > max(3 * _range_cap, _range_cap + 2700)
         # Once per download, and not on the per-GB proxy (that is paid bytes,
         # and it is the last resort anyway). Not for a ranged download either:
         # the early audio would be the whole source.
@@ -1865,6 +1905,13 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             'merge_output_format': 'mp4', 'overwrites': True,
             'progress_hooks': [_progress_hook],
         }
+        if _generic:
+            # HLS through yt-dlp's own downloader, never ffmpeg's; what still
+            # needs a program raises (ssrf_guard.native_fetch_only).
+            dl_opts['external_downloader'] = {'default': 'native'}
+            if budget:
+                dl_opts['progress_hooks'] = [_progress_hook,
+                                             _byte_budget_hook(budget, seconds=_range_cap)]
         _dl_bytes["ranged"] = ranged
         # What a ranged fetch must bring back: the whole range when the source
         # is known to be longer (always, when ranged with a duration).
@@ -1876,12 +1923,17 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                   f": downloading only the first {_range_cap / 60:.0f} min.")
         guard = RangedFetchGuard(output_dir) if ranged else None
         final = os.path.join(output_dir, f'{sanitized}.mp4')
+        capped_files = None
         try:
             with (guard or contextlib.nullcontext()), yt_dlp.YoutubeDL(dl_opts) as ydl:
                 if info.get('_type', 'video') == 'video' and info.get('formats'):
                     ydl.process_ie_result(info, download=True)
                 else:
                     ydl.download([url])
+        except SourceByteCapReached as e:
+            # Only the names: the exception's frames hold the file yt-dlp was
+            # writing open until they go.
+            capped_files = list(e.files)
         except Exception:
             if not (guard and guard.fired):
                 raise
@@ -1893,6 +1945,28 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             # on disk came through this route (the per-GB ledger reads it).
             if os.path.exists(final) and not (_dl_bytes["total"] + _dl_bytes["partial"]):
                 _dl_bytes["total"] = os.path.getsize(final)
+        if capped_files is not None:
+            import gc
+            gc.collect()
+            _dl_bytes["partial"] = 0
+            _dl_bytes["total"] = sum(os.path.getsize(p) for p in capped_files if os.path.exists(p))
+            print(f"✂️ Source is longer than the paid minutes: keeping the first "
+                  f"{_range_cap / 60:.0f} min of what came in.")
+            _keep_capped_part(capped_files, final, _range_cap)
+        if _generic:
+            # Whatever a link of another site brought in is opened by ffmpeg,
+            # ffprobe and OpenCV from here on (the file the caller picks: the
+            # title's .mp4): only as a plain media file.
+            import ssrf_guard
+            for name in os.listdir(output_dir):
+                path = os.path.join(output_dir, name)
+                if (name.startswith(sanitized) and name.endswith('.mp4')
+                        and os.path.isfile(path)):
+                    try:
+                        ssrf_guard.assert_plain_media_file(path)
+                    except ValueError as e:
+                        os.remove(path)
+                        raise GenericSourceRefused(str(e)) from e
         slow = bool(guard and guard.fired)
         want = _dl_bytes.get("want_seconds") or 0
         if want or slow:
@@ -2109,6 +2183,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                     break
                 time.sleep(3)
         if sanitized_title is not None:
+            break
+        if isinstance(last_err, (GenericSourceRefused, ssrf_guard.ExternalFetchRefused)):
+            # What the link leads to, not the route: every exit gets the same.
             break
         if (not youtube and proxy is not None and last_err is not None
                 and not exit_refused(last_err)):

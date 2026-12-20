@@ -112,7 +112,7 @@ def test_yt_dlp_redirect_into_the_network_is_not_followed(monkeypatch):
     internal = _serve(Internal)
     Entry.location = f"http://localhost:{internal.server_port}/latest/meta-data"
     entry = _serve(Entry)
-    monkeypatch.setenv("SSRF_ALLOW_HOSTS", "127.0.0.1")
+    monkeypatch.setenv("SSRF_ALLOW_HOSTS", f"127.0.0.1:{entry.server_port}")
     try:
         opts = {"quiet": True, "no_warnings": True, "skip_download": True,
                 "retries": 0, "extractor_retries": 0, "socket_timeout": 5}

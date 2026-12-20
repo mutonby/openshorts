@@ -17,7 +17,12 @@ STATICS = ["http://s1", "http://s2"]
 @pytest.fixture(autouse=True)
 def env(tmp_path, monkeypatch):
     import security_utils
+    import ssrf_guard
     monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
+    # The fake download writes no real video; the check that a link of another
+    # site brought in a plain media file has its own tests
+    # (test_generic_source_fetch.py).
+    monkeypatch.setattr(ssrf_guard, "assert_plain_media_file", lambda path, timeout=60: None)
     monkeypatch.setenv("YT_ACCOUNT_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(yt_account, "MIN_INTERVAL", 0.0)
     monkeypatch.setenv("STATIC_PROXY_URLS", ",".join(STATICS))

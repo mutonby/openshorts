@@ -267,6 +267,30 @@ exits 0, so the attempt used to "succeed" with the first minutes only.
   attempt fails like any other.
 
 
+## Links of other sites (`generic_source.py`)
+
+A link that is not YouTube (a direct file, a page the generic extractor
+reads, Vimeo, Twitch..) is fetched by yt-dlp's own downloaders only
+(`ssrf_guard.native_fetch_only`, `external_downloader: native`): a download
+handed to ffmpeg resolves names, follows redirects and reads playlists where
+the connect-time guard cannot see. So it is never ranged; a stream only
+ffmpeg could read (a live HLS, rtmp) is refused, and the user is told to
+upload the file.
+- With a cap on the minutes (`SOURCE_CAP_MINUTES`, `MAX_SOURCE_MINUTES`, an
+  in-API `cap_minutes`) the fetch stops at a byte budget,
+  `GENERIC_SOURCE_MBPS` (40) times those seconds (`generic_byte_budget`), or,
+  for a muxed stream in fragments of known length, once it holds those
+  seconds. The part that came in is remuxed locally and cut to the cap
+  (`keep_capped_part`); one that does not play on its own (an mp4 whose index
+  comes at the end) is refused.
+- Whatever such a link brought in is opened only as a plain media container
+  (`ssrf_guard.assert_plain_media_file`, no network) before anything else
+  reads it: a playlist or manifest dressed as a video is refused unread.
+- Of the infrastructure the guard lets through, such a fetch reaches only its
+  own route's proxy (`ssrf_guard.exempt_only`), never the PO-token provider.
+  Everywhere, a configured host is let through on its own port only.
+
+
 ## Download cache (`source_cache.py`)
 
 Many users clip the same popular YouTube videos within hours of each other,
