@@ -17,10 +17,17 @@ the process) nothing changes.
 
 Hosts the deployment itself configures (download proxies, the PO-token
 provider) may legitimately be private; they are read from their env vars and
-let through, plus anything listed in ``SSRF_ALLOW_HOSTS``.
+let through, plus anything listed in ``SSRF_ALLOW_HOSTS``. Each one only on
+the port it was configured with (a bare ``SSRF_ALLOW_HOSTS`` name: 80 and
+443): naming a proxy is not a pass for every service on that machine. A
+fetch that has no business with them narrows the list further
+(``exempt_only``): a link of another site never reaches the PO-token
+provider, whatever it redirects to.
 
 Name resolution done by another program (ffmpeg, node) is out of reach of a
-Python hook; ``assert_public_urls`` covers the URLs handed to those.
+Python hook: a fetch of a link nobody vetted stays inside yt-dlp's own
+downloaders (``native_fetch_only``), and ``assert_public_urls`` covers the
+URLs handed to the programs that remain.
 """
 from __future__ import annotations
 
@@ -45,24 +52,97 @@ class BlockedAddressError(socket.gaierror):
     """A guarded lookup that only resolved to non-public addresses."""
 
 
-def _host_of(item: str):
-    item = item.strip()
+_DEFAULT_PORTS = {"http": 80, "https": 443, "socks": 1080, "socks4": 1080,
+                  "socks4a": 1080, "socks5": 1080, "socks5h": 1080}
+
+
+def _norm_host(host) -> str:
+    if isinstance(host, (bytes, bytearray)):
+        host = host.decode(errors="replace")
+    return str(host or "").strip().strip("[]").lower().rstrip(".")
+
+
+def _norm_port(port):
+    """The port a lookup is for, as an int; None when it names none."""
+    if isinstance(port, (bytes, bytearray)):
+        port = port.decode(errors="replace")
+    if isinstance(port, int):
+        return port
+    if isinstance(port, str):
+        port = port.strip().lower()
+        if port.isdigit():
+            return int(port)
+        return _DEFAULT_PORTS.get(port)
+    return None
+
+
+def _pairs_of(item: str):
+    """``{(host, port)}`` an allowlist entry stands for. A URL or ``host:port``
+    names one port (the scheme's default when it has none); a bare name, only
+    possible in ``SSRF_ALLOW_HOSTS``, the web ports."""
+    item = (item or "").strip()
     if not item:
-        return None
+        return set()
     try:
-        return urlparse(item if "://" in item else f"//{item}").hostname
+        parsed = urlparse(item if "://" in item else f"//{item}")
+        host, port = parsed.hostname, parsed.port
     except ValueError:
-        return None
+        return set()
+    if not host:
+        return set()
+    host = _norm_host(host)
+    if port is not None:
+        return {(host, port)}
+    default = _DEFAULT_PORTS.get((parsed.scheme or "").lower())
+    if default is not None:
+        return {(host, default)}
+    return {(host, 80), (host, 443)}
+
+
+def _configured_pairs() -> set:
+    pairs = set()
+    for var in _ALLOW_ENV:
+        for item in os.environ.get(var, "").split(","):
+            pairs |= _pairs_of(item)
+    return pairs
+
+
+def allowed_pairs() -> set:
+    """``{(host, port)}`` that resolve to anything inside the guard: the
+    configured infrastructure, narrowed by an ``exempt_only`` in force."""
+    pairs = _configured_pairs()
+    only = getattr(_state, "only", None)
+    if only is not None:
+        pairs &= only
+    return pairs
 
 
 def allowed_hosts() -> set:
-    hosts = set()
-    for var in _ALLOW_ENV:
-        for item in os.environ.get(var, "").split(","):
-            host = _host_of(item)
-            if host:
-                hosts.add(host.lower().rstrip("."))
-    return hosts
+    """Host names of ``allowed_pairs`` (whatever their port)."""
+    return {host for host, _port in allowed_pairs()}
+
+
+def is_allowed(host, port) -> bool:
+    port = _norm_port(port)
+    return port is not None and (_norm_host(host), port) in allowed_pairs()
+
+
+@contextlib.contextmanager
+def exempt_only(urls):
+    """On this thread, for the duration, of the configured infrastructure only
+    the endpoints of ``urls`` (a proxy this fetch goes through) resolve to a
+    private address; the rest (the PO-token provider, the other proxies) are
+    as off limits as any internal host. Nests: the inner list is narrowed by
+    the outer one."""
+    pairs = set()
+    for url in urls or ():
+        pairs |= _pairs_of(url) if url else set()
+    before = getattr(_state, "only", None)
+    _state.only = pairs if before is None else (before & pairs)
+    try:
+        yield
+    finally:
+        _state.only = before
 
 
 def active() -> bool:
@@ -73,9 +153,8 @@ def _guarded_getaddrinfo(host, port, *args, **kwargs):
     infos = _original_getaddrinfo(host, port, *args, **kwargs)
     if not active() or host is None:
         return infos
-    name = host.decode() if isinstance(host, (bytes, bytearray)) else str(host)
-    name = name.strip("[]").lower().rstrip(".")
-    if not name or name in allowed_hosts():
+    name = _norm_host(host)
+    if not name or is_allowed(name, port):
         return infos
     public = [info for info in infos if _ip_is_public(info[4][0])]
     if not public:
@@ -103,6 +182,81 @@ def guarded():
         yield
     finally:
         _state.depth -= 1
+
+
+class ExternalFetchRefused(Exception):
+    """yt-dlp was about to hand a download under ``native_fetch_only`` to a
+    program of its own (ffmpeg, rtmpdump, curl..), which resolves names and
+    follows redirects where this guard cannot see. Not an ``OSError``: yt-dlp
+    lets it through unwrapped."""
+
+
+_native_installed = False
+
+
+def _install_native_only():
+    """Patch, once, the entry points through which yt-dlp starts a download
+    in another program: every ``ExternalFD`` (ffmpeg included, also when the
+    native HLS downloader delegates to it) and rtmpdump. Inert outside
+    ``native_fetch_only``."""
+    global _native_installed
+    with _install_lock:
+        if _native_installed:
+            return
+        from yt_dlp.downloader import external, rtmp
+
+        def refusing(original):
+            def real_download(self, filename, info_dict):
+                if getattr(_state, "native_only", 0) > 0:
+                    raise ExternalFetchRefused(
+                        "This stream can only be fetched by an external program, "
+                        "which is not allowed for this link. Upload the file instead.")
+                return original(self, filename, info_dict)
+            real_download.__wrapped__ = original
+            return real_download
+
+        for cls in (external.ExternalFD, rtmp.RtmpFD):
+            cls.real_download = refusing(cls.real_download)
+        _native_installed = True
+
+
+@contextlib.contextmanager
+def native_fetch_only():
+    """On this thread, for the duration, yt-dlp downloads only with its own
+    Python downloaders (HTTP, HLS, DASH fragments), whose every connection
+    passes ``guarded()``; one that would start ffmpeg or another program
+    raises ``ExternalFetchRefused`` instead. Pair it with the yt-dlp option
+    ``external_downloader={'default': 'native'}`` so HLS picks the native
+    downloader rather than ffmpeg whenever it can."""
+    _install_native_only()
+    _state.native_only = getattr(_state, "native_only", 0) + 1
+    try:
+        yield
+    finally:
+        _state.native_only -= 1
+
+
+# Containers a fetched file may be opened as. No playlist or manifest format
+# (hls, dash, concat..): those make ffmpeg fetch further URLs of the file's own
+# choosing, so a "video" that is one of them is refused, not opened.
+PLAIN_MEDIA_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,flv,"
+                       "asf,mp3,wav,aac,ogg,flac")
+
+
+def assert_plain_media_file(path: str, timeout: int = 60) -> None:
+    """Raise ``ValueError`` unless ``path`` opens as a plain media container,
+    read with no network access at all. For a file fetched from a link nobody
+    vetted, before any other ffmpeg, ffprobe or OpenCV call reads it: a
+    playlist or manifest dressed as a video would have them fetch its URLs."""
+    import subprocess
+    try:
+        subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+             "-format_whitelist", PLAIN_MEDIA_FORMATS,
+             "-show_entries", "format=format_name", "-of", "csv=p=0", "file:" + os.path.abspath(path)],
+            check=True, capture_output=True, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+        raise ValueError("The link did not lead to a video file this tool can read.") from e
 
 
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -166,7 +320,12 @@ def assert_public_urls(info) -> None:
             url = fmt.get(key)
             if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in seen:
                 seen.add(url)
-                host = (urlparse(url).hostname or "").lower().rstrip(".")
-                if host and host in allowed_hosts():
+                try:
+                    parsed = urlparse(url)
+                    host, port = parsed.hostname, parsed.port or _DEFAULT_PORTS.get(parsed.scheme)
+                except ValueError:
+                    host = port = None
+                if host and is_allowed(host, port):
                     continue
                 assert_public_url(url)
+
