@@ -1662,6 +1662,41 @@ def _canonical_clip_file(output_dir, base_name, index):
     return os.path.basename(max(derived, key=os.path.getmtime))
 
 
+# What the clip editor puts in front of a clip's clean name, any number of
+# times: captions, hooks (hook_ is the legacy manual one), recuts and pro mode,
+# AI edits, dubs, and the free plan's marked copy. Every derivation of a clip
+# keeps the clean name as its tail.
+_CLIP_CHAIN_PREFIXES = re.compile(
+    r'(?:subtitled_\d+_|hooked_\d+_|hook_|recut_\d+_(?:[0-9a-f]+_)?|edited_'
+    r'|translated_[a-z]{2,3}_|wm_)*')
+
+
+def _clip_input_file(job_id, clip_index, asked):
+    """The file a client names as an editor action's input (``input_filename``),
+    once it is known to be one of clip ``clip_index``'s own files: its clean
+    reframe or a derivation of it. Never the source, an upload, a scratch file
+    or another clip's file: the actions that take this name are metered by the
+    clip, not by what they are given to work on. A 400 otherwise.
+
+    Only the name is checked here; the callers' walk-backs and ``_deliver``
+    still decide what a free job's clip is built from and served as."""
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    if not json_files:
+        raise HTTPException(status_code=404, detail="Metadata not found")
+    base_name = os.path.basename(json_files[0])[:-len("_metadata.json")]
+    try:
+        index = int(clip_index)
+    except (TypeError, ValueError):
+        index = -1
+    clean = f"{base_name}_clip_{index + 1}.mp4"
+    name = os.path.basename(str(asked or "").split("?", 1)[0])
+    if (index >= 0 and name.endswith(clean)
+            and _CLIP_CHAIN_PREFIXES.fullmatch(name[:-len(clean)])):
+        return name
+    raise HTTPException(status_code=400, detail="input_filename is not a file of this clip.")
+
+
 def _clips_actually_rendered(job_id, output_dir, base_name, clips):
     """Keep only the clips whose file is really on disk. Returns (kept, missing).
 
@@ -7973,8 +8008,7 @@ async def edit_clip(
     try:
         # Resolve Input Path: Prefer explict input_filename from frontend (chaining edits)
         if req.input_filename:
-            # Security: Ensure just a filename, no paths
-            safe_name = os.path.basename(req.input_filename)
+            safe_name = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
             input_path = os.path.join(OUTPUT_DIR, req.job_id, safe_name)
             filename = safe_name
         else:
@@ -8612,7 +8646,8 @@ def _served_clip_file(job, output_dir, base_name, clip, index, asked=None):
     # What the caller names has to be a file of THIS clip: every derivation
     # keeps the clean name as its tail.
     asked = os.path.basename(str(asked or ''))
-    candidates = [asked if asked.endswith(clean) else None,
+    candidates = [asked if (asked.endswith(clean) and _CLIP_CHAIN_PREFIXES.fullmatch(
+                      asked[:-len(clean)])) else None,
                   mem.get('video_url'), clip.get('video_url'),
                   _canonical_clip_file(output_dir, base_name, index)]
     for candidate in candidates:
@@ -9336,7 +9371,7 @@ async def generate_effects_config(
     try:
         # Resolve input path
         if req.input_filename:
-            safe_name = os.path.basename(req.input_filename)
+            safe_name = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
             input_path = os.path.join(OUTPUT_DIR, req.job_id, safe_name)
         else:
             clip = job['result']['clips'][req.clip_index]
@@ -9501,7 +9536,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # Video Path
     if req.input_filename:
         # Use chained file
-        filename = os.path.basename(req.input_filename)
+        filename = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
     else:
         # Fallback to standard naming
         filename = clip_data.get('video_url', '').split('/')[-1]
@@ -9689,11 +9724,13 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     if req.clip_index < 0 or req.clip_index >= len(clips):
         raise HTTPException(status_code=404, detail="Clip not found")
 
-    filename = os.path.basename(
-        req.input_filename
-        or (clips[req.clip_index].get('video_url') or '').split('/')[-1]
-        or f"{os.path.basename(json_files[0]).replace('_metadata.json', '')}"
-           f"_clip_{req.clip_index + 1}.mp4")
+    if req.input_filename:
+        filename = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
+    else:
+        filename = os.path.basename(
+            (clips[req.clip_index].get('video_url') or '').split('/')[-1]
+            or f"{os.path.basename(json_files[0]).replace('_metadata.json', '')}"
+               f"_clip_{req.clip_index + 1}.mp4")
 
     # Same walk-back the burn path uses, so this undoes any number of restyles.
     filename = await asyncio.to_thread(_strip_burned_captions, output_dir, filename)
@@ -9760,7 +9797,7 @@ async def add_hook(req: HookRequest, request: Request):
     
     # Video Path
     if req.input_filename:
-        filename = os.path.basename(req.input_filename)
+        filename = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
     else:
         filename = clip_data.get('video_url', '').split('/')[-1]
         if not filename:
@@ -9931,7 +9968,7 @@ async def translate_clip(
 
     # Video Path
     if req.input_filename:
-        filename = os.path.basename(req.input_filename)
+        filename = _clip_input_file(req.job_id, req.clip_index, req.input_filename)
     else:
         filename = clip_data.get('video_url', '').split('/')[-1]
         if not filename:
