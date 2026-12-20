@@ -15,12 +15,36 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
     rawProps as unknown as ShortVideoProps;
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      {/* Layer 1: Base video with optional zoom/color effects */}
+      {/* Layer 1: Base video with optional zoom/color effects.
+          Guard against an empty src so @remotion/media doesn't throw
+          "No src passed" when a render job has no source video. */}
       <VideoEffects config={effects}>
-        <Video
-          src={videoUrl}
-          style={{ width: "100%", height: "100%", objectFit: "cover" }}
-        />
+        {videoUrl ? (
+          <Video
+            src={videoUrl}
+            style={{ width: "100%", height: "100%", objectFit: "cover" }}
+          />
+        ) : (
+          <AbsoluteFill
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              background: "#111",
+            }}
+          >
+            <div
+              style={{
+                color: "#888",
+                fontSize: 48,
+                fontFamily: "Arial, sans-serif",
+                textAlign: "center",
+              }}
+            >
+              No source video
+            </div>
+          </AbsoluteFill>
+        )}
       </VideoEffects>
 
       {/* Layer 2: Animated subtitles */}
