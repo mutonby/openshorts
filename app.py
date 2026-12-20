@@ -379,6 +379,10 @@ def _check_editor_rate(owner_id, bucket=""):
 # (owner id, UTC date) -> count, is only the fallback when the DB is down.
 AI_EDIT_FREE_JOB_TYPE = "ai_edit_free"
 _ai_edit_counts: dict = {}
+# One count-then-record at a time per owner, or calls sent together all read
+# the same count and each takes a free one. The routes that call this run in
+# the engine only (front_proxy), so a lock of this process is enough.
+_ai_edit_locks: dict = {}
 
 
 async def _ai_edit_minutes(request, job_id=""):
@@ -391,20 +395,22 @@ async def _ai_edit_minutes(request, job_id=""):
     for k in [k for k in _ai_edit_counts if k[1] != today]:
         _ai_edit_counts.pop(k, None)
     key = (str(owner), today)
-    try:
-        used = await _metering.free_actions_today(owner, AI_EDIT_FREE_JOB_TYPE)
-    except Exception as e:
-        print(f"⚠️ AI edit count unavailable ({e}); using the in-memory count")
-        used = None
-    if used is None:
-        used = _ai_edit_counts.get(key, 0)
-    if used >= _cloud_config.AI_EDITS_FREE_PER_DAY:
-        return _cloud_config.MANAGED_ANALYSIS_MINUTES
-    _ai_edit_counts[key] = used + 1
-    try:
-        await _metering.record_free_action(owner, job_id or "ai_edit", AI_EDIT_FREE_JOB_TYPE)
-    except Exception as e:
-        print(f"⚠️ Could not record a free AI edit: {e}")
+    lock = _ai_edit_locks.setdefault(str(owner), asyncio.Lock())
+    async with lock:
+        try:
+            used = await _metering.free_actions_today(owner, AI_EDIT_FREE_JOB_TYPE)
+        except Exception as e:
+            print(f"⚠️ AI edit count unavailable ({e}); using the in-memory count")
+            used = None
+        if used is None:
+            used = _ai_edit_counts.get(key, 0)
+        if used >= _cloud_config.AI_EDITS_FREE_PER_DAY:
+            return _cloud_config.MANAGED_ANALYSIS_MINUTES
+        _ai_edit_counts[key] = used + 1
+        try:
+            await _metering.record_free_action(owner, job_id or "ai_edit", AI_EDIT_FREE_JOB_TYPE)
+        except Exception as e:
+            print(f"⚠️ Could not record a free AI edit: {e}")
     return _cloud_config.EDITOR_ACTION_MINUTES
 
 
