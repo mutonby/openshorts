@@ -429,7 +429,12 @@ async def _refresh(form: dict):
     """Persistent linking: a new access token, the same refresh token. The
     access token is the key's secret, stored only hashed, so refreshing swaps
     it in place: the old access token stops working, the key keeps its row,
-    name and history, and revoking it still disconnects the client."""
+    name and history, and revoking it still disconnects the client.
+
+    The refresh token is not rotated and ``client_id`` is checked only when
+    sent: Gemini's persistent linking keeps one refresh token for the life of
+    the link, and a client that refreshes without its id would lose the
+    connection. The refresh token is a 256-bit secret bound to its client."""
     refresh = str(form.get("refresh_token") or "")
     client_id = str(form.get("client_id") or "")
     async with database.session() as session:
@@ -446,7 +451,14 @@ async def _refresh(form: dict):
         key.key_hash, key.prefix = key_hash, prefix
         rt.last_used_at = _now()
         granted = scopes.effective(key.scope, key.name) or scopes.MCP_SCOPE
+        owner = getattr(key, "user_id", None)
         await session.commit()
+    # The old secret no longer names the key, but the owner check of a GET
+    # remembers it (cloud/owner_cache.py): forget it, as a revoke does, so the
+    # old access token stops at once everywhere and not at the end of the TTL.
+    if owner is not None:
+        from . import owner_cache
+        owner_cache.forget_user(owner)
     return _token_response(raw, refresh, granted)
 
 
