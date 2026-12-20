@@ -63,13 +63,15 @@ def _D(x) -> Decimal:
 # Duration probing
 # --------------------------------------------------------------------------- #
 def probe_file_minutes(path: str) -> float:
-    """Return the media duration in minutes via ffprobe. Raises on failure."""
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", path],
-        stderr=subprocess.STDOUT,
-    )
-    seconds = float(out.decode().strip())
+    """Return the media duration of a local file in minutes. Raises on failure.
+
+    The longer of the container's declared duration and the length of its
+    packets (``upload_media.media_seconds``): a header can claim a minute for
+    an hour of video, and was billed that minute."""
+    import upload_media
+    seconds = upload_media.media_seconds(path)
+    if seconds <= 0:
+        raise ValueError("no duration")
     return seconds / 60.0
 
 
