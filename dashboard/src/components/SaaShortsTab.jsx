@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Globe, Sparkles, Download, Copy, Check, ChevronRight, ChevronLeft, Loader2, AlertCircle, Volume2, User, Film, Terminal, ChevronDown, RefreshCw, Share2, Calendar, Upload } from 'lucide-react';
 import { getApiUrl } from '../config';
+import { useAuth } from '../contexts/AuthContext';
 import { apiFetch, QuotaError, openQuotaWall } from '../lib/api';
 import { SOCIAL_PLATFORMS, defaultPlatformFlags, flagsFromList } from '../lib/socialPlatforms';
 import StepIndicator from './ui/StepIndicator';
@@ -46,6 +47,13 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
   // bearer token — no BYOK Gemini key needed. fal.ai + ElevenLabs stay BYOK.
   const geminiHeader = geminiApiKey ? { 'X-Gemini-Key': geminiApiKey } : {};
   const needsGeminiKey = !geminiApiKey && !managed;
+  // Keep the optional key in this tab only, outside the cached script and logs.
+  const { isSelfHosted } = useAuth();
+  const [pixelDojoSelected, setPixelDojoSelected] = useState(false);
+  const usePixelDojo = isSelfHosted && pixelDojoSelected;
+  const [pixelDojoKey, setPixelDojoKey] = useState('');
+  const pixelHeader = usePixelDojo ? { 'X-PixelDojo-Key': pixelDojoKey.trim() } : {};
+  const actorKey = usePixelDojo ? pixelDojoKey.trim() : falKey;
   // Wizard state
   const [step, setStep] = useState(() => {
     const cache = loadCache();
@@ -294,6 +302,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         headers: {
           'Content-Type': 'application/json',
           'X-Fal-Key': falKey,
+          ...pixelHeader,
           'X-ElevenLabs-Key': elevenLabsKey,
         },
         body: JSON.stringify({
@@ -341,6 +350,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
         headers: {
           'Content-Type': 'application/json',
           'X-Fal-Key': falKey,
+          ...pixelHeader,
           'X-ElevenLabs-Key': elevenLabsKey,
         },
         body: JSON.stringify({
@@ -375,6 +385,8 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
   };
 
   const handleReset = () => {
+    setPixelDojoSelected(false);
+    setPixelDojoKey('');
     setStep(0);
     setUrl('');
     setAnalyzeError('');
@@ -902,6 +914,28 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                 </p>
               </div>
 
+              {isSelfHosted && (
+                <div className="card p-4 space-y-2">
+                  <label className="flex items-center gap-2 text-sm text-ink">
+                    <input type="checkbox" className="accent-brass" checked={usePixelDojo}
+                      onChange={e => setPixelDojoSelected(e.target.checked)} disabled={generatingActors} />
+                    Use PixelDojo for new portraits and B-roll
+                  </label>
+                  {usePixelDojo && (
+                    <>
+                      <input type="password" autoComplete="off" aria-label="PixelDojo API key"
+                        placeholder="PixelDojo API key" className="input-field" value={pixelDojoKey}
+                        onChange={e => setPixelDojoKey(e.target.value)} />
+                      <p className="text-xs text-muted">
+                        Prompts go to PixelDojo. Generating three portraits spends credits on three images.
+                        Each B-roll shot uses a separate 720p video of up to five seconds.
+                        Voice and lip sync still use ElevenLabs and fal.ai.
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
+
               {/* Actor Selection: Gallery + Generate New */}
               <div>
                 <label className="eyebrow block mb-2">
@@ -1015,17 +1049,19 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
 
                 <button
                   onClick={async () => {
-                    if (!falKey || !actorDescription) return;
+                    if (!actorKey || !actorDescription) return;
                     setGeneratingActors(true);
                     setActorOptions([]);
                     setSelectedActor(null);
                     try {
                       const res = await apiFetch('/api/saasshorts/actor-options', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'X-Fal-Key': falKey },
+                        headers: { 'Content-Type': 'application/json', ...(usePixelDojo ? pixelHeader : { 'X-Fal-Key': falKey }) },
                         body: JSON.stringify({ actor_description: actorDescription, num_options: 3 }),
                       });
-                      if (res.ok) {
+                      if (!res.ok) {
+                        alert('Actor generation failed. Check the provider job history before trying again.');
+                      } else {
                         const data = await res.json();
                         setActorOptions(data.images || []);
                         // Refresh gallery to include newly uploaded actors
@@ -1038,10 +1074,10 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                     } catch (e) { console.error(e); }
                     finally { setGeneratingActors(false); }
                   }}
-                  disabled={generatingActors || !falKey || !actorDescription}
+                  disabled={generatingActors || !actorKey || !actorDescription}
                   className="btn-ghost mt-2 w-full py-2.5 text-sm"
                 >
-                  {generatingActors ? <><Loader2 size={14} className="animate-spin" /> Generating 3 actors...</> : <><User size={14} /> {actorOptions.length > 0 ? 'Regenerate actors' : 'Generate 3 new actors'} <span className="readout">~$0.06</span></>}
+                  {generatingActors ? <><Loader2 size={14} className="animate-spin" /> Generating 3 actors...</> : <><User size={14} /> {actorOptions.length > 0 ? 'Regenerate actors' : 'Generate 3 new actors'} {!usePixelDojo && <span className="readout">~$0.06</span>}</>}
                 </button>
 
                 {/* Newly Generated Actor Options */}
@@ -1092,6 +1128,11 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
               </div>
 
               {/* Cost Estimate */}
+              {usePixelDojo ? (
+                <p className="text-sm text-muted">
+                  PixelDojo credits are billed separately. Check model pricing before generating.
+                </p>
+              ) : (
               <div className="card p-4">
                 <div className="flex items-center justify-between mb-3">
                   <span className="eyebrow">Estimated Cost</span>
@@ -1120,6 +1161,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                   ))}
                 </div>
               </div>
+              )}
 
               {/* Missing keys warning */}
               {(!falKey || !elevenLabsKey) && (
@@ -1152,7 +1194,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
               </button>
               <button
                 onClick={handleGenerate}
-                disabled={!falKey || !elevenLabsKey || !selectedActor || generating}
+                disabled={!falKey || !elevenLabsKey || !actorKey || !selectedActor || generating}
                 className="btn-primary px-6 py-2 text-sm"
               >
                 {generating ? (
@@ -1160,7 +1202,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                 ) : !selectedActor ? (
                   <><User size={14} /> Select an actor first</>
                 ) : (
-                  <><Film size={14} /> Generate video (~${videoMode === 'lowcost' ? '0.65' : '2.00'})</>
+                  <><Film size={14} /> Generate video{!usePixelDojo && (videoMode === 'lowcost' ? ' (~$0.65)' : ' (~$2.00)')}</>
                 )}
               </button>
             </div>
@@ -1303,7 +1345,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                   </div>
 
                   {/* Cost breakdown */}
-                  {genResult.cost_estimate && (
+                  {genResult.cost_estimate?.total != null && (
                     <div className="card p-4">
                       <div className="eyebrow mb-2">Cost Breakdown</div>
                       <div className="space-y-1">

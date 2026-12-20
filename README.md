@@ -343,6 +343,16 @@ know:
 
 ---
 
+#### Optional PixelDojo portraits and B-roll
+
+In self-hosted AI Shorts, open **Configure**, enable **Use PixelDojo for new portraits and B-roll** and paste your [PixelDojo key](https://pixeldojo.ai/api-platform). The key stays in component memory and is sent to your server for those actions. Use a trusted server over HTTPS or localhost. Without this option the existing providers stay in place.
+
+- **Generate 3 new actors** sends three portrait prompts to P-Image. Existing gallery and upload options still work.
+- **Generate video** sends one prompt per B-roll shot to P-Video at 720p, rounded up to whole seconds and capped at five seconds per shot. The original narration plays over the generated clips. Voice and talking-head generation still require ElevenLabs and fal.ai.
+- Each new portrait and clip spends [PixelDojo credits](https://pixeldojo.ai/api-platform). The default cost estimate does not cover them, so it is hidden. Keep the same key when retrying a video. The existing job directory retains completed clips and pending job IDs. Starting a new short or regenerating portraits makes new paid requests.
+
+API clients can supply the optional `X-PixelDojo-Key` header on `/api/saasshorts/actor-options` (1–3 options) or `/api/saasshorts/generate` (including retries). Send it only for requests you want billed to PixelDojo.
+
 ## Automate It: MCP Server, REST API and Webhooks
 
 You don't need the dashboard. The whole pipeline is callable by AI agents and scripts.

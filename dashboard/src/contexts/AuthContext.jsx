@@ -36,7 +36,7 @@ const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
 
 export function AuthProvider({ children }) {
-  const [config, setConfig] = useState({ billingEnabled: false, googleAuthEnabled: false });
+  const [config, setConfig] = useState({ googleAuthEnabled: false });
   const [me, setMe] = useState(null);           // /api/me payload, or null when signed out
   const [loading, setLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
@@ -146,14 +146,17 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     (async () => {
       try {
-        const cfg = await (await fetch(getApiUrl('/api/config'))).json();
+        const response = await fetch(getApiUrl('/api/config'));
+        if (!response.ok) return;
+        const cfg = await response.json();
         setConfig(cfg);
         if (cfg.billingEnabled) {
           const handled = await handleAuthHash();
           if (!handled) await refreshMe();
         }
-      } catch (_) { /* config fetch failed — stay in BYOK */ }
-      setLoading(false);
+      } catch (_) { /* config fetch failed — stay in BYOK */ } finally {
+        setLoading(false);
+      }
     })();
   }, [handleAuthHash, refreshMe]);
 
@@ -231,7 +234,9 @@ export function AuthProvider({ children }) {
     : null;
 
   const value = {
-    billingEnabled: config.billingEnabled,
+    billingEnabled: config.billingEnabled ?? false,
+    // A missing config or a signed-out account is not proof of self-hosting.
+    isSelfHosted: config.billingEnabled === false,
     localLlm: config.localLlm || null,
     googleAuthEnabled: config.googleAuthEnabled,
     jobRetentionSeconds: config.jobRetentionSeconds || null,
