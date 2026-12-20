@@ -32,6 +32,7 @@ side, the same as revoking the key in the account page.
 """
 import base64
 import hashlib
+import html
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -39,7 +40,7 @@ from typing import Optional
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -288,14 +289,28 @@ async def _validate_authorize(params: dict):
     return client, None
 
 
+def _authorize_error_page(error: str, description: str):
+    """A malformed authorization request, shown to the user instead of sent
+    back to the client. Registration is open, so a registered redirect_uri
+    proves nothing about who owns it: redirecting there before the user has
+    seen the consent screen would make this endpoint an open redirector
+    (RFC 9700 4.11.2). Real clients always send a valid request."""
+    body = (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<title>Authorization error</title></head><body>"
+        "<h1>This connection request is not valid</h1>"
+        f"<p>{html.escape(description)}</p>"
+        f"<p><code>{html.escape(error)}</code></p>"
+        "<p>Start the connection again from your app.</p></body></html>")
+    return HTMLResponse(body, status_code=400, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/oauth/authorize")
 async def authorize(request: Request):
     params = {k: request.query_params.get(k) for k in AUTHORIZE_PARAMS if request.query_params.get(k)}
     client, err = await _validate_authorize(params)
     if err:
-        return RedirectResponse(add_query(params["redirect_uri"], error=err[0],
-                                          error_description=err[1], state=params.get("state")),
-                                status_code=302)
+        return _authorize_error_page(*err)
     return RedirectResponse(consent_url(settings.frontend_url, params), status_code=302)
 
 
