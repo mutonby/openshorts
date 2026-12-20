@@ -1131,8 +1131,19 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
         cap.release()
     except Exception:
         duration = 0.0
-    if not start and duration and duration <= secs + (30.0 if safety else 1.0):
-        return input_video
+    tolerance = 30.0 if safety else 1.0
+    if not start and (not duration or duration <= secs + tolerance):
+        # OpenCV's frame count comes from the header, which can claim a
+        # minute for an hour of video: before leaving a file uncut, read its
+        # packets (a stream copy into nothing, no decoding).
+        try:
+            import upload_media
+            measured, _ = upload_media.stream_seconds(input_video)
+        except Exception:
+            measured = 0.0
+        duration = max(duration, measured)
+        if duration and duration <= secs + tolerance:
+            return input_video
     if safety and not duration:
         return input_video
     root, ext = os.path.splitext(input_video)
