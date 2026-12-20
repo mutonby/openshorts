@@ -831,13 +831,13 @@ async def mcp_endpoint(request: Request):
         # this header and run the login flow themselves; everyone else gets the
         # API-key hint in the body.
         from cloud import mcp_oauth
-        u = request.base_url
         return JSONResponse(
             {"error": "Authentication required. Connect with OAuth (claude.ai, ChatGPT) "
                       "or pass an OpenShorts API key: Authorization: Bearer osk_... "
                       "(create one in the dashboard)."},
             status_code=401,
-            headers={"WWW-Authenticate": mcp_oauth.www_authenticate(f"{u.scheme}://{u.netloc}")},
+            headers={"WWW-Authenticate": mcp_oauth.www_authenticate(mcp_oauth.base_url(request)),
+                     "Cache-Control": "no-store"},
         )
     try:
         msg = json.loads(await request.body())

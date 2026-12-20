@@ -34,6 +34,8 @@ import base64
 import hashlib
 import html
 import json
+import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -64,10 +66,40 @@ def _now():
 # --------------------------------------------------------------------------- #
 def base_url(request: Request) -> str:
     """The origin the client is talking to, so the metadata names the host the
-    client actually used (mcp.openshorts.app or api.openshorts.app both route
-    here). uvicorn runs with --proxy-headers, so the scheme is the public one."""
+    client actually used: the API answers under more than one name (an MCP
+    alias next to the API's own), and an MCP client refuses metadata whose
+    ``resource`` is not the URL it connected to (RFC 9728 3.3).
+
+    The Host header is the client's to write, though, and these URLs tell a
+    client where to send the user and their tokens. With PUBLIC_API_URL set,
+    a request's own origin is used only when it is that origin or a sibling
+    name of it (same scheme and port, same parent domain); anything else gets
+    PUBLIC_API_URL. Unset (self-host), the request's origin as before."""
     u = request.base_url
-    return f"{u.scheme}://{u.netloc}"
+    own = f"{u.scheme}://{u.netloc}"
+    public = os.environ.get("PUBLIC_API_URL", "").strip().rstrip("/")
+    if not public:
+        return own
+    try:
+        p = urlsplit(public)
+        host = (u.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return public
+    if not p.scheme or not p.hostname:
+        return own
+    origin = f"{p.scheme}://{p.netloc}"
+    if u.scheme != p.scheme or u.port != p.port or not host:
+        return origin
+    public_host = p.hostname.lower()
+    parent = public_host.split(".", 1)[1] if public_host.count(".") >= 2 else None
+    if host == public_host or (parent and host.endswith("." + parent)
+                               and _HOSTNAME_RE.match(host)):
+        # Rebuilt from its parts: the netloc may carry userinfo.
+        return f"{p.scheme}://{host}" + (f":{p.port}" if p.port else "")
+    return origin
+
+
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
 def resource_metadata(base: str) -> dict:
@@ -151,18 +183,20 @@ def _oauth_error(status: int, error: str, description: str):
 # --------------------------------------------------------------------------- #
 # Discovery
 # --------------------------------------------------------------------------- #
+# Built per request from the host the client used: never kept by a cache, so
+# one client's answer is never served to another.
+_DISCOVERY_HEADERS = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+
 @router.get("/.well-known/oauth-protected-resource")
 @router.get("/.well-known/oauth-protected-resource/mcp")
 async def protected_resource(request: Request):
-    return JSONResponse(resource_metadata(base_url(request)),
-                        headers={"Access-Control-Allow-Origin": "*"})
+    return JSONResponse(resource_metadata(base_url(request)), headers=_DISCOVERY_HEADERS)
 
 
 @router.get("/.well-known/oauth-authorization-server")
 @router.get("/.well-known/oauth-authorization-server/mcp")
 async def authorization_server(request: Request):
-    return JSONResponse(server_metadata(base_url(request)),
-                        headers={"Access-Control-Allow-Origin": "*"})
+    return JSONResponse(server_metadata(base_url(request)), headers=_DISCOVERY_HEADERS)
 
 
 @router.get("/.well-known/openai-apps-challenge", include_in_schema=False)

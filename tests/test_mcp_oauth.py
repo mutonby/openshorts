@@ -69,6 +69,46 @@ class TestDiscoveryEndpoints:
             body = r.json()
             assert ("resource" in body) or ("issuer" in body)
 
+    def test_discovery_is_never_cached(self):
+        c = self._client()
+        for path in ("/.well-known/oauth-protected-resource",
+                     "/.well-known/oauth-authorization-server"):
+            assert c.get(path).headers.get("cache-control") == "no-store", path
+
+    def test_discovery_urls_ignore_a_foreign_host_header(self, monkeypatch):
+        """The Host header is the client's: with PUBLIC_API_URL set it may only
+        pick that origin or a sibling name of it (the MCP alias)."""
+        monkeypatch.setenv("PUBLIC_API_URL", "https://api.example.com/")
+        app = FastAPI()
+        app.include_router(mcp_oauth.router)
+        c = TestClient(app, base_url="https://api.example.com")
+
+        def issuer(host):
+            return c.get("/.well-known/oauth-authorization-server",
+                         headers={"Host": host}).json()["issuer"]
+
+        def resource(host):
+            return c.get("/.well-known/oauth-protected-resource/mcp",
+                         headers={"Host": host}).json()["resource"]
+        assert issuer("api.example.com") == "https://api.example.com"
+        assert issuer("mcp.example.com") == "https://mcp.example.com"
+        assert resource("mcp.example.com") == "https://mcp.example.com/mcp"
+        for foreign in ("evil.test", "example.com.evil.test", "api.example.com:8443",
+                        "user@evil.test", "evilexample.com"):
+            assert issuer(foreign) == "https://api.example.com", foreign
+        assert issuer("user@api.example.com") == "https://api.example.com"
+        # Over plain http the public origin is named, never the request's.
+        plain = TestClient(app, base_url="http://api.example.com")
+        assert plain.get("/.well-known/oauth-authorization-server").json()["issuer"] \
+            == "https://api.example.com"
+
+    def test_discovery_without_a_public_url_names_the_request_host(self, monkeypatch):
+        monkeypatch.delenv("PUBLIC_API_URL", raising=False)
+        c = TestClient(FastAPI(), base_url="http://localhost:8000")
+        c.app.include_router(mcp_oauth.router)
+        assert c.get("/.well-known/oauth-authorization-server").json()["issuer"] \
+            == "http://localhost:8000"
+
     def test_openai_apps_challenge(self, monkeypatch):
         c = self._client()
         monkeypatch.delenv("OPENAI_APPS_CHALLENGE", raising=False)
