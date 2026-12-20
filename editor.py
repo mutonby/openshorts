@@ -368,21 +368,59 @@ class VideoEditor:
     _ALLOWED_FILTERS = frozenset({"eq", "zoompan", "vignette", "hue", "setsar",
                                   "format", "scale", "fps", "null"})
 
+    # An option name as ffmpeg's own options are spelled. Anything else (a
+    # leading "/", which since ffmpeg 6.1 loads the option's value from the
+    # file named after "=") is refused, however it is quoted.
+    _OPTION_KEY = re.compile(r"[a-z_][a-z0-9_]*")
+    # An option value: numbers, names and the expression syntax the builder
+    # and the self-repair write ("between(t,1,2)", "iw/2-(iw/zoom)/2",
+    # "PI/4.5", "1080x1920", "yuv420p", "t>=3"). No quotes once unquoted, no
+    # path separators other than division, no "..".
+    _OPTION_VALUE = re.compile(r"[A-Za-z0-9_.+\-*/(),<>=!%^ \t]*")
+
+    @staticmethod
+    def _split_options(args: str) -> list[str]:
+        """Split a filter's arguments on ':' outside single quotes."""
+        parts: list[str] = []
+        start = 0
+        in_quote = False
+        for i, ch in enumerate(args):
+            if ch == "'":
+                in_quote = not in_quote
+            elif ch == ":" and not in_quote:
+                parts.append(args[start:i])
+                start = i + 1
+        parts.append(args[start:])
+        return parts
+
     @classmethod
     def _touches_files(cls, filter_string) -> bool:
-        """True unless the string is a plain chain of the allowed filters."""
+        """True unless the string is a plain chain of the allowed filters,
+        each option a plain name and a plain expression."""
         s = str(filter_string or "")
-        if not s.strip() or any(c in s for c in "@\\[];\n\r\x00"):
+        if not s.strip() or any(c in s for c in "@\\[];\n\r\x00\"$`"):
             return True
-        # An option written "/name=path" takes its value from that file
-        # (ffmpeg 6.1 and later), whatever the filter: "eq=/contrast=/etc/x".
-        # No expression the builder writes starts an option with a slash.
-        if re.search(r"(?:^|[=:,])\s*'?\s*/", s):
+        if s.count("'") % 2:
+            return True
+        # Quotes only group: ffmpeg drops them before it reads an option name,
+        # so "''/name=path" is the option "/name". Check without them.
+        if re.search(r"(?:^|[=:,])\s*/", s.replace("'", "")):
             return True
         for part in cls._split_filter_chain(s):
-            name = part.strip().split("=", 1)[0].strip()
-            if name not in cls._ALLOWED_FILTERS:
+            name, _, args = part.strip().partition("=")
+            if name.strip() not in cls._ALLOWED_FILTERS:
                 return True
+            if not args:
+                continue
+            for option in cls._split_options(args):
+                option = option.replace("'", "").strip()
+                key, eq, value = option.partition("=")
+                if not eq:
+                    key, value = "", option        # positional: a value only
+                elif not cls._OPTION_KEY.fullmatch(key.strip()):
+                    return True
+                if ".." in value or not cls._OPTION_VALUE.fullmatch(value):
+                    return True
         return False
 
     @staticmethod
