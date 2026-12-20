@@ -42,6 +42,13 @@ def _req():
     return SimpleNamespace(state=SimpleNamespace(), client=None, headers={})
 
 
+def _fake_normalize(src, dest_stem, limit_seconds=None):
+    """upload_media.normalize for bytes that are not a video: keeps them."""
+    dest = dest_stem + ".mp4"
+    os.replace(src, dest)
+    return {"path": dest, "seconds": 120.0, "video": [(1280, 720)]}
+
+
 @pytest.fixture()
 def dirs(tmp_path, monkeypatch):
     out_root = tmp_path / "output"
@@ -53,6 +60,7 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "pending_uploads", {})
     monkeypatch.setattr(app_module, "job_queue", asyncio.PriorityQueue())
+    monkeypatch.setattr(app_module.upload_media, "normalize", _fake_normalize)
     return SimpleNamespace(out=out_root, up=up_root)
 
 

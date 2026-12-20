@@ -30,6 +30,13 @@ def _tool_payload(resp):
     return json.loads(resp.json()["result"]["content"][0]["text"])
 
 
+def _fake_normalize(src, dest_stem, limit_seconds=None):
+    """upload_media.normalize for bytes that are not a video: keeps them."""
+    dest = dest_stem + ".mp4"
+    os.replace(src, dest)
+    return {"path": dest, "seconds": 120.0, "video": [(1280, 720)]}
+
+
 @pytest.fixture()
 def dirs(tmp_path, monkeypatch):
     out_root = tmp_path / "output"; up_root = tmp_path / "uploads"
@@ -41,6 +48,7 @@ def dirs(tmp_path, monkeypatch):
     async def fake_enqueue(*a, **k):
         captured["args"] = a; captured["kwargs"] = k
     monkeypatch.setattr(app_module, "_media_duration_seconds", lambda p: 120.0)
+    monkeypatch.setattr(app_module.upload_media, "normalize", _fake_normalize)
     return out_root, up_root, captured
 
 
@@ -172,13 +180,13 @@ def test_auto_hook_false_opts_out(dirs, monkeypatch):
 
 
 def test_put_unreadable_video_already_removed_is_400_not_500(dirs, monkeypatch):
-    """A DELETE, a second PUT or the sweep can remove the file while the
-    duration probe runs: the caller still gets the 400, not a 500."""
+    """A DELETE or the sweep can remove the file while the upload check
+    runs: the caller still gets the 400, not a 500."""
     slot = _tool_payload(_mcp("create_upload", {}))
-    def probe_after_concurrent_delete(path):
-        os.remove(path)
-        return 0.0
-    monkeypatch.setattr(app_module, "_media_duration_seconds", probe_after_concurrent_delete)
+    def check_after_concurrent_delete(src, dest_stem, limit_seconds=None):
+        os.remove(src)
+        raise app_module.upload_media.Refused("The upload is not a readable video file.")
+    monkeypatch.setattr(app_module.upload_media, "normalize", check_after_concurrent_delete)
     async def _put():
         async with _client() as c:
             return await c.put(f"/api/uploads/{slot['upload_id']}", content=b"x" * 100)
