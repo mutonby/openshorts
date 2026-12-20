@@ -55,6 +55,10 @@ def cloud(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
     monkeypatch.setattr(app_module, "_media_secret", lambda: SECRET)
 
+    async def _active(uid):
+        return True
+    monkeypatch.setattr(app_module, "_media_user_active", _active)
+
     async def fake_user(request):
         auth = request.headers.get("authorization", "")
         return _User(auth.split()[-1]) if auth else None
@@ -94,6 +98,14 @@ class TestCloudMedia:
     def test_owner_media_token_in_query(self, cloud):
         token = media_auth.mint_user_token(OWNER, SECRET)
         assert _get(f"{CLIP}?mt={token}").status_code == 200
+
+    def test_a_banned_owners_media_token_is_refused(self, cloud, monkeypatch):
+        async def _banned(uid):
+            return False
+        monkeypatch.setattr(app_module, "_media_user_active", _banned)
+        token = media_auth.mint_user_token(OWNER, SECRET)
+        assert _get(f"{CLIP}?mt={token}").status_code == 403
+        assert _get(CLIP, cookies={media_auth.MEDIA_COOKIE_NAME: token}).status_code == 403
 
     def test_someone_elses_media_token_is_refused(self, cloud):
         token = media_auth.mint_user_token(OTHER, SECRET)

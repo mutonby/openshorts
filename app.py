@@ -5049,6 +5049,55 @@ def _media_denied():
         "download_url), or send your API key in the Authorization header."))
 
 
+# Whether the account a media token names may still use it. A token is a
+# signature over the user id alone, valid for MEDIA_TOKEN_TTL_SECONDS: without
+# this a ban left the account's clips readable through a token minted before
+# it. Remembered for MEDIA_USER_TTL per process, and forgotten with the rest
+# of the user's memories (``owner_cache.forget_user``, which a ban calls).
+MEDIA_USER_TTL = 60.0
+_media_user_cache: dict = {}   # user id (str) -> (fresh_until monotonic, active)
+
+
+def _forget_media_user(uid) -> None:
+    if uid is None:
+        _media_user_cache.clear()
+    else:
+        _media_user_cache.pop(str(uid), None)
+
+
+_owner_cache.on_forget(_forget_media_user)
+
+
+async def _media_user_active(uid: str) -> bool:
+    """True unless the account is banned or gone. A database error keeps the
+    last answer, or refuses when there is none."""
+    if not BILLING_ENABLED:
+        return True
+    _owner_cache.sync()
+    now = time.monotonic()
+    hit = _media_user_cache.get(uid)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    try:
+        user_id = uuid.UUID(uid)
+    except (ValueError, TypeError):
+        return False
+    try:
+        from sqlalchemy import select
+        from cloud.models import User
+        from cloud import database as cloud_db
+        async with cloud_db.session() as s:
+            row = (await s.execute(select(User.ban_reason).where(User.id == user_id))).first()
+    except Exception as e:
+        print(f"⚠️ media token user check failed: {e}")
+        return bool(hit and hit[1])
+    active = row is not None and not row[0]
+    if len(_media_user_cache) >= 20000:
+        _media_user_cache.clear()
+    _media_user_cache[uid] = (now + MEDIA_USER_TTL, active)
+    return active
+
+
 async def _authorize_media(kind: str, path: str, scope) -> Optional[str]:
     """``authorize`` hook of the /videos and /thumbnails mounts. Returns what
     let the caller in (``_media_redirect`` only acts for the owner)."""
@@ -5070,7 +5119,8 @@ async def _authorize_media(kind: str, path: str, scope) -> Optional[str]:
         # Also behind a valid signature: the dashboard plays a fresh job
         # through the signed links of its status, with the owner's cookie.
         for candidate in tokens:
-            if media_auth.verify_user_token(candidate, secret) == owner:
+            if media_auth.verify_user_token(candidate, secret) == owner \
+                    and await _media_user_active(owner):
                 return "owner"
         if signed:
             return "signature"
