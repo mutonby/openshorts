@@ -11582,6 +11582,39 @@ async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_ACTOR_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+async def _own_actor_image(url: str, caller) -> Optional[str]:
+    """The local file a ``selected_actor_url`` names, or None.
+
+    The client controls the URL and the file is copied into the caller's own
+    job, where they can download it: anything this accepts, the caller can
+    read. So only an image directly inside a ``saas_actors_<uuid>`` folder
+    (where actor-options and upload-actor write) qualifies, judged on the
+    *resolved* path, and in cloud only one whose folder the caller owns.
+    """
+    rel = (url or "").split("?", 1)[0].split("#", 1)[0]
+    if rel.startswith("/videos/"):
+        rel = rel[len("/videos/"):]
+    src = _safe_under(OUTPUT_DIR, rel.lstrip("/"))
+    if not src:
+        return None
+    parts = os.path.relpath(src, os.path.realpath(OUTPUT_DIR)).split(os.sep)
+    if len(parts) != 2:
+        return None
+    folder, name = parts
+    if not (folder.startswith("saas_actors_") and _is_uuid_id(folder[len("saas_actors_"):])):
+        return None
+    if name.startswith(".") or not name.lower().endswith(_ACTOR_IMAGE_EXTS):
+        return None
+    if BILLING_ENABLED:
+        owner = _read_owner_marker(os.path.join(OUTPUT_DIR, folder))
+        if owner is None or caller is None or str(caller) != owner:
+            return None
+    return src if os.path.isfile(src) else None
+
+
 @app.post("/api/saasshorts/actor-options")
 async def saasshorts_actor_options(
     req: SaaSActorRequest,
@@ -12108,21 +12141,9 @@ async def saasshorts_generate(
             except Exception:
                 pass
         else:
-            # Sanitize against traversal — the client controls selected_actor_url.
-            rel_actor = req.selected_actor_url.split("?", 1)[0].replace("/videos/", "").lstrip("/")
-            src = _safe_under(OUTPUT_DIR, rel_actor)
-            if src and BILLING_ENABLED:
-                # Only the caller's own files. The shared pre-marker folder of
-                # custom uploads has no owner to check and is let through.
-                segment = rel_actor.split("/", 1)[0]
-                owner = await _media_owner("videos", segment)
-                caller = saas_jobs.get(job_id, {}).get("user_id")
-                if owner is None:
-                    if segment != "actor_uploads":
-                        src = None
-                elif caller is None or str(caller) != owner:
-                    src = None
-            if src and os.path.exists(src):
+            src = await _own_actor_image(req.selected_actor_url,
+                                         saas_jobs.get(job_id, {}).get("user_id"))
+            if src:
                 selected_actor_path = src
 
     config = {
