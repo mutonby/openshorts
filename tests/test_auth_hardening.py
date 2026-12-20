@@ -117,3 +117,75 @@ def test_a_hand_made_key_or_session_keeps_the_whole_api(monkeypatch):
         assert _owner(_Req(path, auth_header="Bearer jwt")) == "u2"
     assert calls["n"] == 1
     owner_cache.clear()
+
+
+# --- 3. A media token stops with its account --------------------------------
+
+class _BanRows:
+    """cloud.database.session() stand-in answering the ban_reason query."""
+
+    def __init__(self, state):
+        self.state = state
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, _stmt):
+        from types import SimpleNamespace
+        self.state["queries"] += 1
+        if self.state.get("error"):
+            raise RuntimeError("db down")
+        row = self.state["row"]
+        return SimpleNamespace(first=lambda: row)
+
+
+UID = "11111111-1111-4111-8111-111111111111"
+
+
+@pytest.fixture
+def media_users(monkeypatch):
+    from cloud import database as cloud_db
+    state = {"row": (None,), "queries": 0}
+    monkeypatch.setattr(cloud_db, "session", lambda: _BanRows(state))
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    app_module._media_user_cache.clear()
+    owner_cache.clear()
+    yield state
+    app_module._media_user_cache.clear()
+    owner_cache.clear()
+
+
+def _active(uid=UID):
+    return asyncio.run(app_module._media_user_active(uid))
+
+
+def test_media_token_user_is_checked_once_per_ttl(media_users):
+    assert _active() and _active()
+    assert media_users["queries"] == 1
+
+
+def test_a_ban_stops_the_media_token_at_once(media_users):
+    assert _active()
+    media_users["row"] = ("spam",)            # support bans the account...
+    owner_cache.forget_user(UID)              # ...which forgets the user
+    assert not _active()
+
+
+def test_an_erased_or_unknown_account_has_no_media(media_users):
+    media_users["row"] = None
+    assert not _active()
+    assert not _active("not-a-uuid")
+
+
+def test_a_database_error_keeps_the_last_answer_or_refuses(media_users):
+    media_users["error"] = True
+    assert not _active()                      # nothing known: refuse
+    media_users["error"] = False
+    assert _active()
+    import time
+    app_module._media_user_cache[UID] = (time.monotonic() - 1, True)
+    media_users["error"] = True
+    assert _active()                          # stale but known: keep serving

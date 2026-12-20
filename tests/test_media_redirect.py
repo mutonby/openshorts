@@ -64,6 +64,10 @@ def cloud(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
     monkeypatch.setattr(app_module, "_media_secret", lambda: SECRET)
 
+    async def _active(uid):
+        return True
+    monkeypatch.setattr(app_module, "_media_user_active", _active)
+
     async def fake_user(request):
         auth = request.headers.get("authorization", "")
         return _User(auth.split()[-1]) if auth else None
