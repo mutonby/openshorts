@@ -32,7 +32,10 @@ OWNER_LOOKUP_CONCURRENCY = max(1, int(_env_float("OWNER_LOOKUP_CONCURRENCY", 8))
 OWNER_LOOKUP_WAIT = _env_float("OWNER_LOOKUP_WAIT", 3)
 _MAX = 20000
 
-# key -> (fresh_until monotonic, user id as str)
+# key -> (fresh_until monotonic, user id as str, scope of the credential).
+# The scope (cloud/scopes.py, None = the whole API) travels with the answer:
+# an OAuth token remembered from an in-scope GET must not reach an
+# out-of-scope one through the memory (``owner_id``'s ``permits``).
 _entries: dict = {}
 _gate = None
 
@@ -52,21 +55,26 @@ def _gate_now():
     return _gate
 
 
-def _remember(key, user_id, now):
+def _remember(key, user_id, now, scope=None):
     if len(_entries) >= _MAX:
         stale = now - OWNER_ID_STALE
         for k in [k for k, v in _entries.items() if v[0] <= stale] or list(_entries):
             _entries.pop(k, None)
-    _entries[key] = (now + OWNER_ID_TTL, user_id)
+    _entries[key] = (now + OWNER_ID_TTL, user_id, scope)
 
 
-async def owner_id(credential: str, load):
+async def owner_id(credential: str, load, permits=None):
     """The caller's user id (str) or None. ``load`` is an async callable that
-    returns the user (with ``.id``) or None; it runs only when needed."""
+    returns the user (with ``.id``, and ``.scope`` for a scoped key) or None;
+    it runs only when needed. ``permits(scope)`` says whether a credential of
+    that scope may make this request: a remembered answer whose scope does not
+    cover it is not used, so ``load`` runs and refuses it as it would have."""
     sync()
     key = key_for(credential)
     now = time.monotonic()
     hit = _entries.get(key)
+    if hit and permits is not None and not permits(hit[2] if len(hit) > 2 else None):
+        hit = None
     if hit and hit[0] > now:
         return hit[1]
     gate = _gate_now()
@@ -83,7 +91,7 @@ async def owner_id(credential: str, load):
     if user is None:
         _entries.pop(key, None)
         return None
-    _remember(key, str(user.id), time.monotonic())
+    _remember(key, str(user.id), time.monotonic(), getattr(user, "scope", None))
     return str(user.id)
 
 

@@ -1037,6 +1037,7 @@ async def _record_disk_owner(record) -> Optional[str]:
 # alone, with a cap on how many of those lookups hold a pool connection at once
 # (cloud/owner_cache.py). A ban, a revoked key or an erased account forgets it.
 from cloud import owner_cache as _owner_cache
+from cloud import scopes as _scopes
 
 
 async def _owner_id_from_request(request):
@@ -1046,8 +1047,12 @@ async def _owner_id_from_request(request):
         user = await _user_from_request(request)
         return str(user.id) if user is not None else None
     try:
-        return await _owner_cache.owner_id(credential,
-                                           lambda: _user_from_request(request))
+        # The memory is per credential, but what a scoped (OAuth) key may
+        # reach is per route: a remembered answer serves only a route the
+        # key's scope covers, anything else goes through the full check.
+        return await _owner_cache.owner_id(
+            credential, lambda: _user_from_request(request),
+            permits=lambda scope: _scopes.allows(scope, request.method, request.url.path))
     except _owner_cache.Busy:
         raise HTTPException(status_code=503, detail="Busy, retry shortly.",
                             headers={"Retry-After": "3"})
