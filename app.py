@@ -39,6 +39,7 @@ import light_source
 import media_auth
 import remote_worker
 import source_cache
+import upload_media
 import yt_account
 import api_role as _api_role
 from jsonfile import write_json_atomic
@@ -6497,15 +6498,60 @@ def _clamp_upload_name(name: str, max_bytes: int = MAX_UPLOAD_NAME_BYTES) -> str
 
 
 def _media_duration_seconds(path: str) -> float:
-    """Container duration via ffprobe; 0.0 on any failure (fail-open)."""
+    """Container duration via ffprobe, single-file formats only; 0.0 on any
+    failure (fail-open). Only for the too-short check: a source's billed
+    length comes from its packets (``upload_media.media_seconds``)."""
     try:
-        proc = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", path],
-            capture_output=True, timeout=30)
-        return float(proc.stdout.decode().strip() or 0)
+        return upload_media.header_seconds(path)
     except Exception:
         return 0.0
+
+
+# Upload checks (upload_media.normalize) read the whole file and decode its
+# first frames: a few at a time on this host, and never more than
+# UPLOAD_CHECKS_PER_OWNER at once for one account (or one address).
+UPLOAD_CHECK_CONCURRENCY = max(1, int(os.environ.get("UPLOAD_CHECK_CONCURRENCY", "4") or 4))
+UPLOAD_CHECKS_PER_OWNER = 2
+UPLOAD_CHECK_WAIT_SECONDS = 120
+_upload_check_slots = asyncio.Semaphore(UPLOAD_CHECK_CONCURRENCY)
+_upload_checks_by_owner: Dict[str, int] = {}
+
+
+def _upload_check_key(owner_id, request) -> str:
+    if owner_id is not None:
+        return f"user:{owner_id}"
+    return f"ip:{request.client.host if request and request.client else 'unknown'}"
+
+
+async def _checked_upload(raw_path, dest_stem, owner_key, limit_seconds=None):
+    """``upload_media.normalize`` of an upload, bounded per owner and per host.
+
+    Returns its result; refuses with the 4xx it chose (the raw file is left to
+    the caller), a 429 for an owner already checking UPLOAD_CHECKS_PER_OWNER
+    files, a 503 when the host stays busy for UPLOAD_CHECK_WAIT_SECONDS."""
+    if _upload_checks_by_owner.get(owner_key, 0) >= UPLOAD_CHECKS_PER_OWNER:
+        raise HTTPException(status_code=429, detail=(
+            "Another upload of yours is still being checked. Try again in a minute."))
+    _upload_checks_by_owner[owner_key] = _upload_checks_by_owner.get(owner_key, 0) + 1
+    try:
+        try:
+            await asyncio.wait_for(_upload_check_slots.acquire(), UPLOAD_CHECK_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail=(
+                "The server is busy checking other uploads. Try again in a few minutes."))
+        try:
+            return await asyncio.to_thread(upload_media.normalize, raw_path, dest_stem,
+                                           limit_seconds)
+        except upload_media.Refused as e:
+            raise HTTPException(status_code=e.status, detail=str(e))
+        finally:
+            _upload_check_slots.release()
+    finally:
+        left = _upload_checks_by_owner.get(owner_key, 1) - 1
+        if left > 0:
+            _upload_checks_by_owner[owner_key] = left
+        else:
+            _upload_checks_by_owner.pop(owner_key, None)
 
 
 def _reject_short_source(duration: float):
@@ -6570,7 +6616,8 @@ async def create_upload(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    filename = _clamp_upload_name(os.path.basename(str((body or {}).get("filename") or "video.mp4")) or "video.mp4")
+    filename = upload_media.stored_name(_clamp_upload_name(
+        os.path.basename(str((body or {}).get("filename") or "video.mp4")) or "video.mp4"))
     if BILLING_ENABLED:
         # Each slot can hold MAX_FILE_SIZE_MB on disk until it expires.
         now = time.time()
@@ -6614,31 +6661,54 @@ def _remove_if_present(path):
 @app.put("/api/uploads/{upload_id}")
 async def put_upload(upload_id: str, request: Request):
     """Receive the raw video body for a reserved slot. Streams to disk, capped
-    at MAX_FILE_SIZE_MB; a second PUT replaces the first."""
+    at MAX_FILE_SIZE_MB; a second PUT replaces the first.
+
+    The body is checked and rewritten (``upload_media.normalize``) before the
+    slot counts as complete: /api/process only ever gets that copy."""
     slot = pending_uploads.get(upload_id)
     if not slot or time.time() - slot["created"] > UPLOAD_TTL_SECONDS:
         pending_uploads.pop(upload_id, None)
         raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
+    if slot.get("busy"):
+        raise HTTPException(status_code=409, detail="This upload is already being received")
+    slot["busy"] = True
+    try:
+        return await _receive_upload(upload_id, slot, request)
+    finally:
+        slot["busy"] = False
+
+
+async def _receive_upload(upload_id, slot, request):
+    # A new body replaces the copy of the previous one, which stops counting.
+    slot["complete"] = False
+    _remove_if_present(slot["path"])
+    stem = os.path.splitext(slot["filename"])[0]
+    raw_path = os.path.join(UPLOAD_DIR, f"pending_{upload_id}_raw{os.path.splitext(slot['filename'])[1]}")
     limit_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
     size = 0
-    with open(slot["path"], "wb") as out:
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > limit_bytes:
-                out.close()
-                _remove_if_present(slot["path"])
-                raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
-            out.write(chunk)
-    if size == 0:
-        _remove_if_present(slot["path"])
-        raise HTTPException(status_code=400, detail="Empty body")
-    slot.update({"bytes": size, "complete": True})
-    duration = await asyncio.get_event_loop().run_in_executor(None, _media_duration_seconds, slot["path"])
-    if duration <= 0:
-        _remove_if_present(slot["path"])
-        slot["complete"] = False
-        raise HTTPException(status_code=400, detail="The body is not a readable video file")
-    return {"upload_id": upload_id, "bytes": size, "duration_seconds": round(duration, 1),
+    try:
+        with open(raw_path, "wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > limit_bytes:
+                    raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Empty body")
+        checked = await _checked_upload(
+            raw_path, os.path.join(UPLOAD_DIR, f"pending_{upload_id}_{stem}"),
+            _upload_check_key(slot.get("user_id"), request))
+    except BaseException:
+        _remove_if_present(raw_path)
+        raise
+    if pending_uploads.get(upload_id) is not slot:  # deleted or expired meanwhile
+        _remove_if_present(checked["path"])
+        raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
+    slot.update({"bytes": size, "complete": True,
+                 "path": checked["path"], "filename": os.path.basename(checked["path"])[
+                     len(f"pending_{upload_id}_"):]})
+    return {"upload_id": upload_id, "bytes": size,
+            "duration_seconds": round(checked["seconds"], 1),
             "hint": "Now call /api/process with upload_id."}
 
 
@@ -7029,6 +7099,8 @@ async def process_endpoint(
     elif upload_slot:
         # Move the pre-uploaded file under the job's name so it is cleaned up
         # with the job like any other upload; the slot is consumed.
+        # The PUT already checked and rewrote it (upload_media.normalize): a
+        # slot is complete only once that is done.
         src = upload_slot["path"]
         src_duration = await asyncio.to_thread(_media_duration_seconds, src)
         if MIN_SOURCE_SECONDS > 0 and 0 < src_duration < MIN_SOURCE_SECONDS:
@@ -7042,21 +7114,33 @@ async def process_endpoint(
         # Save uploaded file with size limit check.
         # basename() strips any path components from the client-supplied
         # filename so a name like "../../main.py" can't escape UPLOAD_DIR.
-        safe_name = _clamp_upload_name(os.path.basename(file.filename or "upload") or "upload")
-        input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{safe_name}")
+        safe_name = upload_media.stored_name(
+            _clamp_upload_name(os.path.basename(file.filename or "upload") or "upload"))
+        raw_path = os.path.join(UPLOAD_DIR, f"{job_id}_raw{os.path.splitext(safe_name)[1]}")
 
         # Read file in chunks to check size
         size = 0
         limit_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
 
-        with open(input_path, "wb") as buffer:
+        with open(raw_path, "wb") as buffer:
             while content := await file.read(1024 * 1024): # Read 1MB chunks
                 size += len(content)
                 if size > limit_bytes:
-                    await asyncio.to_thread(_discard_rejected_source, input_path, job_output_dir)
+                    await asyncio.to_thread(_discard_rejected_source, raw_path, job_output_dir)
                     raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
                 buffer.write(content)
 
+        # Checked and rewritten before anything else reads it (upload_media):
+        # single-file container, bounded picture size, a header that tells
+        # the truth about its length.
+        try:
+            checked = await _checked_upload(
+                raw_path, os.path.join(UPLOAD_DIR, f"{job_id}_{os.path.splitext(safe_name)[0]}"),
+                _upload_check_key(await _owner_id(request), request))
+        except BaseException:
+            await asyncio.to_thread(_discard_rejected_source, raw_path, job_output_dir)
+            raise
+        input_path = checked["path"]
         upload_duration = await asyncio.to_thread(_media_duration_seconds, input_path)
         if MIN_SOURCE_SECONDS > 0 and 0 < upload_duration < MIN_SOURCE_SECONDS:
             await asyncio.to_thread(_discard_rejected_source, input_path, job_output_dir)
@@ -7104,12 +7188,14 @@ async def process_endpoint(
             await _drop_unstarted_job(reservation_id, job_output_dir)
             return gate
 
-    # A metered URL job never processes more than it paid for: the duration
-    # came from the metering probe, but the download is a second request and
-    # a server can answer it with a much longer file. main.py cuts anything
-    # clearly past the reserved minutes (partial jobs already carry a cut).
+    # A metered job never processes more than it paid for: for a URL the
+    # duration came from the metering probe, but the download is a second
+    # request and a server can answer it with a much longer file; an upload
+    # was measured from its packets, and is held to that all the same.
+    # main.py cuts anything clearly past the reserved minutes (partial jobs
+    # already carry a cut).
     source_cap = getattr(request.state, "reserved_minutes", None)
-    if url and source_cap and not partial:
+    if source_cap and not partial:
         env["SOURCE_CAP_MINUTES"] = str(source_cap)
     else:
         env.pop("SOURCE_CAP_MINUTES", None)
@@ -10887,33 +10973,46 @@ async def _download_thumbnail_source(url, session_id, paid_allowed=True, cap_min
     return vpath
 
 
-async def _save_thumbnail_upload(file, session_id):
-    """Stream an uploaded file to UPLOAD_DIR (size-capped) and, in cloud mode,
-    probe its length. Returns ``(path, minutes)``; the file is deleted when it
-    is refused (too big, unreadable or too long)."""
+async def _save_thumbnail_upload(file, session_id, request=None):
+    """Stream an uploaded file to UPLOAD_DIR (size-capped), check and rewrite
+    it (``upload_media.normalize``) and, in cloud mode, measure its length.
+    Returns ``(path, minutes)``; the file is deleted when it is refused (too
+    big, unreadable or too long)."""
     # basename() stops a "../../x" filename from escaping UPLOAD_DIR; the
     # chunked read caps memory so a huge body can't OOM.
-    safe_name = _clamp_upload_name(os.path.basename(file.filename or "upload") or "upload")
-    video_path = os.path.join(UPLOAD_DIR, f"thumb_{session_id}_{safe_name}")
+    safe_name = upload_media.stored_name(
+        _clamp_upload_name(os.path.basename(file.filename or "upload") or "upload"))
+    raw_path = os.path.join(UPLOAD_DIR, f"thumb_{session_id}_raw{os.path.splitext(safe_name)[1]}")
     size = 0
     limit_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-    with open(video_path, "wb") as buffer:
+    with open(raw_path, "wb") as buffer:
         while chunk := await file.read(1024 * 1024):
             size += len(chunk)
             if size > limit_bytes:
                 buffer.close()
                 # The uploads sweep may already have taken the partial file.
-                _remove_quietly(video_path)
+                _remove_quietly(raw_path)
                 raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
             buffer.write(chunk)
+    # In cloud mode a source past THUMBNAIL_MAX_SOURCE_MINUTES is refused
+    # below: the copy stops a little past it, so its length still shows.
+    limit_seconds = None
+    if BILLING_ENABLED:
+        from cloud import config as _cfg
+        if int(_cfg.THUMBNAIL_MAX_SOURCE_MINUTES) > 0:
+            limit_seconds = (int(_cfg.THUMBNAIL_MAX_SOURCE_MINUTES) + 1) * 60
+    try:
+        checked = await _checked_upload(
+            raw_path, os.path.join(UPLOAD_DIR, f"thumb_{session_id}_{os.path.splitext(safe_name)[0]}"),
+            _upload_check_key(await _owner_id(request) if request is not None else None, request),
+            limit_seconds=limit_seconds)
+    except BaseException:
+        _remove_quietly(raw_path)
+        raise
+    video_path = checked["path"]
     if not BILLING_ENABLED:
         return video_path, None
-    try:
-        minutes = await asyncio.get_event_loop().run_in_executor(
-            None, _metering.probe_file_minutes, video_path)
-    except Exception:
-        _remove_quietly(video_path)
-        raise HTTPException(status_code=400, detail="The upload is not a readable video file.")
+    minutes = checked["seconds"] / 60.0
     try:
         _check_thumbnail_length(minutes)
     except HTTPException:
@@ -10952,7 +11051,7 @@ async def thumbnail_upload(
     paid_allowed = True
     if file:
         url = None
-        video_path, source_minutes = await _save_thumbnail_upload(file, session_id)
+        video_path, source_minutes = await _save_thumbnail_upload(file, session_id, request)
     else:
         source_minutes, paid_allowed = await _probe_thumbnail_url(request, url, user)
 
@@ -11083,7 +11182,7 @@ async def thumbnail_analyze(
         session_id = str(uuid.uuid4())
 
         if file:
-            video_path, source_minutes = await _save_thumbnail_upload(file, session_id)
+            video_path, source_minutes = await _save_thumbnail_upload(file, session_id, request)
         else:
             user = await _user_from_request(request) if BILLING_ENABLED else None
             source_minutes, paid_allowed = await _probe_thumbnail_url(request, url, user)
@@ -11409,6 +11508,9 @@ async def thumbnail_frames(session_id: str, request: Request):
         if "frames" not in session:
             loop = asyncio.get_event_loop()
             try:
+                # OpenCV decodes in this process: a linked video's picture
+                # size passes the upload limits first (uploads already did).
+                await asyncio.to_thread(upload_media.inspect, video_path)
                 frames = await loop.run_in_executor(None, extract_face_frames, video_path, session_id)
             except Exception as e:
                 print(f"❌ [Thumbnail] Frame extraction failed: {e}")

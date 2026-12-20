@@ -273,12 +273,20 @@ def extract_face_frames(video_path, session_id, n=5, samples=40):
     out_dir = os.path.join("output", "thumbnails", session_id, "frames")
     os.makedirs(out_dir, exist_ok=True)
 
+    import upload_media
+
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     scored = []
     try:
         if total <= 0:
+            return []
+        # This runs inside the API process: never decode a picture past the
+        # upload limit (app.thumbnail_frames checks the file before as well).
+        if width * height > upload_media.MAX_PIXELS:
             return []
         for i in range(samples):
             idx = int((i + 0.5) * total / samples)

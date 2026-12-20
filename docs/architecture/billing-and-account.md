@@ -27,6 +27,22 @@ was really fetched:
   billable minutes before the commit (bought minutes back first, then the
   plan's). It only ever lowers, and does nothing when no source is on disk.
 
+A local file's length (`metering.probe_file_minutes`, the shortfall check
+above, `main.cap_source_duration`) is `upload_media.media_seconds`: the longer
+of what its header declares and what its packets run, never the header alone,
+which a client can set to anything.
+
+An upload (a `/api/process` file, an agent `PUT /api/uploads/{id}`, a Thumbnail
+Studio file) is checked and rewritten by `upload_media.normalize` before
+anything else reads it: only single-file containers (`-format_whitelist`, local
+file only), no picture past `UPLOAD_MAX_PIXELS` (decoding stops there), no
+timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second; the copy
+is an mp4 (mkv when mp4 cannot hold the codecs) under a name the server chose,
+with the first video and audio stream. At most `UPLOAD_CHECK_CONCURRENCY` run
+on the host and two per account (429/503 past that). A metered upload carries
+`SOURCE_CAP_MINUTES` like a URL job, and a Thumbnail Studio copy stops a minute
+past `THUMBNAIL_MAX_SOURCE_MINUTES` (then refused as too long).
+
 ## Cost line and picked stretch (`/api/process/estimate`, `SourceCost.jsx`)
 
 Under the source input the dashboard says what the video will cost before it

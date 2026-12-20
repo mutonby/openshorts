@@ -29,6 +29,13 @@ def _post_process(json_body=None, files=None, data=None):
     return asyncio.run(_do())
 
 
+def _fake_normalize(src, dest_stem, limit_seconds=None):
+    """upload_media.normalize for bytes that are not a video: keeps them."""
+    dest = dest_stem + ".mp4"
+    os.replace(src, dest)
+    return {"path": dest, "seconds": 120.0, "video": [(1280, 720)]}
+
+
 @pytest.fixture()
 def dirs(tmp_path, monkeypatch):
     out_root = tmp_path / "output"
@@ -37,6 +44,7 @@ def dirs(tmp_path, monkeypatch):
     up_root.mkdir()
     monkeypatch.setattr(app_module, "OUTPUT_DIR", str(out_root))
     monkeypatch.setattr(app_module, "UPLOAD_DIR", str(up_root))
+    monkeypatch.setattr(app_module.upload_media, "normalize", _fake_normalize)
     return out_root, up_root
 
 
