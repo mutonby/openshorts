@@ -189,3 +189,24 @@ def test_a_database_error_keeps_the_last_answer_or_refuses(media_users):
     app_module._media_user_cache[UID] = (time.monotonic() - 1, True)
     media_users["error"] = True
     assert _active()                          # stale but known: keep serving
+
+
+# --- 4. A session JWT always expires ----------------------------------------
+
+SECRET_JWT = "test-jwt-secret-" + "x" * 32
+
+def test_a_session_jwt_without_expiry_or_subject_is_refused(monkeypatch):
+    import jwt as pyjwt
+    from datetime import datetime, timedelta, timezone
+    monkeypatch.setenv("JWT_SECRET", SECRET_JWT)
+    issued = auth.issue_jwt(UID, "u@example.com")
+    assert auth._decode_jwt(issued)["sub"] == UID
+    forever = pyjwt.encode({"sub": UID, "email": "u@example.com"}, SECRET_JWT,
+                           algorithm=auth.JWT_ALGO)
+    assert auth._decode_jwt(forever) is None
+    nobody = pyjwt.encode({"exp": datetime.now(timezone.utc) + timedelta(days=1)},
+                          SECRET_JWT, algorithm=auth.JWT_ALGO)
+    assert auth._decode_jwt(nobody) is None
+    expired = pyjwt.encode({"sub": UID, "exp": datetime.now(timezone.utc) - timedelta(seconds=5)},
+                           SECRET_JWT, algorithm=auth.JWT_ALGO)
+    assert auth._decode_jwt(expired) is None

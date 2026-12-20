@@ -61,8 +61,11 @@ def issue_jwt(user_id, email) -> str:
 
 
 def _decode_jwt(token: str) -> Optional[dict]:
+    # Every session this server issues carries an expiry: a token without one
+    # (or without a subject) was not made by issue_jwt and is refused.
     try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO])
+        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO],
+                          options={"require": ["exp", "sub"]})
     except Exception:
         return None
 
