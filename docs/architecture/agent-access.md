@@ -35,10 +35,10 @@
 `cloud/auth.get_current_user_optional` accepts them (`Bearer osk_...` or
 `X-API-Key`) and resolves the owner, so metering, entitlement, plan priority and
 job ownership apply to agents with zero endpoint changes. Key management, OAuth
-consent, account erasure and billing (cancel, resume, retention offer, end
-trial, Stripe portal, invoices) refuse API-key auth
-(`cloud/auth.get_session_user_required`): a leaked key cannot mint
-replacements nor touch money.
+consent, account erasure, billing (checkout, cancel, resume, retention offer,
+end trial, Stripe portal, invoices) and changing the Autopilot settings refuse
+API-key auth (`cloud/auth.get_session_user_required`): a leaked key cannot mint
+replacements, touch money nor switch on publishing to the user's socials.
 
 ## MCP server (`mcp_server.py`, always mounted)
 

@@ -17,7 +17,7 @@ ENTRY = {"price_id": "price_s", "kind": "subscription", "plan": "starter",
 def created(monkeypatch):
     calls = []
 
-    async def _user(request):
+    async def _user(request, *a):
         return SimpleNamespace(id="u1", email="a@b.co")
 
     async def _catalog():
@@ -33,7 +33,7 @@ def created(monkeypatch):
         calls.append(kwargs)
         return SimpleNamespace(url="https://checkout.stripe.com/c/x")
 
-    monkeypatch.setattr(billing, "get_current_user_required", _user)
+    monkeypatch.setattr(billing, "get_session_user_required", _user)
     monkeypatch.setattr(billing, "get_catalog", _catalog)
     monkeypatch.setattr(billing, "_blocking_sub_status", _none)
     monkeypatch.setattr(billing, "ensure_stripe_customer", _customer)

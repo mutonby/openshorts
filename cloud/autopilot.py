@@ -912,8 +912,11 @@ async def get_autopilot(request: Request):
 
 @router.put("/api/autopilot")
 async def put_autopilot(payload: AutopilotUpdate, request: Request):
-    from .auth import get_current_user_required
-    user = await get_current_user_required(request)
+    # The settings decide what is published to the user's socials, and when:
+    # the dashboard's, never an API key's.
+    from .auth import get_session_user_required
+    user = await get_session_user_required(
+        request, "API keys cannot change Autopilot. Sign in to the dashboard.")
     turning_on = payload.enabled is True
     if turning_on and not eligible(user):
         raise HTTPException(status_code=403, detail={
