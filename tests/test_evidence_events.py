@@ -118,7 +118,7 @@ class TestCheckout:
         entry = {"price_id": "price_s", "kind": "subscription", "plan": "starter",
                  "interval": "month", "minutes": 100}
 
-        async def _user(request):
+        async def _user(request, *a):
             return SimpleNamespace(id="u1", email="a@example.com")
 
         async def _catalog():
@@ -130,7 +130,7 @@ class TestCheckout:
         async def _customer(*a, **k):
             return "cus_1"
 
-        monkeypatch.setattr(billing, "get_current_user_required", _user)
+        monkeypatch.setattr(billing, "get_session_user_required", _user)
         monkeypatch.setattr(billing, "get_catalog", _catalog)
         monkeypatch.setattr(billing, "_blocking_sub_status", _none)
         monkeypatch.setattr(billing, "ensure_stripe_customer", _customer)
