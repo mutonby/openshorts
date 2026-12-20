@@ -329,3 +329,99 @@ def assert_public_urls(info) -> None:
                     continue
                 assert_public_url(url)
 
+
+@contextlib.contextmanager
+def local_relay(url: str, timeout: float = 10.0,
+                user_agent: str = "Mozilla/5.0 (OpenShorts probe)"):
+    """A loopback URL that serves ``url`` to a program that would otherwise
+    resolve its host itself (ffprobe).
+
+    The address ``final_public_url`` checked is only good for that moment: a
+    name can answer public to the check and private to the program's own
+    lookup a second later. Behind the relay the program talks to this process
+    only, and every request it makes (its range reads included) is made here,
+    resolved under ``guarded()``, with no redirect followed and no header but
+    the range passed on. Only ``url`` itself is served, at a random path;
+    anything else is a 404.
+    """
+    import http.server
+    import secrets
+    import ssl
+    import urllib.error
+    import urllib.request
+    from security_utils import UnsafeURLError
+
+    if urlparse(url).scheme not in ("http", "https"):
+        raise UnsafeURLError("Only http(s) links can be read")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    # The program behind the relay checked no certificate either: the relay
+    # changes where names resolve, not which sites can be read.
+    tls = ssl.create_default_context()
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
+                                         urllib.request.HTTPSHandler(context=tls))
+    path = f"/{secrets.token_urlsafe(16)}/media"
+    passed = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
+
+    class _Relay(http.server.BaseHTTPRequestHandler):
+        def _relay(self, head):
+            if self.path != path:
+                self.send_error(404)
+                return
+            headers = {"User-Agent": user_agent}
+            if self.headers.get("Range"):
+                headers["Range"] = self.headers["Range"]
+            request = urllib.request.Request(url, headers=headers,
+                                             method="HEAD" if head else "GET")
+            try:
+                with guarded():
+                    resp = opener.open(request, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                resp = e
+            except Exception:
+                self.send_error(502)
+                return
+            with resp:
+                self.send_response(resp.getcode() or 502)
+                for name in passed:
+                    value = resp.headers.get(name) if resp.headers else None
+                    if value:
+                        self.send_header(name, value)
+                self.end_headers()
+                if head:
+                    return
+                while True:
+                    try:
+                        chunk = resp.read(64 * 1024)
+                    except Exception:
+                        break
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except OSError:
+                        break
+
+        def do_GET(self):  # noqa: N802
+            self._relay(head=False)
+
+        def do_HEAD(self):  # noqa: N802
+            self._relay(head=True)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Relay)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}{path}"
+    finally:
+        server.shutdown()
+        server.server_close()
