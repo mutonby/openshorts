@@ -10427,13 +10427,21 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
 
         # The upload is a blocking multipart POST of the whole clip; run it in
         # a worker thread so the event loop stays responsive. Retry once on
-        # transient network errors or 502/503/504 upstream responses.
+        # transient network errors or 502/503/504 upstream responses, but not
+        # on a read timeout: by then Upload-Post has the whole clip and may be
+        # publishing it, so a second POST would post it twice.
         print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
         response = None
         for attempt in range(2):
             try:
                 response = await asyncio.to_thread(
                     _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
+                )
+            except httpx.ReadTimeout:
+                raise HTTPException(
+                    status_code=504,
+                    detail="The social publishing service did not answer in time. The post may "
+                           "still go out: check your recent posts before trying again.",
                 )
             except (httpx.TimeoutException, httpx.ConnectError) as exc:
                 if attempt == 0:
