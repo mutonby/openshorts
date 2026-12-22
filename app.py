@@ -1,5 +1,6 @@
 import os
 import llm_backend
+import llm_route
 import re
 import sys
 import uuid
@@ -11129,6 +11130,11 @@ async def thumbnail_upload(
     return {"session_id": session_id}
 
 
+def _thumbnail_openrouter_active() -> bool:
+    """Self-host opt-in: Thumbnail Studio runs through OpenRouter without a Gemini key."""
+    return llm_route.wants_openrouter("thumbnail") and not BILLING_ENABLED
+
+
 @app.post("/api/thumbnail/analyze")
 async def thumbnail_analyze(
     request: Request,
@@ -11139,7 +11145,7 @@ async def thumbnail_analyze(
 ):
     """Analyze a video and suggest viral YouTube titles."""
     api_key = await resolve_gemini(request)
-    if not api_key:
+    if not api_key and not _thumbnail_openrouter_active():
         raise gemini_missing_error()
 
     pre_transcript = None
@@ -11300,7 +11306,7 @@ async def thumbnail_titles(
 ):
     """Refine title suggestions or accept a manual title."""
     api_key = await resolve_gemini(request)
-    if not api_key:
+    if not api_key and not _thumbnail_openrouter_active():
         raise gemini_missing_error()
     _check_text_length(req.title, _cloud_cfg().THUMBNAIL_TITLE_MAX_CHARS, "title")
     _check_text_length(req.message, _cloud_cfg().THUMBNAIL_MESSAGE_MAX_CHARS, "message")
@@ -11393,7 +11399,7 @@ async def thumbnail_generate(
     not. frame: url of a frame from /api/thumbnail/frames to use as the
     person reference when no face photo is uploaded."""
     api_key = await resolve_gemini(request)
-    if not api_key:
+    if not api_key and not _thumbnail_openrouter_active():
         raise gemini_missing_error()
 
     # Image generation is the one expensive managed Gemini call — paid plans only.
@@ -11530,7 +11536,7 @@ async def thumbnail_describe(
 ):
     """Generate a YouTube description with chapters from the transcript."""
     api_key = await resolve_gemini(request)
-    if not api_key:
+    if not api_key and not _thumbnail_openrouter_active():
         raise gemini_missing_error()
 
     _check_text_length(req.title, _cloud_cfg().THUMBNAIL_TITLE_MAX_CHARS, "title")

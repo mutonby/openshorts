@@ -6,12 +6,13 @@ Ollama, LM Studio, vLLM, llama.cpp's server, LocalAI and OpenRouter all speak
 ``main.get_viral_clips`` go here instead of Gemini, so a self-hosted install
 can run the whole pipeline without a Google key.
 
-What stays on Gemini, because it needs a model that can look at frames or a
-video file: the layout picker (``layout_picker.py``), the on-screen content
-detector (``screencast_layout.py``) and the silent-video path
+What stays on Gemini by default, because it needs a model that can look at
+frames or a video file: the layout picker (``layout_picker.py``), the on-screen
+content detector (``screencast_layout.py``) and the silent-video path
 (``main.get_visual_clips``). Without a Gemini key those degrade the way they
 already did: the first two return "none", the third fails the job with a clear
-message. Nothing in this module is imported by them.
+message. Nothing here is imported by them; the layout picker's optional
+OpenRouter route lives in ``llm_route.py``.
 
 Structured output: the prompts already spell out the exact JSON shape, so a
 plain ``json_object`` mode is enough for most models. The request first asks
@@ -20,18 +21,53 @@ server that rejects that field gets the same request again with
 ``json_object``, then with no ``response_format`` at all. Whatever comes back
 is validated with the same pydantic model Gemini's ``response_schema`` uses,
 so ``main.py`` sees one shape regardless of provider.
+
+OpenRouter attribution: when the base URL targets ``openrouter.ai``, every
+request carries ``HTTP-Referer`` and ``X-OpenRouter-Title`` (``is_openrouter_url()`` and
+``openrouter_headers()``). Other hosts get no extra headers. The same two
+helpers serve the opt-in OpenRouter route in ``llm_route.py``, which the
+layout picker and Thumbnail Studio use when ``LLM_ROUTE_LAYOUT`` or
+``LLM_ROUTE_THUMBNAIL`` is ``openrouter``.
 """
 from __future__ import annotations
 
 import json
 import os
 from typing import Optional, Tuple, Type
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
 
 DEFAULT_MODEL = "llama3.1:8b"
 DEFAULT_TIMEOUT = 600.0  # local models on CPU are slow; a scoring batch can take minutes
+OPENROUTER_DEFAULT_REFERER = "https://openshorts.app"
+OPENROUTER_DEFAULT_TITLE = "OpenShorts"
+
+
+def is_openrouter_url(url: str) -> bool:
+    """True when ``url`` targets an OpenRouter API host.
+
+    ``openrouter.ai`` itself or a subdomain, whatever the scheme, port or
+    user info. A URL without a scheme has no host, so it never matches.
+    """
+    try:
+        host = (urlparse((url or "").strip()).hostname or "").lower()
+    except ValueError:  # e.g. a malformed "[ipv6" host
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def openrouter_headers() -> dict:
+    """Attribution headers sent when pointing at OpenRouter."""
+    referer = (os.environ.get("OPENROUTER_HTTP_REFERER") or OPENROUTER_DEFAULT_REFERER).strip()
+    title = (os.environ.get("OPENROUTER_APP_TITLE") or OPENROUTER_DEFAULT_TITLE).strip()
+    headers = {}
+    if referer:
+        headers["HTTP-Referer"] = referer
+    if title:
+        headers["X-OpenRouter-Title"] = title
+    return headers
 
 
 def provider() -> str:
@@ -71,11 +107,14 @@ def _timeout() -> float:
         return DEFAULT_TIMEOUT
 
 
-def _headers() -> dict:
+def _headers(url: Optional[str] = None) -> dict:
     # Ollama ignores the key but the OpenAI client convention (and vLLM with
     # --api-key) wants the header present; "ollama" is the documented placeholder.
     key = (os.environ.get("LLM_API_KEY") or "ollama").strip()
-    return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if is_openrouter_url(base_url() if url is None else url):
+        headers.update(openrouter_headers())
+    return headers
 
 
 def _client(**kwargs) -> httpx.Client:
