@@ -13,7 +13,7 @@
  * scheme, a known video site, and on YouTube one video rather than a channel
  * or a playlist (the server refuses those too, yt_clients.youtube_non_video_reason).
  */
-import { $, el, track, setStatus } from './common.js'
+import { $, el, track, setStatus, appUrl } from './common.js'
 
 const TOOL = 'paste-link'
 const form = $('pl-form')
@@ -107,7 +107,7 @@ function go(url, platform) {
     localStorage.setItem('os_pending_url', url)
     localStorage.setItem('openshorts_skip_landing', '1')
   } catch (_) { /* private mode: the app still opens, without the link */ }
-  window.location.href = '/#app'
+  window.location.href = appUrl()
 }
 
 function warnUnknown(url) {

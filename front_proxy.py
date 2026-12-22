@@ -29,6 +29,7 @@ _LOCAL_EXACT = frozenset({
     ("POST", "/api/auth/login-method"),
     ("POST", "/api/auth/review-login"),
     ("POST", "/api/auth/attribution"),
+    ("POST", "/api/auth/affiliate"),
     ("GET", "/api/auth/google"),
     ("GET", "/api/auth/google/callback"),
     ("POST", "/api/onboarding/survey"),

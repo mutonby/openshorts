@@ -279,6 +279,7 @@ const substituteAnalyticsEnv = (html, env) => {
   return html
     .replace(/%VITE_OPENPANEL_API_URL%/g, value('OPENPANEL_API_URL'))
     .replace(/%VITE_OPENPANEL_CLIENT_ID%/g, value('OPENPANEL_CLIENT_ID'))
+    .replace(/%VITE_AFFILIATE_PORTAL_URL%/g, value('AFFILIATE_PORTAL_URL'))
 }
 
 export default function seoPlugin() {

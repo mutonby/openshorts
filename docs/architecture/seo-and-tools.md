@@ -76,6 +76,11 @@ at `/#/pricing?<query>`, so the deep links in emails, API/MCP errors and the
 page's own plan buttons keep opening checkout. `/pricing/` and `/pricing.html`
 301 to `/pricing`.
 
+The affiliate programme has its own page, `/affiliates` (`seo/affiliates-page.js`),
+linked from the footers. The commission, the cookie length and the sign-up portal
+come from `AFFILIATES` in `data.js`, and the calculator's prices from
+`PRICE_MODELS`; keep both equal to the terms published on the portal.
+
 Comparison pages open on OpenShorts' name and price (`brandLede` in
 `seo/pages.js`), every `/alternatives/*` page carries a ranked "Best X
 alternatives" list (`ALT_PICKS` in `data.js`, edit it with the competitor

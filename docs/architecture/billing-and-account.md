@@ -227,6 +227,27 @@ who they are. Closed lists mirrored in the JSX (a test checks), stored in
 `onboarding_surveys` (user-owned; a skip is a row too, so it is asked once), and
 tracked as `SignupSurveyAnswered` with one `goal_<x>` prop per goal.
 
+## Affiliate referrals (`cloud/affiliates.py`, `dashboard/src/lib/affiliate.js`)
+
+The programme (codes, commissions, payouts) runs in a separate portal that
+listens to the same Stripe account and pays the code in the customer metadata
+(`affiliate_code`, `affiliate_click_id`). This repo only carries the code there:
+
+1. `/?ref=CODE` is kept in localStorage (`os_aff`, last click wins, 60 days) and
+   the click is posted to `VITE_AFFILIATE_PORTAL_URL`. Only with marketing
+   consent; without that build variable nothing happens. A click from a paid ad
+   is reported and not kept. Static pages have no banner, so they store nothing
+   and pass the code on in their links.
+2. Right after sign-up the browser posts it to `/api/auth/affiliate`, which
+   applies the programme terms: the account was created after the click and
+   within the window, is minutes old, and its address did not have an erased
+   account. One row per account in `affiliate_referrals` (user-owned).
+3. `ensure_stripe_customer` creates the customer with it. Reading the referral
+   can never fail the sale.
+
+Top-ups are one-time payments without an invoice, so the portal earns nothing on
+them. The figures the page states are `AFFILIATES` in `seo/data.js`.
+
 ## Account erasure (GDPR art. 17, `cloud/account.py`)
 
 `DELETE /api/account` (dashboard: Account → Delete account) is immediate and

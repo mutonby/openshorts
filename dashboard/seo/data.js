@@ -60,6 +60,18 @@ export const EDITIONS = {
   },
 }
 
+/* The affiliate programme, as stated on /affiliates (seo/affiliates-page.js).
+ * `rate` is the affiliate's share of every subscription payment. `portal` is
+ * where an affiliate signs up, gets the link and is paid: keep every figure
+ * here equal to the programme terms published there. */
+export const AFFILIATES = {
+  rate: 0.3,
+  cookieDays: 60,
+  minPayout: 20,
+  portal: 'https://affiliates.openshorts.app/',
+  terms: 'https://affiliates.openshorts.app/app/terms',
+}
+
 /* One-line answers to the questions an engine is most likely to be asked about
  * us. Kept short enough to survive being lifted out of context, because that is
  * exactly what happens to them. */

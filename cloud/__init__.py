@@ -33,12 +33,14 @@ def setup_sync(app):
 
     from . import (auth, oauth, billing, social_profiles, videos, api_keys,
                    account, mcp_oauth, marketing, autopilot, lifecycle, cancellation,  # noqa: F401
-                   onboarding, support_ops, agent_feedback)
+                   onboarding, support_ops, agent_feedback, affiliates)
     oauth.register()
     billing._init_stripe()
     app.include_router(auth.router)
     app.include_router(oauth.router)
     app.include_router(billing.router)
+    # Which affiliate brought a new account (the programme runs in its own portal).
+    app.include_router(affiliates.router)
     # Cancel flow with reason + review (the portal can still cancel too).
     app.include_router(cancellation.router)
     # Sign-up survey: source, what they came to make, who they are.
