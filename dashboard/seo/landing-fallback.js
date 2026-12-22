@@ -18,7 +18,7 @@
  * app that currently has none.
  */
 
-import { EDITIONS, CANONICAL_ANSWERS } from './data.js'
+import { AFFILIATES, EDITIONS, CANONICAL_ANSWERS } from './data.js'
 import { renderNav, NAV_CSS, NAV_SCRIPT } from './nav.js'
 
 const S = {
@@ -272,6 +272,11 @@ ${NAV_SCRIPT}
   <dl style="max-width:48rem;margin:0">
     ${FAQ.map(([q, a]) => `<dt style="${S.h3};margin-top:1.5rem">${q}</dt><dd style="margin:.4rem 0 0;color:oklch(64% 0.012 262)">${a}</dd>`).join('')}
   </dl>
+</div></section>
+
+<section id="affiliates" style="${S.section}"><div style="${S.wrap}">
+  <h2 style="${S.h2}">Affiliate program: earn ${Math.round(AFFILIATES.rate * 100)}% for as long as they stay</h2>
+  <p style="${S.p};max-width:48rem">Share your link. When someone subscribes through it, you get ${Math.round(AFFILIATES.rate * 100)}% of every subscription payment they make, every month, with no end date. They have ${AFFILIATES.cookieDays} days to subscribe after they click it, and you are paid from $${AFFILIATES.minPayout}. <a style="${S.a}" href="/affiliates">Become an affiliate</a>.</p>
 </div></section>
 
 <section style="${S.section};border-bottom:none"><div style="${S.wrap}">
