@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from .config import (settings, PLAN_MINUTES, TRIAL_DAYS, SUBSCRIPTION_LOOKUP_KEYS,
                      TOPUP_LOOKUP_KEYS, new_subscriber_label)
-from . import analytics, config, database, evidence
+from . import affiliates, analytics, config, database, evidence
 from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution
 from .auth import get_session_user_required
 
@@ -109,8 +109,9 @@ async def ensure_stripe_customer(user_id, email) -> str:
             u = await s.get(User, user_id)
             if u.stripe_customer_id:
                 return u.stripe_customer_id
+            metadata = {"user_id": str(user_id), **await affiliates.customer_metadata(s, user_id)}
             cust = await asyncio.to_thread(
-                lambda: stripe.Customer.create(email=email, metadata={"user_id": str(user_id)})
+                lambda: stripe.Customer.create(email=email, metadata=metadata)
             )
             u.stripe_customer_id = cust.id
             return cust.id

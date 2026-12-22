@@ -25,7 +25,7 @@
 const PUBLISHED = '2026-09-04'
 // The privacy policy alone changed on this date (paid plans' source videos
 // kept 30 days for editing, docs/compliance/retencion.md section 2).
-const PRIVACY_UPDATED = '2026-11-17'
+const PRIVACY_UPDATED = '2026-12-22'
 
 const TERMS_EN = `
 <h2>1. Who we are</h2>
@@ -702,9 +702,19 @@ identifiers live no longer than 13 months and raw data no longer than 25
 months. "Reject all" and "Accept all" sit side by side in the banner, and the
 "cookies" link in the footer reopens it so you can withdraw consent as easily
 as you gave it.</p>
-<p><strong>Marketing.</strong> We use no advertising or remarketing trackers.
-The category exists in the banner so that if we ever add one it starts
-switched off.</p>
+<p><strong>Marketing — affiliate links only.</strong> We use no advertising or
+remarketing trackers. If you arrive through the link of one of our
+<a href="/affiliates">affiliates</a>, the affiliate's code and the time of the
+visit are kept in your browser's local storage for up to 60 days, and the visit
+(IP address, browser, the page you landed on and the page you came from) is
+recorded in our own affiliate portal. If you then create an account, the code is
+stored with it and added to your customer record at Stripe, so the affiliate can
+be paid a commission. Affiliates see the date, plan amount and commission of a
+sale, never your name or email address. In the EEA, the UK and Switzerland this
+happens only if you accept the marketing category; rejecting it changes nothing
+for you, and withdrawing it deletes the code from your browser. Basis: consent
+(Art. 6.1.a) for the storage in your browser, and performance of our agreement
+with the affiliate as a legitimate interest (Art. 6.1.f) for the commission.</p>
 
 <h2>4. Who receives data (processors) and where</h2>
 <p>Every provider we use, what each one receives, and where it is. The
@@ -974,9 +984,20 @@ Reino Unido y Suiza; los identificadores no viven más de 13 meses y los datos b
 no más de 25. "Rechazar todo" y "Aceptar todo" están uno al lado del otro en
 el banner, y el enlace "cookies" del pie de página lo reabre para que retirar
 el consentimiento cueste lo mismo que darlo.</p>
-<p><strong>Marketing.</strong> No usamos rastreadores publicitarios ni de
-remarketing. La categoría existe en el banner para que, si algún día
-añadiéramos alguno, empiece desactivado.</p>
+<p><strong>Marketing — solo enlaces de afiliado.</strong> No usamos rastreadores
+publicitarios ni de remarketing. Si llegas por el enlace de uno de nuestros
+<a href="/affiliates">afiliados</a>, su código y la hora de la visita se guardan
+en el almacenamiento local de tu navegador durante un máximo de 60 días, y la
+visita (dirección IP, navegador, página a la que llegaste y página de la que
+venías) queda registrada en nuestro propio portal de afiliados. Si después creas
+una cuenta, el código se guarda con ella y se añade a tu ficha de cliente en
+Stripe para poder pagar la comisión al afiliado. El afiliado ve la fecha, el
+importe del plan y la comisión de una venta, nunca tu nombre ni tu email. En el
+EEE, Reino Unido y Suiza esto solo ocurre si aceptas la categoría de marketing;
+rechazarla no cambia nada para ti, y retirarla borra el código de tu navegador.
+Base: consentimiento (art. 6.1.a) para lo que se guarda en tu navegador e
+interés legítimo en cumplir nuestro acuerdo con el afiliado (art. 6.1.f) para la
+comisión.</p>
 
 <h2>4. Quién recibe datos (encargados) y dónde</h2>
 <p>Todos los proveedores que usamos, qué recibe cada uno y dónde está. La

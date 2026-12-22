@@ -86,10 +86,17 @@ export async function apiError(res) {
   return { code: String(res.status), message: 'Something went wrong. Try again in a moment.' }
 }
 
+/* The app, keeping an affiliate link's query: only the app may record the
+ * click (AFFILIATE_LINKS in seo/render.js does the same for plain links). */
+export const appUrl = () => {
+  const { search } = window.location
+  return `/${new URLSearchParams(search).get('ref') ? search : ''}#app`
+}
+
 /* Hand a YouTube link to the app: MediaInput reads os_pending_url on mount,
  * so the visitor lands in the clip generator with their video already in. */
 export function openInApp(url, tool) {
   track('tool_cta_click', { tool })
   try { if (url) localStorage.setItem('os_pending_url', url) } catch (_) { /* private mode */ }
-  window.location.href = '/#app'
+  window.location.href = appUrl()
 }

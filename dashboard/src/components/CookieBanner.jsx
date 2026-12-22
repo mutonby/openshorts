@@ -32,7 +32,7 @@ const CATEGORY_COPY = [
   {
     key: 'marketing',
     label: 'Marketing',
-    body: 'Advertising and remarketing trackers. We do not use any today; this switch exists so that if we ever add one, it starts off.',
+    body: 'If you came through an affiliate link, remembers which one for up to 60 days so that affiliate can be paid if you subscribe. No advertising or remarketing trackers.',
   },
 ];
 

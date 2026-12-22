@@ -9,6 +9,7 @@ import { getApiUrl } from '../config';
 import { apiFetch, apiJson, getToken, setToken, clearToken } from '../lib/api';
 import { track, identify, reset as resetAnalytics } from '../lib/analytics';
 import { report as reportAttribution } from '../lib/attribution';
+import { reportAffiliate } from '../lib/affiliate';
 import { readPendingPlan } from '../lib/pendingPlan';
 import { takeTabAfterLogin } from '../lib/tabAfterLogin';
 import { ensureMediaToken, clearMediaToken } from '../lib/mediaToken';
@@ -112,6 +113,7 @@ export function AuthProvider({ children }) {
         // Server-side twin of the Signup event: the one place we learn which
         // channel produced an account. Awaited but never allowed to throw.
         await reportAttribution(apiJson);
+        await reportAffiliate(apiJson);
       }
       // Everyone lands in the app. First-time (unpaid) sign-in gets the Clip
       // Generator tutorial, not a pricing dump — they need one successful job

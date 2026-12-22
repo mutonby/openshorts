@@ -45,6 +45,7 @@ from .models import (
     SignupAttribution, ApiKey, UploadPostProfile, UserVideo, ClipExpiryWarning,
     Project, AccountDeletion, OAuthCode, OAuthRefreshToken, AutopilotRun, AutopilotSettings,
     LifecycleEmail, CancellationFeedback, OnboardingSurvey, LoginCode, EvidenceEvent,
+    AffiliateReferral,
 )
 
 # Every table that holds rows belonging to a user, child-first (clip_expiry_
@@ -60,7 +61,7 @@ USER_OWNED_TABLES = (
     ClipExpiryWarning, UserVideo, Project, UsageLedger, CreditTopup,
     Subscription, OAuthRefreshToken, ApiKey, SignupAttribution, UploadPostProfile, OAuthCode,
     AutopilotRun, AutopilotSettings, LifecycleEmail, CancellationFeedback,
-    OnboardingSurvey, LoginCode, EvidenceEvent,
+    OnboardingSurvey, LoginCode, EvidenceEvent, AffiliateReferral,
 )
 
 # The optional "why are you leaving" answer, as a closed list. It was a free
