@@ -338,6 +338,16 @@ class _QuietLogger:
     def error(self, msg): pass
 
 
+class _LimitWatch(_QuietLogger):
+    """Whether YouTube said "rate-limited" in one attempt. With
+    ``ignore_no_formats_error`` yt-dlp says so in a warning and answers with an
+    empty video instead of raising."""
+    limited = False
+
+    def warning(self, msg):
+        self.limited = self.limited or yt_account.is_rate_limit(msg)
+
+
 def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
     """Blocking: resolve the caption track and download it. Raises
     TranscriptError with a user-facing message."""
@@ -353,8 +363,9 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
             for use_cookies in ([False, True] if session.path else [False]):
                 if use_cookies and (session.spent or time.monotonic() > deadline):
                     continue    # the account is limited, or nobody waits any more
+                said = _LimitWatch()
                 opts = {"skip_download": True, "quiet": True, "no_warnings": True,
-                        "noplaylist": True, "logger": _QuietLogger(),
+                        "noplaylist": True, "logger": said,
                         "socket_timeout": 15,
                         # Captions only: without this a video whose formats are
                         # SABR-only fails with "Requested format is not available"
@@ -369,9 +380,9 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                     with (session.request() if use_cookies else contextlib.nullcontext()), \
                             yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(url, download=False)
-                        if use_cookies:
-                            session.ok()
                         kind, key, languages = choose_track(info, lang)
+                        if use_cookies and not said.limited and (kind or info.get("formats")):
+                            session.ok()        # it got something out of YouTube
                         meta = {
                             "video_id": video_id,
                             "title": info.get("title") or "",
@@ -379,7 +390,7 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                             "duration": info.get("duration") or 0,
                             "languages": languages,
                         }
-                        if not kind and is_degraded(info):
+                        if not kind and (said.limited or is_degraded(info)):
                             # A degraded answer: anonymous requests from two
                             # of the three statics got the watch page without
                             # its player response (title, but no duration, no
@@ -414,16 +425,20 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                 except Exception as e:  # noqa: BLE001 — classified below
                     msg = str(e)
                     errors.append(msg[:300])
-                    if use_cookies and yt_account.is_rate_limit(msg):
-                        session.limited()
-                    if _UNAVAILABLE.search(msg) and not re.search(r"not a bot", msg, re.I):
+                    said.warning(msg)
+                    if (_UNAVAILABLE.search(msg) and not said.limited
+                            and not re.search(r"not a bot", msg, re.I)):
                         raise TranscriptError(
                             "unavailable",
                             "YouTube says this video is private, removed, age-restricted or not "
                             "available, so its captions cannot be read.", 422)
                 finally:
+                    # Out here yt-dlp has closed and written its cookies back:
+                    # the file may be handed to another account.
                     if use_cookies and session.signed_out():
                         session.move_on()
+                    elif use_cookies and said.limited:
+                        session.limited()
         raise TranscriptError(
             "youtube_blocked",
             "YouTube is not answering our servers right now. Try again in a minute, or open "

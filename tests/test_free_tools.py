@@ -445,3 +445,94 @@ def test_transcript_asks_with_an_account_in_its_turn(monkeypatch, tmp_path):
         ft.fetch_transcript("arj7oStGLkU")
     assert len([t for _p, t in asked if t]) <= 1 + yt_account.ANSWERS_PER_VIDEO
     assert not yt_account.Session._live         # no cookie file left behind
+
+
+LIMITED = ("Video unavailable. This content isn't available, try again later. Your account "
+           "has been rate-limited by YouTube for up to an hour")
+NOT_A_BOT = "Sign in to confirm you're not a bot"
+
+
+@pytest.fixture()
+def youtube(monkeypatch, tmp_path):
+    """The real yt-dlp with YouTube's answer written here: ``answers`` maps
+    signed-in or not to an error text (told the way the extractor tells it) or
+    to the video's fields. Two accounts, two strikes on each."""
+    import contextlib
+    import json
+    import os
+    from types import SimpleNamespace
+
+    pytest.importorskip("yt_dlp")
+    from yt_dlp.extractor.youtube import YoutubeIE
+
+    import yt_account
+    monkeypatch.setenv("YT_ACCOUNT_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("STATIC_PROXY_URLS", "http://p0.invalid:1,http://p1.invalid:1")
+    monkeypatch.delenv("DIRECT_FIRST", raising=False)
+    for name in [n for n in os.environ if n.startswith("YOUTUBE_COOKIES")]:
+        monkeypatch.delenv(name)
+    jar = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t4102444800\tLOGIN_INFO\t"
+    monkeypatch.setenv("YOUTUBE_COOKIES", jar + "one")
+    monkeypatch.setenv("YOUTUBE_COOKIES_2", jar + "two")
+    monkeypatch.setattr(yt_account.Session, "_live", {})
+    monkeypatch.setattr(yt_account, "request", lambda account=0: contextlib.nullcontext())
+    for account in (0, 1):
+        for _ in range(2):
+            assert yt_account.note_account_limited(account) == 0
+    answers, asked = {}, []
+
+    def _extract(self, url):
+        cookie = self._get_cookies("https://www.youtube.com").get("LOGIN_INFO")
+        asked.append(cookie.value if cookie else None)
+        said = answers[bool(cookie)]
+        info = {"id": "arj7oStGLkU", "title": "t", "formats": []}
+        if isinstance(said, str):
+            self.raise_no_formats(said, expected=True)
+        else:
+            info.update(said)
+        return info
+    monkeypatch.setattr(YoutubeIE, "_real_extract", _extract)
+
+    def strikes(account):
+        path = tmp_path / yt_account._REST_FILE.format(account)
+        return json.loads(path.read_text())["n"]
+    return SimpleNamespace(answers=answers, asked=asked, strikes=strikes, accounts=yt_account)
+
+
+def test_an_account_limit_told_as_a_warning_counts(youtube):
+    youtube.answers.update({False: NOT_A_BOT, True: LIMITED})
+    with pytest.raises(ft.TranscriptError) as e:
+        ft.fetch_transcript("arj7oStGLkU")
+    assert e.value.code == "youtube_blocked"        # not a verdict on the video
+    # The third strike of each account: both rest, and each was asked once.
+    assert sorted(a for a in youtube.asked if a) == ["one", "two"]
+    assert youtube.accounts.resting(0) > 0 and youtube.accounts.resting(1) > 0
+
+
+def test_an_empty_answer_does_not_clear_an_account(youtube):
+    youtube.answers.update({False: NOT_A_BOT, True: NOT_A_BOT})
+    with pytest.raises(ft.TranscriptError) as e:
+        ft.fetch_transcript("arj7oStGLkU")
+    assert e.value.code == "youtube_blocked"
+    assert youtube.strikes(0) == 2 and youtube.strikes(1) == 2
+
+
+def test_an_answer_with_the_video_clears_the_account_that_got_it(youtube):
+    youtube.answers.update({False: NOT_A_BOT, True: {
+        "duration": 5, "formats": [{"url": "https://v.invalid/a.mp4", "format_id": "1",
+                                    "ext": "mp4"}]}})
+    with pytest.raises(ft.TranscriptError) as e:
+        ft.fetch_transcript("arj7oStGLkU")
+    assert e.value.code == "no_captions"
+    used = {"one": 0, "two": 1}[youtube.asked[-1]]
+    assert youtube.strikes(used) == 0 and youtube.strikes(1 - used) == 2
+
+
+def test_an_anonymous_limit_is_nobodys(youtube, monkeypatch):
+    monkeypatch.delenv("STATIC_PROXY_URLS")
+    youtube.answers.update({False: LIMITED.replace("Your account", "The current session"),
+                            True: NOT_A_BOT})
+    with pytest.raises(ft.TranscriptError) as e:
+        ft.fetch_transcript("arj7oStGLkU")
+    assert e.value.code == "youtube_blocked"
+    assert youtube.strikes(0) == 2 and youtube.strikes(1) == 2

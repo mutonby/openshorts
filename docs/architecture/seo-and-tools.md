@@ -100,7 +100,9 @@ jump, and every logo on the site must reach the landing.
   media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then one of the
   accounts through `yt_account.Session`, from its own exit), direct when there
   are none; **never** the per-GB `PROXY_URL`. A static route that answers with zero formats and zero captions is a degraded route, not a
-  "no captions" verdict.
+  "no captions" verdict. With `ignore_no_formats_error` yt-dlp reports an
+  account limit as a warning, not an error: `_LimitWatch` reads it, and an
+  account counts as working only when formats or captions came back.
 - `GET /api/tools/tiktok-transcript` reads the WebVTT captions TikTok's own
   player already serves (yt-dlp with `writesubtitles`, nothing downloaded),
   only through TikTok's extractors (`allowed_extractors`) and inside
