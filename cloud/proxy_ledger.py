@@ -22,7 +22,7 @@ import json
 import os
 import time
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 PAID_LABELS = {"HD", "fallback"}       # download attempts billed per GB (main.plan_download_attempts)
 ALERT_COOLDOWN_SECONDS = 300
@@ -46,6 +46,20 @@ def host_of(url: Optional[str]) -> Optional[str]:
         return urlparse(url or "").hostname or None
     except Exception:
         return None
+
+
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+
+
+def may_use_paid(url: Optional[str]) -> bool:
+    """Whether a download of this link can have gone through the per-GB proxy:
+    only a plain YouTube one does (main.plan_download_attempts). True when the
+    link is not known."""
+    if url is None:
+        return True
+    host = (host_of(url) or "").rstrip(".")
+    return (any(host == d or host.endswith("." + d) for d in _YOUTUBE)
+            and not any(ord(c) < 32 for c in unquote(url)))
 
 
 def parse_route_line(line: str) -> Optional[dict]:
@@ -203,7 +217,7 @@ async def record_download(job_id: str, route: Optional[dict], source_url: Option
     if not route:
         return
     nbytes = paid_bytes_of(route)
-    paid = used_paid(route)
+    paid = used_paid(route) and may_use_paid(source_url)
     await _persist("download", job_id, host_of(source_url), str(route.get("winner") or "none"),
                    nbytes if paid else 0, route)
     if paid:

@@ -376,3 +376,71 @@ def test_tiktok_endpoint_rejects_and_caches(monkeypatch):
     assert r1.status_code == 200 and r1.json()["cached"] is False
     assert r2.status_code == 200 and r2.json()["cached"] is True
     assert len(calls) == 1
+
+
+# --- the accounts behind the transcript tool ---------------------------------
+
+def test_transcript_asks_with_an_account_in_its_turn(monkeypatch, tmp_path):
+    """The accounts are used as a download uses them: one per video, in turn,
+    inside the account's own pacing and from its own exit first, and not again
+    for this video once YouTube says it is limited."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import yt_account
+    monkeypatch.setenv("YT_ACCOUNT_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("STATIC_PROXY_URLS", "http://p0,http://p1,http://p2")
+    monkeypatch.delenv("DIRECT_FIRST", raising=False)
+    for name in [n for n in list(__import__("os").environ) if n.startswith("YOUTUBE_COOKIES")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("YOUTUBE_COOKIES", "one")
+    monkeypatch.setenv("YOUTUBE_COOKIES_2", "two")
+    turns, asked, answer = [], [], {}
+
+    @contextlib.contextmanager
+    def paced(account=0):
+        turns.append(account)
+        yield
+        turns.append("done")
+    monkeypatch.setattr(yt_account, "request", paced)
+
+    class YDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download):
+            path = self.opts.get("cookiefile")
+            text = open(path).read().strip() if path else None
+            asked.append((self.opts["proxy"], text))
+            if text:
+                assert turns[-1] != "done"      # inside the account's turn
+            raise RuntimeError(answer.get(bool(text), "Sign in to confirm you're not a bot"))
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=YDL))
+
+    seen = []
+    for _ in range(2):
+        asked.clear()
+        with pytest.raises(ft.TranscriptError) as e:
+            ft.fetch_transcript("arj7oStGLkU")
+        assert e.value.code == "youtube_blocked"
+        used = {text for _proxy, text in asked if text}
+        assert len(used) == 1
+        account = {"one": 0, "two": 1}[used.pop()]
+        assert asked[0] == (f"http://p{account}", None) and asked[1][0] == f"http://p{account}"
+        seen.append(account)
+    assert sorted(seen) == [0, 1]
+
+    answer[True] = "Your account has been rate-limited by YouTube for up to an hour"
+    asked.clear()
+    with pytest.raises(ft.TranscriptError):
+        ft.fetch_transcript("arj7oStGLkU")
+    assert len([t for _p, t in asked if t]) <= 1 + yt_account.ANSWERS_PER_VIDEO
+    assert not yt_account.Session._live         # no cookie file left behind

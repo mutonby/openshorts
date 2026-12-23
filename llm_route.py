@@ -27,7 +27,8 @@ Spending guard (``allowed``), checked before every xAI call:
   ``XAI_MANAGEMENT_KEY`` + ``XAI_TEAM_ID``): the month's invoice preview, net
   of what the month has used, never above the settled ledger. It is cached in
   the shared state file and refreshed at most every
-  ``XAI_BALANCE_REFRESH_SECONDS``. At or under the
+  ``XAI_BALANCE_REFRESH_SECONDS``, by the API: job processes do not get the
+  management key and read what it wrote. At or under the
   floor every routed call goes to Gemini; calls come back to xAI once the
   balance is ``XAI_BALANCE_RESUME_MARGIN_USD`` above the floor (hysteresis).
   A balance older than ``XAI_BALANCE_MAX_AGE_SECONDS`` counts as unknown, and
@@ -345,8 +346,11 @@ def _guard_reason(st: dict, now: float, refresh: bool) -> Optional[str]:
     floor = floor_usd()
     if not floor:
         return None
-    if not balance_readable():
+    shared = bool(_env("XAI_TEAM_ID")) and st.get("balance_at") is not None
+    if not (balance_readable() or shared):
         # No way to see the balance: the budgets above are the only bound.
+        # (A job process has no management key: it goes by the figure the API
+        # keeps in the shared state.)
         return None if (monthly or daily) else "no_balance_source"
     at = float(st.get("balance_at") or 0)
     if refresh and now - at >= refresh_seconds():

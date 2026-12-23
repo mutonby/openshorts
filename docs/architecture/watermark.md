@@ -47,6 +47,8 @@ and "upgrade to remove the watermark" would be false for clips already made.
   `_strip_burned_hook` drop it first (a twin kept as a recipe counts as
   there; `_strip_burned_captions` encodes it only when the walk stops on it),
   `_canonical_clip_file` globs `wm_*{clean}`.
+- What else leaves a free job is the served copy too: `download-all` zips only
+  what the guard below lets through, and dubbing sends `_deliver`'s file.
 - **`/videos` guard** (`app._media_guard`): a job rendered for the free plan
   carries a `.marked` dotfile (`watermarked.MARKER_FILE`, written by `main.py`,
   restored with the project, removed on unmark; `_deliver` marks only jobs that

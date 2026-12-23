@@ -124,6 +124,9 @@ CHILD_ENV_DENYLIST = frozenset({
     "LOG_ARCHIVE_ACCESS_KEY_ID", "LOG_ARCHIVE_SECRET_ACCESS_KEY",
     "R2_PRIVATE_SECRET",
     "TWITCH_EVENTSUB_SECRET",
+    # Reads xAI's billing. The API refreshes the balance (_llm_route_watch);
+    # a job goes by the figure it leaves in the shared state (llm_route).
+    "XAI_MANAGEMENT_KEY",
 })
 
 
@@ -2592,7 +2595,10 @@ async def _llm_route_watch():
     while not _draining:
         try:
             for text in await asyncio.to_thread(llm_route.watch_tick):
-                await _alerts.notify(f"🧮 {text}")
+                if _alerts:
+                    await _alerts.notify(f"🧮 {text}")
+                else:
+                    print(f"🧮 {text}")
         except Exception as e:
             print(f"⚠️  LLM route watch error: {type(e).__name__}: {e}")
         await asyncio.sleep(interval)
@@ -3721,7 +3727,10 @@ async def _track_proxy_usage(job_id):
         except Exception as e:
             print(f"⚠️ proxy ledger failed for {job_id}: {e}")
     nbytes = job.get('proxy_bytes') or 0
-    if not nbytes:
+    if not nbytes or not BILLING_ENABLED:
+        return
+    from cloud.proxy_ledger import may_use_paid
+    if not may_use_paid(_job_source_url(job)):
         return
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     if _proxy_month["month"] != month:
@@ -4876,10 +4885,6 @@ async def lifespan(app: FastAPI):
         # a single job-failure alert is easy to miss and ingest stays broken
         # until someone tops the balance up.
         asyncio.create_task(_alerts.proxy_watch_loop())
-        # Text model calls routed to xAI (llm_route): keep the cached credit
-        # balance fresh for the job processes and say when the spending guard
-        # pauses or resumes them. Idle unless a stage is routed.
-        asyncio.create_task(_llm_route_watch())
         # One Telegram message a day with the figures and every alert that was
         # not urgent (cloud/alerts.hold); only the active instance sends it.
         _alerts.configure_digest(OUTPUT_DIR)
@@ -4901,6 +4906,10 @@ async def lifespan(app: FastAPI):
         from cloud import geoip as _geoip
         _geoip.start(OUTPUT_DIR, wanted=lambda: bool(_queue_mode.slow_countries())
                      and not _queue_mode.killed())
+    # Text model calls routed to xAI (llm_route): keep the cached credit
+    # balance fresh for the job processes and say when the spending guard
+    # pauses or resumes them. Idle unless a stage is routed.
+    asyncio.create_task(_llm_route_watch())
     yield
     # Cleanup (optional: cancel worker)
     if BILLING_ENABLED:
@@ -4970,6 +4979,10 @@ app.add_middleware(
 if BILLING_ENABLED:
     # Outside CORS: the support-ops routes never answer a browser.
     app.add_middleware(cloud.support_ops.CorsGuard)
+else:
+    # Outside CORS: another site's page gets no answer, not even to a preflight.
+    import local_origin
+    app.add_middleware(local_origin.LocalOrigin)
 app.add_middleware(robots_headers.NoindexDocs)
 
 import security_headers
@@ -7842,7 +7855,8 @@ async def download_all_clips(job_id: str, request: Request):
         filename = (os.path.basename(url.split('/')[-1]) if url
                     else _canonical_clip_file(output_dir, base_name, i))
         path = os.path.join(output_dir, filename)
-        if filename and os.path.exists(path):
+        # Only what /videos would serve too (_media_guard).
+        if filename and os.path.exists(path) and _media_guard(f"{job_id}/{filename}"):
             files.append((i, path))
 
     if not files:
@@ -7967,6 +7981,8 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
             if not keys:
                 raise HTTPException(status_code=502,
                                     detail="Project files are no longer available")
+            if all(os.path.exists(os.path.join(job_dir, os.path.basename(k))) for k in keys):
+                keys = []   # what is missing is not in the library either: nothing to bring
             # Download into a temp dir first so a partial failure never leaves a
             # half-restored job dir that the fast path would mistake for complete.
             tmp_dir = job_dir + ".restoring"
@@ -8001,7 +8017,7 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
                     os.rename(tmp_dir, job_dir)
             # Moves, a tree removal and a rename: in a thread, not on the loop.
             await asyncio.to_thread(_settle)
-            pulled = True
+            pulled = bool(keys)
 
         # Register (or refresh) the in-memory job — same shape as
         # _recover_jobs_from_disk, so every edit endpoint works unchanged.
@@ -9492,8 +9508,9 @@ async def generate_effects_config(
         def run_effects_generation():
             editor = VideoEditor(api_key=final_api_key)
 
-            # Create safe ASCII filename to avoid encoding issues
-            safe_filename = f"temp_effects_{req.job_id}.mp4"
+            # Create safe ASCII filename to avoid encoding issues. A dotfile of
+            # this request's own: a working copy, never something to serve.
+            safe_filename = f".temp_effects_{uuid.uuid4().hex}.mp4"
             safe_input_path = os.path.join(OUTPUT_DIR, req.job_id, safe_filename)
             shutil.copy(input_path, safe_input_path)
 
@@ -10083,6 +10100,9 @@ async def translate_clip(
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
         raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
+    # What leaves for the dubbing service is the file this account is served.
+    filename = await _deliver(request, req.job_id, filename)
+    input_path = os.path.join(output_dir, filename)
 
     # Output video with language suffix.
     # Safety: target_language is now validated against the SUPPORTED_LANGUAGES

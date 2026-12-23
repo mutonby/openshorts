@@ -97,9 +97,9 @@ jump, and every logo on the site must reach the landing.
 
 - The router is always mounted. `GET /api/tools/youtube-transcript` reads the
   captions a video **already has** on YouTube via yt-dlp (never the GPU, never
-  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then the cookies),
-  direct when there are none; **never** the per-GB `PROXY_URL`. A static route
-  that answers with zero formats and zero captions is a degraded route, not a
+  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then one of the
+  accounts through `yt_account.Session`, from its own exit), direct when there
+  are none; **never** the per-GB `PROXY_URL`. A static route that answers with zero formats and zero captions is a degraded route, not a
   "no captions" verdict.
 - `GET /api/tools/tiktok-transcript` reads the WebVTT captions TikTok's own
   player already serves (yt-dlp with `writesubtitles`, nothing downloaded),

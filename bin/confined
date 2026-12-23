@@ -27,7 +27,8 @@ unset DATABASE_URL POSTGRES_PASSWORD JWT_SECRET \
     REVIEW_LOGIN_PASSWORD \
     LOG_ARCHIVE_ACCESS_KEY_ID LOG_ARCHIVE_SECRET_ACCESS_KEY \
     R2_PRIVATE_SECRET \
-    TWITCH_EVENTSUB_SECRET
+    TWITCH_EVENTSUB_SECRET \
+    XAI_MANAGEMENT_KEY
 
 # A job's ffmpeg gets a domain of its own inside the job's: it cannot look into
 # the job either (it holds the keys the job works with).

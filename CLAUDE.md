@@ -111,6 +111,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 **Agent access**
 - MCP stdio: swap `sys.stdout` for stderr **before importing `app`**, and enter the app lifespan.
 - Webhook URLs go through `security_utils.assert_public_url` at submit AND at delivery.
+- Self-host has no login: `local_origin.LocalOrigin` answers the dashboard, programs and local pages, not the page of another web site (`SELF_HOST_ORIGINS` lets one in).
 - A webhook is sent only by `app._post_webhook` (inside `ssrf_guard.guarded()`, no redirects). A URL handed to ffprobe/ffmpeg is first resolved by `ssrf_guard.final_public_url` and probed with `-max_redirects 0` and a format whitelist: those binaries resolve on their own, out of the guard's reach.
 - `/api/source/{job_id}` and the on-disk owner check answer only for a uuid job id with an owner: a pending upload (`pending_<slot>_`) or an ownerless directory is a 404, never a fallback to "no owner, so open".
 - A new secret env var joins `app.CHILD_ENV_DENYLIST` (a test lists the ones `cloud/` reads): job processes parse user media and get none of them. It joins the list in `bin/confined` too (a test keeps both equal); a new program that opens user media starts through `confine.confined()`, and code that runs inside the API never opens a user's video with OpenCV or PyAV (`frame_sampler.read_apart`, `upload_media.picture_seconds`, `transcribe_backends._whisper_audio`).

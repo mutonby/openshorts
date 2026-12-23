@@ -137,9 +137,10 @@ answers whatever it does not. Without these variables nothing changes.
     the result (the lower of the two wins). All amounts are cents and credit is
     negative. The API
     process refreshes it every `LLM_ROUTE_WATCH_SECONDS` (120 s, at most once per
-    `XAI_BALANCE_REFRESH_SECONDS`, 300 s) into the shared state; a job process
-    refreshes it inline only if it is older than that, API threads never do. At
-    or under the floor everything pauses; it resumes once the balance is
+    `XAI_BALANCE_REFRESH_SECONDS`, 300 s) into the shared state, where the job
+    processes read it: they do not get the management key
+    (`app.CHILD_ENV_DENYLIST`). At or under the floor everything pauses; it
+    resumes once the balance is
     `XAI_BALANCE_RESUME_MARGIN_USD` (default 10 % of the floor) above it. A
     balance older than `XAI_BALANCE_MAX_AGE_SECONDS` (1800 s) is unknown, and
     unknown means Gemini.

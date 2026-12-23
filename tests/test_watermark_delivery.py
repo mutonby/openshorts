@@ -178,6 +178,127 @@ class TestMediaGuard:
         assert not app._media_guard("job2/t_metadata.json")
 
 
+class TestWhatLeavesAFreeJob:
+    """The ZIP, the dubbing service and the working copies carry what the
+    account is served; a paid account's stay as they are."""
+
+    JOB = "11111111-2222-4333-8444-555555555555"
+
+    @pytest.fixture()
+    def free_job(self, tmp_path, monkeypatch):
+        app = pytest.importorskip("app")
+        out = tmp_path / self.JOB
+        out.mkdir()
+        monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
+        for i in (1, 2):
+            (out / f"t_clip_{i}.mp4").write_bytes(b"clean")
+        (out / "wm_t_clip_1.mp4").write_bytes(b"marked")
+        (out / "t_metadata.json").write_text(json.dumps({"shorts": [{}, {}]}))
+        watermarked.mark_job(str(out))
+        app.jobs[self.JOB] = {"status": "processing", "logs": [], "user_id": None}
+
+        async def _ok(*a, **k):
+            return True
+        monkeypatch.setattr(app, "_ensure_job_files", _ok)
+        yield app, out
+        app.jobs.pop(self.JOB, None)
+
+    def _zip_names(self, app):
+        import zipfile
+        resp = asyncio.run(app.download_all_clips(self.JOB, None))
+        with zipfile.ZipFile(resp.path) as zf:
+            return sorted(zf.namelist())
+
+    def test_the_zip_holds_only_what_is_served(self, free_job):
+        app, out = free_job
+        assert self._zip_names(app) == ["clip_01_wm_t_clip_1.mp4"]
+        (out / "wm_t_clip_1.mp4").unlink()
+        with pytest.raises(app.HTTPException) as e:
+            asyncio.run(app.download_all_clips(self.JOB, None))
+        assert e.value.status_code == 404
+        watermarked.unmark_job(str(out))        # a paid job
+        assert self._zip_names(app) == ["clip_01_t_clip_1.mp4", "clip_02_t_clip_2.mp4"]
+
+    @pytest.mark.parametrize("plan,asked,sent,saved", [
+        ("free", "t_clip_1.mp4", "wm_t_clip_1.mp4", "wm_translated_es_wm_t_clip_1.mp4"),
+        ("free", "wm_t_clip_1.mp4", "wm_t_clip_1.mp4", "wm_translated_es_wm_t_clip_1.mp4"),
+        ("pro", "t_clip_1.mp4", "t_clip_1.mp4", "translated_es_t_clip_1.mp4"),
+    ])
+    def test_the_dubbing_service_gets_the_served_file(self, free_job, monkeypatch, plan, asked,
+                                                      sent, saved):
+        import shutil
+        import sys
+        import types
+
+        import ffmpeg_utils
+        app, out = free_job
+        monkeypatch.setattr(app, "BILLING_ENABLED", True)
+        app.jobs[self.JOB].update(status="completed", result={"clips": [{}, {}]})
+
+        async def _user(_request):
+            return types.SimpleNamespace(plan=plan, id="u")
+
+        async def _nothing(*a, **k):
+            return None
+        monkeypatch.setattr(app, "_user_from_request", _user)
+        monkeypatch.setattr(app, "_assert_job_owner", _nothing)
+        monkeypatch.setattr(app, "_archive_clip_edit", _nothing)
+        monkeypatch.setattr(ffmpeg_utils, "mark_ai_generated", lambda *a, **k: True)
+
+        def _mark(path, marker=None):
+            copy = os.path.join(os.path.dirname(path),
+                                watermarked.marked_name(os.path.basename(path)))
+            if not os.path.exists(copy):
+                shutil.copy(path, copy)
+            return copy
+        monkeypatch.setitem(sys.modules, "main", types.SimpleNamespace(mark_delivery=_mark))
+        got = []
+
+        def _dub(video_path, output_path, **k):
+            got.append(os.path.basename(video_path))
+            shutil.copy(video_path, output_path)
+        monkeypatch.setattr(app, "translate_video", _dub)
+        req = app.TranslateRequest(job_id=self.JOB, clip_index=0, target_language="es",
+                                   input_filename=asked)
+        answer = asyncio.run(app.translate_clip(req, None, x_elevenlabs_key="k"))
+        assert got == [sent]
+        assert answer["new_video_url"] == f"/videos/{self.JOB}/{saved}"
+
+    def test_the_effects_working_copy_is_never_served(self, free_job, monkeypatch):
+        app, out = free_job
+        app.jobs[self.JOB].update(status="completed", result={
+            "clips": [{"video_url": f"/videos/{self.JOB}/wm_t_clip_1.mp4"}, {}]})
+        seen = []
+
+        class _Editor:
+            def __init__(self, api_key):
+                pass
+
+            def upload_video(self, path):
+                name = os.path.basename(path)
+                seen.append(name)
+                assert os.path.dirname(path) == str(out) and name.endswith(".mp4")
+                assert not app._media_guard(f"{TestWhatLeavesAFreeJob.JOB}/{name}")
+                return "file"
+
+            def get_effects_config(self, *a, **k):
+                return {"ok": True}
+
+        async def _key(_request):
+            return "k"
+        monkeypatch.setattr(app, "resolve_gemini", _key)
+        monkeypatch.setattr(app, "VideoEditor", _Editor)
+        monkeypatch.setattr(app.subprocess, "check_output", lambda cmd, **k: json.dumps(
+            {"streams": [{"width": 1080, "height": 1920, "r_frame_rate": "30/1",
+                          "duration": "5"}]}).encode())
+        for _ in range(2):
+            req = app.EffectsGenerateRequest(job_id=self.JOB, clip_index=0,
+                                             input_filename="t_clip_1.mp4")
+            assert asyncio.run(app.generate_effects_config(req, None)) == {"effects": {"ok": True}}
+        assert len(set(seen)) == 2
+        assert not [n for n in os.listdir(out) if "temp_effects" in n]
+
+
 class TestLocalUnmark:
     def test_repoints_memory_metadata_and_drops_the_copy(self, tmp_path, monkeypatch):
         app = pytest.importorskip("app")
