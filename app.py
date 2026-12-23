@@ -17,6 +17,7 @@ import itertools
 import functools
 import heapq
 import asyncio
+import concurrent.futures
 import signal
 import socket
 from datetime import datetime, timezone, timedelta
@@ -414,6 +415,33 @@ async def _ai_edit_minutes(request, job_id=""):
         except Exception as e:
             print(f"⚠️ Could not record a free AI edit: {e}")
     return _cloud_config.EDITOR_ACTION_MINUTES
+
+
+# What a person asks for on a finished clip (edits, hooks, captions, recuts, pro
+# mode) runs on threads of its own, and so do dubs, which mostly wait for the
+# dubbing service: the event loop's default threads, which start the jobs and
+# read their files, are never taken by either. One account holds at most
+# *_PER_ACCOUNT of them at once, well above what anyone keeps running together,
+# so there are always some left for the rest; past that its request waits its
+# turn, it is never refused.
+EDIT_THREADS, EDITS_PER_ACCOUNT = 24, 16
+DUB_THREADS, DUBS_PER_ACCOUNT = 24, 8
+_edit_pool = concurrent.futures.ThreadPoolExecutor(EDIT_THREADS, thread_name_prefix="edit")
+_dub_pool = concurrent.futures.ThreadPoolExecutor(DUB_THREADS, thread_name_prefix="dub")
+_edit_turns: dict = {}  # (dub or not, owner id) -> asyncio.Semaphore
+
+
+async def _run_edit(job_id, fn, *args, dub=False):
+    """``fn(*args)`` on the threads of the edits (or of the dubs), within the
+    turns of the account that owns ``job_id``. The caller has already checked
+    that the request comes from it; a self-host job has no owner and no limit."""
+    pool, limit = (_dub_pool, DUBS_PER_ACCOUNT) if dub else (_edit_pool, EDITS_PER_ACCOUNT)
+    loop = asyncio.get_running_loop()
+    owner = (jobs.get(job_id) or {}).get('user_id')
+    if not owner:
+        return await loop.run_in_executor(pool, fn, *args)
+    async with _edit_turns.setdefault((dub, str(owner)), asyncio.Semaphore(limit)):
+        return await loop.run_in_executor(pool, fn, *args)
 
 
 # Submissions per caller, before anything else of /api/process runs. A client
@@ -1830,8 +1858,7 @@ async def _deliver(request, job_id, filename):
     if not watermarked.job_is_marked(output_dir):
         return filename
     import main as _main
-    marked = await asyncio.get_event_loop().run_in_executor(
-        None, _main.mark_delivery, os.path.join(output_dir, filename))
+    marked = await _run_edit(job_id, _main.mark_delivery, os.path.join(output_dir, filename))
     return os.path.basename(marked)
 
 
@@ -8122,8 +8149,8 @@ async def edit_clip(
         # Edit the clip WITHOUT its burned captions, then put them back on top —
         # otherwise the captions are baked into the edit and the next subtitle
         # pass stacks a second layer over them (see _reapply_captions).
-        clean_name = await asyncio.to_thread(
-            _strip_burned_captions, os.path.join(OUTPUT_DIR, req.job_id), filename)
+        clean_name = await _run_edit(
+            req.job_id, _strip_burned_captions, os.path.join(OUTPUT_DIR, req.job_id), filename)
         had_captions = clean_name != filename
         if had_captions:
             filename = clean_name
@@ -8212,14 +8239,13 @@ async def edit_clip(
                         os.remove(temp_path)
 
         # Run in thread pool
-        loop = asyncio.get_event_loop()
-        plan = await loop.run_in_executor(None, run_edit)
+        plan = await _run_edit(req.job_id, run_edit)
 
         # Captions back on top, so the clip the user sees keeps them and the
         # clean edited file stays available for a later restyle.
         if had_captions:
-            recap = await loop.run_in_executor(
-                None, _reapply_captions, req.job_id, req.clip_index, output_path)
+            recap = await _run_edit(
+                req.job_id, _reapply_captions, req.job_id, req.clip_index, output_path)
             if recap:
                 edited_filename = os.path.basename(recap)
 
@@ -8638,8 +8664,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                            if v_transcript else None))
 
     try:
-        loop = asyncio.get_event_loop()
-        served_name, _clean_recut_name = await loop.run_in_executor(None, run_recut)
+        served_name, _clean_recut_name = await _run_edit(req.job_id, run_recut)
         served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
@@ -8816,12 +8841,11 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
     if not os.path.exists(os.path.join(output_dir, served)):
         raise HTTPException(status_code=404, detail="Video file not found")
     # Walk the layers back to the clean file, noting which ones to put back.
-    uncaptioned = await asyncio.to_thread(
-        _strip_burned_captions, output_dir, served, False)
+    uncaptioned = await _run_edit(
+        req.job_id, _strip_burned_captions, output_dir, served, False)
     had_captions = uncaptioned != _strip_watermark_copy(output_dir, served)
     base = _strip_burned_hook(output_dir, uncaptioned)
     had_hook = base != uncaptioned and bool((clip.get('auto_hook') or {}).get('text'))
-    loop = asyncio.get_event_loop()
 
     reservation_id = None
     reuse = None
@@ -8848,8 +8872,8 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
             except (TypeError, ValueError):
                 hook_seconds = 5.0
         try:
-            new_base, updates = await loop.run_in_executor(
-                None, lambda: pro_mode.convert(
+            new_base, updates = await _run_edit(
+                req.job_id, lambda: pro_mode.convert(
                     base_path, clean_name, clip, data.get('transcript') or {},
                     wait=PRO_WAIT_SECONDS, api_key=api_key, hook_seconds=hook_seconds,
                     caption_style=CAPTION_PRESETS["cine"] if had_captions else None))
@@ -8916,7 +8940,7 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
                     name = os.path.basename(recap)
             return name
 
-        final = reuse or await loop.run_in_executor(None, layer)
+        final = reuse or await _run_edit(req.job_id, layer)
         final = await _deliver(request, req.job_id, final)
         clip['video_url'] = f"/videos/{req.job_id}/{final}"
         write_json_atomic(json_files[0], data, indent=2)
@@ -9138,8 +9162,7 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
     lock = _scenes_locks.setdefault(job_id, asyncio.Lock())
     async with lock:
         try:
-            loop = asyncio.get_event_loop()
-            orig_w, orig_h, scenes_out, preview_name = await loop.run_in_executor(None, build)
+            orig_w, orig_h, scenes_out, preview_name = await _run_edit(job_id, build)
         except Exception as e:
             print(f"Scene listing error: {e}")
             raise _failed(e, "/api/clip/{job_id}/{clip_index}/scenes")
@@ -9279,8 +9302,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
                            if v_transcript else None))
 
     try:
-        loop = asyncio.get_event_loop()
-        served_name, _clean = await loop.run_in_executor(None, run)
+        served_name, _clean = await _run_edit(req.job_id, run)
         served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
@@ -9521,8 +9543,7 @@ async def generate_effects_config(
                 if os.path.exists(safe_input_path):
                     os.remove(safe_input_path)
 
-        loop = asyncio.get_event_loop()
-        effects_config = await loop.run_in_executor(None, run_effects_generation)
+        effects_config = await _run_edit(req.job_id, run_effects_generation)
 
         if effects_config is None:
             raise HTTPException(status_code=500, detail="Failed to generate effects config from Gemini")
@@ -9626,7 +9647,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
              filename = f"{base_name}_clip_{req.clip_index+1}.mp4"
 
     # Re-subtitling must replace previous subtitles instead of burning over them.
-    filename = await asyncio.to_thread(_strip_burned_captions, output_dir, filename)
+    filename = await _run_edit(req.job_id, _strip_burned_captions, output_dir, filename)
 
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
@@ -9694,14 +9715,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                     return generate_srt_from_video(input_path, srt_path, style="karaoke", **karaoke_opts)
                 return generate_srt_from_video(input_path, srt_path)
 
-            loop = asyncio.get_event_loop()
             try:
-                success = await loop.run_in_executor(None, run_transcribe_srt)
+                success = await _run_edit(req.job_id, run_transcribe_srt)
             finally:
                 # The ASR models must not stay resident in the API process:
                 # they held 7.7 GB of VRAM idle (transcribe_backends.release_models).
                 import transcribe_backends
-                await loop.run_in_executor(None, transcribe_backends.release_models)
+                await asyncio.to_thread(transcribe_backends.release_models)
             if not success:
                 raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
 
@@ -9712,13 +9732,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                                font_name=req.font_name, font_color=req.font_color,
                                border_color=req.border_color, border_width=req.border_width,
                                bg_color=req.bg_color, bg_opacity=req.bg_opacity)
-            await loop.run_in_executor(None, run_burn)
+            await _run_edit(req.job_id, run_burn)
         else:
             # Same code path the hook / edit / recut re-burn uses, so the look
             # recorded below is the look that was burned here.
             brand_kit = await _user_brand_kit(request)
-            success = await asyncio.get_event_loop().run_in_executor(
-                None, _burn_caption_style, input_path, output_path, srt_path,
+            success = await _run_edit(
+                req.job_id, _burn_caption_style, input_path, output_path, srt_path,
                 sub_transcript, sub_start, sub_end, caption_style, seam_ranges, brand_kit)
             if not success:
                 raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
@@ -9814,7 +9834,7 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
                f"_clip_{req.clip_index + 1}.mp4")
 
     # Same walk-back the burn path uses, so this undoes any number of restyles.
-    filename = await asyncio.to_thread(_strip_burned_captions, output_dir, filename)
+    filename = await _run_edit(req.job_id, _strip_burned_captions, output_dir, filename)
 
     if not os.path.exists(os.path.join(output_dir, filename)):
         raise HTTPException(status_code=404,
@@ -9931,8 +9951,7 @@ async def add_hook(req: HookRequest, request: Request):
                     font=req.font, layout_ranges=clip_data.get('layout_ranges'),
                     has_captions=had_captions)
 
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, run_hook)
+            await _run_edit(req.job_id, run_hook)
 
         except Exception as e:
             print(f"❌ Hook Error: {e}")
@@ -9945,8 +9964,8 @@ async def add_hook(req: HookRequest, request: Request):
 
     # Captions back on top (see /api/edit for the same invariant).
     if had_captions:
-        recap = await asyncio.get_event_loop().run_in_executor(
-            None, _reapply_captions, req.job_id, req.clip_index, output_path)
+        recap = await _run_edit(
+            req.job_id, _reapply_captions, req.job_id, req.clip_index, output_path)
         if recap:
             output_filename = os.path.basename(recap)
 
@@ -10071,7 +10090,7 @@ async def translate_clip(
     output_path = os.path.join(output_dir, output_filename)
 
     try:
-        # Run translation in thread pool (blocking API calls)
+        # On the dubs' threads (blocking API calls)
         def run_translate():
             return translate_video(
                 video_path=input_path,
@@ -10081,8 +10100,7 @@ async def translate_clip(
                 source_language=req.source_language,
             )
 
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, run_translate)
+        await _run_edit(req.job_id, run_translate, dub=True)
 
     except Exception as e:
         print(f"❌ Translation Error: {e}")
@@ -10092,8 +10110,7 @@ async def translate_clip(
     # says so in a way a machine can read. Best-effort by design — see
     # ffmpeg_utils.mark_ai_generated.
     from ffmpeg_utils import mark_ai_generated
-    await loop.run_in_executor(
-        None, lambda: mark_ai_generated(output_path, "AI voice dubbing"))
+    await _run_edit(req.job_id, mark_ai_generated, output_path, "AI voice dubbing", dub=True)
 
     output_filename = await _deliver(request, req.job_id, output_filename)
 
