@@ -6,7 +6,13 @@ another site than the one it goes to (``Sec-Fetch-Site``). One that another,
 public site makes to an API on this machine or this network is refused; the
 dashboard, wherever it is served from, programs (curl, n8n, MCP clients) and an
 API with a public name of its own are not touched. ``SELF_HOST_ORIGINS`` lists
-the sites let in, comma-separated (``https://panel.example.com``).
+the sites let in, comma-separated (``https://panel.example.com``): a dashboard on
+a domain of its own needs it when the API's proxy sends its target as ``Host``.
+
+Browsers send ``Sec-Fetch-Site`` to https and to localhost only. A request to a
+plain http address of the network comes without it and is answered: it looks the
+same as the dashboard behind a proxy, and an API opened that far has the access
+control the README asks for.
 """
 import ipaddress
 import os

@@ -30,8 +30,11 @@ def test_another_site_is_refused(host, origin):
     _headers(host="localhost:8000", origin="http://127.0.0.1:5175", sec_fetch_site="cross-site"),
     _headers(host="localhost:8000", origin="http://192.168.1.5:5175", sec_fetch_site="cross-site"),
     _headers(host="localhost:8000", origin="http://studio.local:5175", sec_fetch_site="cross-site"),
-    # Over plain http on a network the browser does not say where it comes from.
+    # Over plain http on a network the browser does not say where it comes from:
+    # the dashboard, at the machine's address or behind a proxy that does not
+    # pass the name it was asked for.
     _headers(host="192.168.1.20:8000", origin="http://192.168.1.20:5175"),
+    _headers(host="192.168.1.20:8000", origin="http://shorts.example.com"),
     # A dashboard and an API with public names of their own.
     _headers(host="api.example.com", origin="https://panel.example.org", sec_fetch_site="cross-site"),
     # curl, n8n, MCP clients; a link somebody clicks.
@@ -40,6 +43,17 @@ def test_another_site_is_refused(host, origin):
 ])
 def test_everybody_else_is_answered(headers):
     assert not local_origin.refuses(headers)
+
+
+def test_a_dashboard_on_another_domain_behind_a_proxy(monkeypatch):
+    """The API's proxy sends its own target as Host: named on the list, or with
+    the Host passed on, the dashboard is answered (README)."""
+    asked = dict(origin="https://panel.example.org", sec_fetch_site="cross-site")
+    assert local_origin.refuses(_headers(host="localhost:8000", **asked))
+    assert not local_origin.refuses(_headers(host="api.example.com", **asked))
+    monkeypatch.setenv("SELF_HOST_ORIGINS", "https://panel.example.org")
+    assert not local_origin.refuses(_headers(host="localhost:8000", **asked),
+                                    local_origin.allowed_origins())
 
 
 def test_a_site_on_the_list_is_let_in(monkeypatch):

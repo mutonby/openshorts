@@ -1847,26 +1847,31 @@ def _strip_burned_hook(output_dir, filename):
         filename = m.group(1)
 
 
-async def _deliver(request, job_id, filename):
-    """The name to serve for a freshly derived clip file: the file itself, or
-    on the free plan its ``wm_`` copy (``main.mark_delivery``).
+async def _marks_deliveries(request, job_id):
+    """Whether this caller is served the ``wm_`` copies of this job.
 
     Decided from the caller's plan right now, not from the job's flag: the
     flag is lost on a restart/restore, and a user who upgraded mid-session
     must get clean files from their next edit on. Self-host never marks."""
     if not BILLING_ENABLED:
-        return filename
+        return False
     user = await _user_from_request(request)
     if user is None or user.plan != "free" or getattr(user, "watermark_free", False):
-        return filename
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+        return False
     # Only jobs the pipeline rendered under this scheme (marker file). A job
     # from before it has the mark burned into its canonical, so every
     # derivative already carries one and a copy would stack a second.
-    if not watermarked.job_is_marked(output_dir):
+    return watermarked.job_is_marked(os.path.join(OUTPUT_DIR, job_id))
+
+
+async def _deliver(request, job_id, filename):
+    """The name to serve for a freshly derived clip file: the file itself, or
+    on the free plan its ``wm_`` copy (``main.mark_delivery``)."""
+    if not await _marks_deliveries(request, job_id):
         return filename
     import main as _main
-    marked = await _run_edit(job_id, _main.mark_delivery, os.path.join(output_dir, filename))
+    marked = await _run_edit(job_id, _main.mark_delivery,
+                             os.path.join(OUTPUT_DIR, job_id, filename))
     return os.path.basename(marked)
 
 
@@ -10096,6 +10101,10 @@ async def translate_clip(
         if not filename:
              base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
              filename = f"{base_name}_clip_{req.clip_index+1}.mp4"
+             if await _marks_deliveries(request, req.job_id):
+                 # The copy it is served already, not a new one of this file.
+                 filename = _served_clip_file(job, output_dir, base_name, clip_data,
+                                              req.clip_index)
 
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):

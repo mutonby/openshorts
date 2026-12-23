@@ -264,6 +264,52 @@ class TestWhatLeavesAFreeJob:
         assert got == [sent]
         assert answer["new_video_url"] == f"/videos/{self.JOB}/{saved}"
 
+    @pytest.mark.parametrize("plan,sent", [
+        ("free", "wm_subtitled_1_t_clip_1.mp4"), ("pro", "t_clip_1.mp4")])
+    @pytest.mark.parametrize("in_memory", [True, False])
+    def test_a_dub_that_names_no_file_adds_none_when_it_fails(self, free_job, monkeypatch,
+                                                              plan, sent, in_memory):
+        """Before its first edit a clip has no ``video_url`` in the metadata: a
+        free one is dubbed from the copy it is served, and no new copy is left
+        that a restart would take for the clip's newest file."""
+        import sys
+        import types
+        app, out = free_job
+        monkeypatch.setattr(app, "BILLING_ENABLED", True)
+        served = "wm_subtitled_1_t_clip_1.mp4"
+        (out / "wm_t_clip_1.mp4").unlink()
+        (out / served).write_bytes(b"marked")
+        clip = {"video_url": f"/videos/{self.JOB}/{served}"} if in_memory else {}
+        app.jobs[self.JOB].update(status="completed", result={"clips": [clip, {}]})
+
+        async def _user(_request):
+            return types.SimpleNamespace(plan=plan, id="u")
+
+        async def _nothing(*a, **k):
+            return None
+        monkeypatch.setattr(app, "_user_from_request", _user)
+        monkeypatch.setattr(app, "_assert_job_owner", _nothing)
+        got = []
+
+        def _dub(video_path, **k):
+            got.append(os.path.basename(video_path))
+            raise RuntimeError("no credit")
+        monkeypatch.setattr(app, "translate_video", _dub)
+
+        def _mark(path, marker=None):           # as mark_delivery: an existing copy is reused
+            copy = out / watermarked.marked_name(path)
+            if not copy.exists():
+                copy.write_bytes(b"marked")
+            return str(copy)
+        monkeypatch.setitem(sys.modules, "main", types.SimpleNamespace(mark_delivery=_mark))
+        before = sorted(os.listdir(out))
+        req = app.TranslateRequest(job_id=self.JOB, clip_index=0, target_language="es")
+        with pytest.raises(app.HTTPException):
+            asyncio.run(app.translate_clip(req, None, x_elevenlabs_key="k"))
+        assert got == [sent]
+        assert sorted(os.listdir(out)) == before
+        assert app._canonical_clip_file(str(out), "t", 0) == served
+
     def test_the_effects_working_copy_is_never_served(self, free_job, monkeypatch):
         app, out = free_job
         app.jobs[self.JOB].update(status="completed", result={
