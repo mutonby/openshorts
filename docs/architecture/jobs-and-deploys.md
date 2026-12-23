@@ -146,12 +146,15 @@ Speed at equal quality:
   the samples ffmpeg decoded (`transcribe_backends._whisper_audio`), as
   Parakeet always was: PyAV, which faster-whisper decodes a path with, reads
   nothing, in the API or in a job.
-- **Edits and dubs have threads of their own** (`app._run_edit`): the event
-  loop's default threads start the jobs and read their files, so the work asked
-  for on a finished clip (AI edit, hook, captions, recut, reframe, pro mode, the
-  scene list, its `wm_` copy) runs on `EDIT_THREADS` and dubbing on
-  `DUB_THREADS`. An account holds at most `EDITS_PER_ACCOUNT` /
-  `DUBS_PER_ACCOUNT` of them at once; the next request waits its turn.
+- **Edits and outside services have threads of their own** (`app._run_edit`,
+  `app._run_for`): the event loop's default threads start the jobs and read
+  their files, so the work asked for on a finished clip (AI edit, hook, captions,
+  recut, reframe, pro mode, the scene list, its `wm_` copy) and Thumbnail
+  Studio's transcription and frames run on `EDIT_THREADS`, and what mostly waits
+  for an outside service (dubs, titles, descriptions, thumbnails, AI Shorts
+  scripts and actor pictures) on `REMOTE_THREADS`. An account holds at most
+  `EDITS_PER_ACCOUNT` / `REMOTE_PER_ACCOUNT` of them at once; the next request
+  waits its turn.
 - **Jobs run niced** (`JOB_NICE`, default 10, `app._lower_priority`): under CPU
   pressure the API and the editor endpoints, which run in the API process, go
   first. Containers compete by their CPU weight, not by nice, so this only

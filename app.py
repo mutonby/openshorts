@@ -418,30 +418,35 @@ async def _ai_edit_minutes(request, job_id=""):
 
 
 # What a person asks for on a finished clip (edits, hooks, captions, recuts, pro
-# mode) runs on threads of its own, and so do dubs, which mostly wait for the
-# dubbing service: the event loop's default threads, which start the jobs and
-# read their files, are never taken by either. One account holds at most
-# *_PER_ACCOUNT of them at once, well above what anyone keeps running together,
-# so there are always some left for the rest; past that its request waits its
-# turn, it is never refused.
+# mode) runs on threads of its own, and so does what mostly waits for an outside
+# service (dubs, titles, thumbnails, scripts, actor pictures): the event loop's
+# default threads, which start the jobs and read their files, are never taken by
+# either. One account holds at most *_PER_ACCOUNT of them at once, well above
+# what anyone keeps running together, so there are always some left for the
+# rest; past that its request waits its turn, it is never refused.
 EDIT_THREADS, EDITS_PER_ACCOUNT = 24, 16
-DUB_THREADS, DUBS_PER_ACCOUNT = 24, 8
+REMOTE_THREADS, REMOTE_PER_ACCOUNT = 36, 12
 _edit_pool = concurrent.futures.ThreadPoolExecutor(EDIT_THREADS, thread_name_prefix="edit")
-_dub_pool = concurrent.futures.ThreadPoolExecutor(DUB_THREADS, thread_name_prefix="dub")
-_edit_turns: dict = {}  # (dub or not, owner id) -> asyncio.Semaphore
+_remote_pool = concurrent.futures.ThreadPoolExecutor(REMOTE_THREADS, thread_name_prefix="remote")
+_edit_turns: dict = {}  # (remote or not, owner id) -> asyncio.Semaphore
 
 
-async def _run_edit(job_id, fn, *args, dub=False):
-    """``fn(*args)`` on the threads of the edits (or of the dubs), within the
-    turns of the account that owns ``job_id``. The caller has already checked
-    that the request comes from it; a self-host job has no owner and no limit."""
-    pool, limit = (_dub_pool, DUBS_PER_ACCOUNT) if dub else (_edit_pool, EDITS_PER_ACCOUNT)
+async def _run_for(owner, fn, *args, remote=False):
+    """``fn(*args)`` on the threads of the edits (or of the outside services),
+    within the turns of the account ``owner``; self-host has no owner and no
+    limit."""
+    pool, limit = (_remote_pool, REMOTE_PER_ACCOUNT) if remote else (_edit_pool, EDITS_PER_ACCOUNT)
     loop = asyncio.get_running_loop()
-    owner = (jobs.get(job_id) or {}).get('user_id')
     if not owner:
         return await loop.run_in_executor(pool, fn, *args)
-    async with _edit_turns.setdefault((dub, str(owner)), asyncio.Semaphore(limit)):
+    async with _edit_turns.setdefault((remote, str(owner)), asyncio.Semaphore(limit)):
         return await loop.run_in_executor(pool, fn, *args)
+
+
+async def _run_edit(job_id, fn, *args, remote=False):
+    """``_run_for`` the account that owns ``job_id``. The caller has already
+    checked that the request comes from it."""
+    return await _run_for((jobs.get(job_id) or {}).get('user_id'), fn, *args, remote=remote)
 
 
 # Submissions per caller, before anything else of /api/process runs. A client
@@ -10090,7 +10095,7 @@ async def translate_clip(
     output_path = os.path.join(output_dir, output_filename)
 
     try:
-        # On the dubs' threads (blocking API calls)
+        # On the outside services' threads (blocking API calls)
         def run_translate():
             return translate_video(
                 video_path=input_path,
@@ -10100,7 +10105,7 @@ async def translate_clip(
                 source_language=req.source_language,
             )
 
-        await _run_edit(req.job_id, run_translate, dub=True)
+        await _run_edit(req.job_id, run_translate, remote=True)
 
     except Exception as e:
         print(f"❌ Translation Error: {e}")
@@ -10110,7 +10115,7 @@ async def translate_clip(
     # says so in a way a machine can read. Best-effort by design — see
     # ffmpeg_utils.mark_ai_generated.
     from ffmpeg_utils import mark_ai_generated
-    await _run_edit(req.job_id, mark_ai_generated, output_path, "AI voice dubbing", dub=True)
+    await _run_edit(req.job_id, mark_ai_generated, output_path, "AI voice dubbing", remote=True)
 
     output_filename = await _deliver(request, req.job_id, output_filename)
 
@@ -11100,14 +11105,13 @@ async def thumbnail_upload(
                 thumbnail_sessions[session_id]["video_path"] = vpath
 
             from main import transcribe_video
-            loop = asyncio.get_event_loop()
             try:
-                transcript = await loop.run_in_executor(None, transcribe_video, vpath)
+                transcript = await _run_for(_thumb_owner, transcribe_video, vpath)
             finally:
                 # See transcribe_backends.release_models: the API process is
                 # long-lived and the GPU is shared with every running job.
                 import transcribe_backends
-                await loop.run_in_executor(None, transcribe_backends.release_models)
+                await asyncio.to_thread(transcribe_backends.release_models)
             segments = transcript.get("segments", [])
             duration = segments[-1]["end"] if segments else 0
 
@@ -11208,9 +11212,9 @@ async def thumbnail_analyze(
             video_path = await _download_thumbnail_source(
                 download_url, session_id, paid_allowed=paid_allowed, cap_minutes=source_minutes)
 
-        # Run analysis in thread pool (skips Whisper if pre_transcript is available)
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, analyze_video_for_titles, api_key, video_path, pre_transcript)
+        # Skips Whisper if pre_transcript is available
+        result = await _run_for(await _owner_id(request), analyze_video_for_titles,
+                                api_key, video_path, pre_transcript, remote=True)
 
         # Store/update session context
         if session_id not in thumbnail_sessions:
@@ -11351,14 +11355,14 @@ async def thumbnail_titles(
     del session["conversation"][:-_cloud_cfg().THUMBNAIL_CONVERSATION_MAX_TURNS]
 
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
+        result = await _run_for(
+            await _owner_id(request),
             refine_titles,
             api_key,
             session["context"],
             req.message,
-            session["conversation"]
+            session["conversation"],
+            remote=True,
         )
 
         new_titles = result.get("titles", [])
@@ -11460,14 +11464,14 @@ async def thumbnail_generate(
             if frame:
                 frame_reference = next((f for f in session.get("frames", []) if f["url"] == frame), None)
 
-        loop = asyncio.get_event_loop()
-        thumbnails = await loop.run_in_executor(
-            None,
+        thumbnails = await _run_for(
+            await _owner_id(request),
             functools.partial(
                 generate_thumbnail, api_key, title, session_id, face_path, bg_path,
                 extra_prompt, count, video_context, burn_text=burn_text,
                 thumbnail_text_hint=text_hint, language=language,
                 frame_reference=frame_reference),
+            remote=True,
         )
 
         if not thumbnails:
@@ -11512,12 +11516,11 @@ async def thumbnail_frames(session_id: str, request: Request):
     lock = session.setdefault("_frames_lock", asyncio.Lock())
     async with lock:
         if "frames" not in session:
-            loop = asyncio.get_event_loop()
             try:
                 # A linked video passes the upload limits first (uploads
                 # already did).
                 await asyncio.to_thread(upload_media.inspect, video_path)
-                frames = await loop.run_in_executor(None, extract_face_frames, video_path, session_id)
+                frames = await _run_for(session.get("user_id"), extract_face_frames, video_path, session_id)
             except Exception as e:
                 print(f"❌ [Thumbnail] Frame extraction failed: {e}")
                 frames = []
@@ -11551,9 +11554,8 @@ async def thumbnail_describe(
         raise HTTPException(status_code=400, detail="No transcript segments available. Please analyze a video first.")
 
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
+        result = await _run_for(
+            await _owner_id(request),
             generate_youtube_description,
             api_key,
             req.title,
@@ -11561,6 +11563,7 @@ async def thumbnail_describe(
             session.get("language", "en"),
             session.get("video_duration", 0),
             _cloud_cfg().DESCRIBE_TRANSCRIPT_MAX_CHARS,
+            remote=True,
         )
         return {"description": result.get("description", "")}
 
@@ -11769,8 +11772,6 @@ async def saasshorts_analyze(
     reservation_id = await reserve_managed_action(request, saas_minutes, "saasshorts", "saasshorts_analyze")
 
     try:
-        loop = asyncio.get_event_loop()
-
         def run_analysis():
             web_research = None
 
@@ -11798,7 +11799,7 @@ async def saasshorts_analyze(
                 "web_research": web_research,
             }
 
-        result = await loop.run_in_executor(None, run_analysis)
+        result = await _run_for(await _owner_id(request), run_analysis, remote=True)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         return result
@@ -11815,6 +11816,8 @@ class SaaSActorRequest(BaseModel):
     num_options: int = 3
     product_description: Optional[str] = None
 
+
+MAX_ACTOR_OPTIONS = 10  # pictures per request; the dashboard asks for 3
 
 # An actor's picture, uploaded or read from a link. It is held in memory whole.
 ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
@@ -11910,34 +11913,25 @@ async def saasshorts_actor_options(
         job_id = str(uuid.uuid4())
         out_dir = os.path.join(OUTPUT_DIR, f"saas_actors_{job_id}")
         os.makedirs(out_dir, exist_ok=True)
-        _write_owner_marker(out_dir, await _owner_id(request))
+        owner = await _owner_id(request)
+        _write_owner_marker(out_dir, owner)
 
-        loop = asyncio.get_running_loop()
-        import functools
-        paths = await loop.run_in_executor(
-            None,
-            functools.partial(
-                generate_actor_images,
-                req.actor_description, fal_key, out_dir, "actor", req.num_options,
-                product_description=req.product_description,
-            ),
-        )
-
-        # Upload each actor image to public S3 with description
         desc = req.actor_description
         if req.product_description:
             desc += f" (holding {req.product_description})"
-        urls = []
-        owner_tag = _actor_owner_tag(await _owner_id(request))
-        for p in paths:
-            s3_url = upload_actor_to_s3(p, description=desc, owner_tag=owner_tag)
-            if s3_url:
-                urls.append(s3_url)
-            else:
-                # Fallback to local URL if S3 fails
-                urls.append(f"/videos/saas_actors_{job_id}/{os.path.basename(p)}")
+        owner_tag = _actor_owner_tag(owner)
+        count = min(max(1, req.num_options), MAX_ACTOR_OPTIONS)
 
-        return {"images": urls}
+        def make():
+            paths = generate_actor_images(
+                req.actor_description, fal_key, out_dir, "actor", count,
+                product_description=req.product_description)
+            # Upload each actor image to S3 with its description; a local URL
+            # when that fails.
+            return [upload_actor_to_s3(p, description=desc, owner_tag=owner_tag)
+                    or f"/videos/saas_actors_{job_id}/{os.path.basename(p)}" for p in paths]
+
+        return {"images": await _run_for(owner, make, remote=True)}
 
     except Exception as e:
         print(f"❌ [AI Shorts] saasshorts_actor_options failed: {type(e).__name__}: {e}")
@@ -12416,7 +12410,8 @@ async def saasshorts_generate(
 
             try:
                 # Off the event loop: DNS check + a download of up to 30 s.
-                selected_actor_path = await asyncio.to_thread(_fetch_actor)
+                selected_actor_path = await _run_for(
+                    saas_jobs[job_id]["user_id"], _fetch_actor, remote=True)
             except Exception:
                 pass
         else:
