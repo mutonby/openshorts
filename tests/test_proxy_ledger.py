@@ -193,8 +193,13 @@ def test_alert_folds_a_burst_into_one_message(monkeypatch):
     (None, True),
     ("https://cdn.example.com/video.mp4", False),
     ("https://notyoutube.com/watch?v=dQw4w9WgXcQ", False),
+    ("https://rr1---sn-x.googlevideo.com/videoplayback?id=1", True),
+    # Downloaded as the plain link of its video (source_cache.canonical_url).
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=%0A", True),
+    # Not plain, and naming no video of its own.
     ("https://www.youtube.com/watch?v=dQw4w9WgXcQ\nx", False),
     ("https://youtu.be/dQw4w9WgXcQ%0Ax", False),
+    ("https://www.youtube.com/clip/abc?x=%0A", False),
 ])
 def test_only_a_youtube_link_counts_for_the_per_gb_proxy(monkeypatch, url, counted):
     rows, alerts = [], []

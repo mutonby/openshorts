@@ -48,15 +48,17 @@ def host_of(url: Optional[str]) -> Optional[str]:
         return None
 
 
-_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com")
 
 
 def may_use_paid(url: Optional[str]) -> bool:
     """Whether a download of this link can have gone through the per-GB proxy:
-    only a plain YouTube one does (main.plan_download_attempts). True when the
-    link is not known."""
+    only a plain YouTube one does (main.is_youtube_url, and where main sets
+    ``_proxy``). True when the link is not known."""
     if url is None:
         return True
+    import source_cache
+    url = source_cache.canonical_url(url)       # the one the download is given
     host = (host_of(url) or "").rstrip(".")
     return (any(host == d or host.endswith("." + d) for d in _YOUTUBE)
             and not any(ord(c) < 32 for c in unquote(url)))
