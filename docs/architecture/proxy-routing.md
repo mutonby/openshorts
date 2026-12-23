@@ -10,6 +10,11 @@ step before any per-GB attempt: the fallback clients through a static
 
 ## yt-dlp clients
 
+yt-dlp, its JS solver and the PO token plugin are installed at the exact
+versions and sums of `requirements-ytdlp.lock`, and the token provider at the
+commit of `BGUTIL_COMMIT` (Dockerfile). Nothing moves on a rebuild: when YouTube
+breaks the installed build, raise the version there.
+
 **The client list is explicit and shared** (`yt_clients.py`: `default,mweb` +
 the bgutil PO token provider). With account cookies yt-dlp's own defaults are
 `tv_downgraded` + `web`, and on a share of videos both come back UNPLAYABLE /

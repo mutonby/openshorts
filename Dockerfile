@@ -107,17 +107,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Node.js 22 from NodeSource: Debian's nodejs package is Node 20, which no
 # longer gets security fixes. The bgutil token provider below runs on it.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+# One exact package, checked against its sum (to update: the new version and
+# the SHA256 of each architecture's Packages file in the same repository).
+ARG NODE_VERSION=22.24.0-1nodesource1
+ARG NODE_SHA256_AMD64=384f24b2dc3cf55adcfc940e4859589bf620e2f301bd41211d80a9ea2b3a3a2d
+ARG NODE_SHA256_ARM64=e04ee5cb025493fbf766af7d52429250b335831dcbb1de404e28897f05abe8ea
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) sum="$NODE_SHA256_AMD64" ;; \
+         arm64) sum="$NODE_SHA256_ARM64" ;; \
+         *) echo "no Node.js package pinned for $arch"; exit 1 ;; \
+       esac \
+    && curl -fsSL --retry 3 -o /tmp/nodejs.deb \
+         "https://deb.nodesource.com/node_22.x/pool/main/n/nodejs/nodejs_${NODE_VERSION}_${arch}.deb" \
+    && echo "$sum  /tmp/nodejs.deb" | sha256sum -c - \
+    && apt-get update && apt-get install -y --no-install-recommends /tmp/nodejs.deb \
+    && rm -rf /tmp/nodejs.deb /var/lib/apt/lists/*
 
 # Deno JS runtime — required by yt-dlp for some extractor challenges.
 COPY --from=denoland/deno:bin@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 /deno /usr/local/bin/deno
 
 # Helper token provider, baked in as a local Node script (no separate service).
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /opt/bgutil-provider \
-    && cd /opt/bgutil-provider/server \
-    && npm install --no-audit --no-fund \
+# By commit (2.0.2), and its dependencies from its own lock file. Its plugin in
+# requirements-ytdlp.lock is the same version: raise both together.
+ARG BGUTIL_COMMIT=26475e9d3665b972c4aeb83b4dbaafcf64b88438
+RUN git init -q /opt/bgutil-provider && cd /opt/bgutil-provider \
+    && git fetch -q --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider "$BGUTIL_COMMIT" \
+    && git checkout -q FETCH_HEAD \
+    && cd server \
+    && npm ci --no-audit --no-fund \
     && npx tsc \
     && npm cache clean --force
 ENV BGUTIL_SCRIPT_PATH=/opt/bgutil-provider/server/build/generate_once.js
@@ -136,11 +154,13 @@ ENV PYTHONUNBUFFERED=1
 ENV LD_LIBRARY_PATH=/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cu13/lib
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
-# Latest yt-dlp (nightly — it updates frequently) plus its helper plugin.
-# A cached layer keeps the build it was made with, so the floor is raised
-# whenever YouTube ships a player the installed build cannot read (the JS
-# challenges fail and every format goes missing).
-RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" bgutil-ytdlp-pot-provider
+# yt-dlp (a nightly: it updates frequently) plus its helper plugin, at exact
+# versions and sums, over the older ones of the lock above. In a layer of its
+# own because it moves on its own: raise it whenever YouTube ships a player the
+# installed build cannot read (the JS challenges fail and every format goes
+# missing).
+RUN --mount=type=bind,source=requirements-ytdlp.lock,target=/tmp/ytdlp.lock \
+    pip install --no-cache-dir --no-deps --require-hashes -r /tmp/ytdlp.lock
 
 # The app runs as this user; the code below stays root's, so the process that
 # serves it (and every program it starts) can read it and not rewrite it.
@@ -162,8 +182,11 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && fc-cache -f
 
 # The bytecode the app would otherwise write next to its code on first import,
-# and the YOLO model.
+# and the YOLO model (checked before anything loads it).
 RUN python -m compileall -q /app/*.py /app/cloud \
+    && curl -fsSL --retry 3 -o yolov8n.pt \
+         https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n.pt \
+    && echo "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36  yolov8n.pt" | sha256sum -c - \
     && HOME=/app python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
 # What the app writes: its data, and the caches libraries keep under its home
