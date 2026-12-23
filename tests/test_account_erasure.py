@@ -8,6 +8,8 @@ year from now is exactly the kind of thing nobody remembers to add here.
 import hashlib
 import os
 
+import pytest
+
 from cloud import account
 from cloud.database import Base
 from cloud.models import AccountDeletion, User
@@ -77,6 +79,24 @@ class TestEmailFingerprint:
         assert account.email_fingerprint("Foo.Bar+news@gmail.com") == \
             account.email_fingerprint("foobar@gmail.com")
 
+    @pytest.mark.parametrize("erased,back", [
+        ("eva@googlemail.com", "eva@gmail.com"), ("e.va@gmail.com", "eva@googlemail.com"),
+        ("ana+1@outlook.es", "ana@outlook.es"), ("ana+1@outlook.es", "ana+2@outlook.es"),
+        ("a+b@example.com", "a+b@example.com"),
+    ])
+    def test_one_mailbox_is_found_under_any_spelling(self, erased, back):
+        assert account.email_fingerprint(erased) in account.email_fingerprints(back)
+
+    @pytest.mark.parametrize("email", ["eva@googlemail.com", "ana@outlook.es", "eva@gmail.com"])
+    def test_rows_from_before_are_still_found(self, email):
+        assert hashlib.sha256(email.encode()).hexdigest() in account.email_fingerprints(
+            "eva@gmail.com" if "eva" in email else email)
+
+    def test_other_people_are_not(self):
+        assert account.email_fingerprint("b@gmail.com") not in account.email_fingerprints("a@gmail.com")
+        assert account.email_fingerprint("a+b@example.com") not in \
+            account.email_fingerprints("a@example.com")
+
     def test_different_addresses_differ(self):
         assert account.email_fingerprint("a@example.com") != \
             account.email_fingerprint("b@example.com")
@@ -87,7 +107,6 @@ class TestEmailFingerprint:
 # --------------------------------------------------------------------------- #
 import asyncio                                                   # noqa: E402
 
-import pytest                                                    # noqa: E402
 from fastapi import FastAPI                                      # noqa: E402
 from fastapi.testclient import TestClient                         # noqa: E402
 
@@ -148,6 +167,20 @@ class TestConfirmationGate:
         monkeypatch.setattr(account, "_session_user", _fake)
         assert _delete(client, confirm_email="Foo.Bar+news@GMAIL.com").status_code \
             not in (400, 422)
+
+
+    @pytest.mark.parametrize("stored,typed", [
+        ("eva@gmail.com", "Eva@googlemail.com"), ("ana@outlook.es", "ana+1@outlook.es"),
+        ("ana+1@outlook.es", "ana+1@outlook.es")])
+    def test_the_address_they_signed_up_with_is_theirs(self, client, monkeypatch, stored, typed):
+        class _Owner(_FakeUser):
+            email = stored
+
+        async def _fake(request):
+            return _Owner()
+        monkeypatch.setattr(account, "_session_user", _fake)
+        assert _delete(client, confirm_email=typed).status_code not in (400, 422)
+        assert _delete(client, confirm_email="b" + typed).status_code == 400
 
 
 class TestApiKeyAuth:

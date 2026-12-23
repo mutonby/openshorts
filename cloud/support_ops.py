@@ -338,18 +338,19 @@ async def find_users(request: Request):
             "Pass exactly one of ?email=, ?id= or ?stripe_customer=."))
     key = given[0]
     value = q[key].strip()
-    from .account import email_fingerprint
+    from .account import email_fingerprints
     async with database.session() as session:
         deleted = []
         if key == "email":
-            candidates = {value.lower(), email_policy.normalize_email(value)}
+            candidates = {value.lower(), email_policy.normalize_email(value),
+                          email_policy.mailbox_email(value)}
             users = (await session.execute(
                 select(User).where(User.email.in_(candidates)).limit(MAX_LOOKUP)
             )).scalars().all()
             if not users:
                 deleted = [(r, value) for r in (await session.execute(
                     select(AccountDeletion)
-                    .where(AccountDeletion.email_sha256 == email_fingerprint(value))
+                    .where(AccountDeletion.email_sha256.in_(email_fingerprints(value)))
                     .order_by(AccountDeletion.deleted_at.desc()).limit(MAX_LOOKUP)
                 )).scalars().all()]
         elif key == "id":
@@ -1079,8 +1080,8 @@ async def _delete_account(uid, params, dry_run, ticket, actor):
         user = await session.get(User, uid)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found.")
-        if email_policy.normalize_email(params["confirm_email"]) != \
-                email_policy.normalize_email(user.email):
+        if email_policy.mailbox_email(params["confirm_email"]) != \
+                email_policy.mailbox_email(user.email):
             raise HTTPException(status_code=400, detail=(
                 "'confirm_email' does not match the account's email."))
         sub = (await session.execute(

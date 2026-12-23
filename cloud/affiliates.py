@@ -81,7 +81,7 @@ async def record_referral(payload: ReferralPayload, request: Request):
     and the browser forgets the click either way."""
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-    from .account import email_fingerprint
+    from .account import email_fingerprints
 
     user = await get_session_user_required(request, "Sign in to the dashboard.")
     code = payload.code.strip().upper()
@@ -101,7 +101,7 @@ async def record_referral(payload: ReferralPayload, request: Request):
                 return {"ok": True, "recorded": False}
             erased = (await session.execute(
                 select(AccountDeletion.id).where(
-                    AccountDeletion.email_sha256 == email_fingerprint(row.email)).limit(1)
+                    AccountDeletion.email_sha256.in_(email_fingerprints(row.email))).limit(1)
             )).scalar_one_or_none()
             if erased is not None:
                 return {"ok": True, "recorded": False}

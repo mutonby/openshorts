@@ -68,7 +68,8 @@ def normalize_email(email: str) -> str:
 
 # More providers that deliver "+tag" to the plain address, and that never let
 # anybody have a "+" in their own. They came after accounts existed, so they
-# only decide what a NEW account is called (account_email).
+# decide what a NEW account is called (account_email) and whether two spellings
+# are one mailbox; never the name an existing account is kept under.
 _PLUS_ALIASING_NEW = frozenset({
     "msn.com", "live.co.uk", "live.fr", "hotmail.fr", "hotmail.es", "hotmail.it",
     "hotmail.co.uk", "hotmail.de", "outlook.es", "outlook.fr", "outlook.de", "outlook.it",

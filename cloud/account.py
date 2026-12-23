@@ -95,8 +95,19 @@ def _now():
 
 
 def email_fingerprint(email: str) -> str:
-    """The only trace of an address that outlives the account."""
-    return hashlib.sha256(email_policy.normalize_email(email).encode()).hexdigest()
+    """The only trace of an address that outlives the account: its mailbox's."""
+    return hashlib.sha256(email_policy.mailbox_email(email).encode()).hexdigest()
+
+
+def email_fingerprints(email: str) -> list:
+    """Every fingerprint an erased account of this mailbox may have left: the
+    one above or, erased before accounts were named after their mailbox, the
+    one of the spelling it had."""
+    mailbox = email_policy.mailbox_email(email)
+    names = {mailbox, email_policy.normalize_email(email)}
+    if mailbox.endswith("@gmail.com"):
+        names.add(mailbox[:-len("gmail.com")] + "googlemail.com")
+    return [hashlib.sha256(name.encode()).hexdigest() for name in sorted(names)]
 
 
 async def free_plan_denial_for_signup(session, email: str) -> Optional[str]:
@@ -105,8 +116,8 @@ async def free_plan_denial_for_signup(session, email: str) -> Optional[str]:
     An address whose account was erased in the last FREE_REDO_BLOCK_DAYS
     comes back without the free allowance: the ledger is keyed by user id, so
     a new row would otherwise start the month with a fresh 20 minutes. Paid
-    plans and top-ups work as for anyone. Matched on the same fingerprint the
-    erasure stored, so it needs no new personal data.
+    plans and top-ups work as for anyone. Matched on the fingerprints an
+    erasure stores, so it needs no new personal data.
     """
     from .config import FREE_REDO_BLOCK_DAYS
     if not email or FREE_REDO_BLOCK_DAYS <= 0:
@@ -114,7 +125,7 @@ async def free_plan_denial_for_signup(session, email: str) -> Optional[str]:
     since = _now() - timedelta(days=FREE_REDO_BLOCK_DAYS)
     hit = (await session.execute(
         select(AccountDeletion.id).where(
-            AccountDeletion.email_sha256 == email_fingerprint(email),
+            AccountDeletion.email_sha256.in_(email_fingerprints(email)),
             AccountDeletion.deleted_at >= since,
         ).limit(1)
     )).scalar_one_or_none()
@@ -302,8 +313,8 @@ class DeleteAccountRequest(BaseModel):
 async def delete_account(payload: DeleteAccountRequest, request: Request):
     user = await _session_user(request)
 
-    if email_policy.normalize_email(payload.confirm_email) != \
-            email_policy.normalize_email(user.email):
+    if email_policy.mailbox_email(payload.confirm_email) != \
+            email_policy.mailbox_email(user.email):
         raise HTTPException(status_code=400, detail=(
             "That doesn't match the email on this account."))
 

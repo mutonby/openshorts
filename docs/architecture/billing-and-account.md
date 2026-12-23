@@ -279,6 +279,8 @@ directory and they are served publicly at `/thumbnails/`.
 What deliberately survives: the Stripe customer and its invoices (6-year
 retention, Spanish commercial law) and one `account_deletions` row holding a
 sha256 of the email as proof the erasure happened, itself purged after 5 years.
+It is taken of the mailbox's name (`email_policy.mailbox_email`); look one up with
+`account.email_fingerprints`, which also covers rows stored under an older spelling.
 The "why are you leaving" answer is a closed list (`DELETION_REASONS`), never
 free text: anything typed would land in a row designed to outlive the user.
 `_apply_topup` reads the user id from Stripe metadata, so it confirms the row

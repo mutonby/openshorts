@@ -331,6 +331,14 @@ class TestLookup:
         r = client.get(f"{BASE}/users", params={"email": "Foo.Bar@gmail.com"}, headers=_h(READ))
         assert [u["id"] for u in r.json()["users"]] == [str(uid)]
 
+    def test_the_address_they_write_from_finds_the_mailbox(self, client, clean):
+        for stored, typed in (("eva@gmail.com", "eva@googlemail.com"),
+                              ("ana@outlook.es", "ana+1@outlook.es"),
+                              ("leo+1@outlook.es", "leo+1@outlook.es")):
+            uid = _run(_seed(stored))
+            r = client.get(f"{BASE}/users", params={"email": typed}, headers=_h(READ))
+            assert [u["id"] for u in r.json()["users"]] == [str(uid)]
+
     def test_id_and_stripe_customer_lookups(self, client, clean):
         uid = _run(_seed(customer="cus_ABC"))
         for q in ({"id": str(uid)}, {"stripe_customer": "cus_ABC"}):
