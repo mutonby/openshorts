@@ -343,6 +343,14 @@
             trackScreenViews: true,
             trackOutgoingLinks: true,
             trackAttributes: true,
+            // An Aikount invoice opens with the token in its link: count the click without it.
+            filter: function (event) {
+              var props = event && event.payload && event.payload.properties;
+              for (var k in props || {}) {
+                if (typeof props[k] === "string") props[k] = props[k].replace(/(\/p\/invoices\/)[^/?#]+/, "$1:token");
+              }
+              return true;
+            },
           });
 
           var s = document.createElement("script");
