@@ -1,6 +1,8 @@
 import os
 from dotenv import load_dotenv
 load_dotenv()
+from concurrent.futures import ThreadPoolExecutor
+
 import boto3
 from botocore.exceptions import ClientError
 import logging
@@ -52,6 +54,8 @@ _clips_cache = {
     "timestamp": 0
 }
 CACHE_TTL_SECONDS = 300  # 5 minutes
+# Parallel reads of actor captions; boto3 keeps 10 connections per client by default.
+DESCRIPTION_READERS = 10
 
 def get_s3_client():
     """Returns an authenticated S3 client."""
@@ -371,6 +375,17 @@ def _read_description(store, meta_key):
         return ''
 
 
+def _read_descriptions(store, found):
+    """{base: caption} of the actors in ``found``, read in parallel: one small GET each, and
+    one after another the gallery took ~6 s to open whenever its cache had expired."""
+    keys = {base: data['meta_key'] for base, data in found.items()
+            if 'image' in data and 'meta_key' in data}
+    if not keys:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(DESCRIPTION_READERS, len(keys))) as pool:
+        return dict(zip(keys, pool.map(lambda key: _read_description(store, key), keys.values())))
+
+
 def list_actor_gallery(owner_tag=None):
     """
     The shared actor gallery (public images, product stripped from their
@@ -385,8 +400,9 @@ def list_actor_gallery(owner_tag=None):
     try:
         own = []
         if owner_tag:
-            for base, data in _list_actor_prefix(
-                    store, f"{PRIVATE_ACTOR_PREFIX}{owner_tag}/").items():
+            found = _list_actor_prefix(store, f"{PRIVATE_ACTOR_PREFIX}{owner_tag}/")
+            captions = _read_descriptions(store, found)
+            for base, data in found.items():
                 if 'image' not in data:
                     continue
                 obj = data['image']
@@ -394,8 +410,7 @@ def list_actor_gallery(owner_tag=None):
                     "url": _private_actor_url(store, store.rel(obj['Key'])),
                     "key": obj['Key'].rsplit('/', 1)[-1],
                     "created_at": obj['LastModified'].isoformat(),
-                    "description": (_read_description(store, data['meta_key'])
-                                    if 'meta_key' in data else ""),
+                    "description": captions.get(base, ""),
                     "mine": True,
                 })
         own.sort(key=lambda x: x['created_at'], reverse=True)
@@ -433,7 +448,9 @@ def _shared_actor_gallery(store):
         return cached
 
     shared = []
-    for base, data in _list_actor_prefix(store, 'avatars/').items():
+    found = _list_actor_prefix(store, 'avatars/')
+    captions = _read_descriptions(store, found)
+    for base, data in found.items():
         if 'image' not in data:
             continue
         obj = data['image']
@@ -442,9 +459,7 @@ def _shared_actor_gallery(store):
             "url": store.public_url(rel),
             "key": rel,
             "created_at": obj['LastModified'].isoformat(),
-            "description": (public_actor_description(
-                _read_description(store, data['meta_key']))
-                if 'meta_key' in data else ""),
+            "description": public_actor_description(captions[base]) if base in captions else "",
         })
     shared.sort(key=lambda x: x['created_at'], reverse=True)
 
