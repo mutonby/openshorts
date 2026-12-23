@@ -564,6 +564,31 @@ class TestActions:
         assert _run(oauth._google_user("old@example.com", sub))[0] != uid
         assert _run(oauth._google_user("new@example.com", "g-new"))[0] == uid
 
+    def test_change_email_ends_a_google_sign_in_half_way(self, client, clean, monkeypatch):
+        from fastapi import HTTPException
+        from cloud import auth
+        monkeypatch.setenv("JWT_SECRET", "test-secret-" + "x" * 32)
+        uid, other = _run(_seed("old@example.com", google=True)), _run(_seed("other@example.com"))
+        verifier = "v" * 43
+
+        def begin(user_id):
+            return _run(auth.create_login_code(user_id, auth.challenge_for(verifier)))
+
+        def finish(code):
+            return _run(auth.exchange_login_code(
+                auth.LoginExchangeRequest(code=code, verifier=verifier)))["user"]["email"]
+
+        kept, ended, others = begin(uid), begin(uid), begin(other)
+        _act(client, uid, "change_email", {"new_email": "new@example.com"})      # dry run
+        assert finish(kept) == "old@example.com"
+        _act(client, uid, "change_email", {"new_email": "new@example.com"}, dry_run=False)
+        with pytest.raises(HTTPException) as exc:
+            finish(ended)
+        assert exc.value.status_code == 400
+        # Someone else's goes on, and so does one begun afterwards.
+        assert finish(others) == "other@example.com"
+        assert finish(begin(uid)) == "new@example.com"
+
     def test_ban_and_unban(self, client, clean):
         uid = _run(_seed())
         dry, applied = self._roundtrip(client, uid, "ban", {"reason": "chargeback fraud"},

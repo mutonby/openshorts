@@ -45,8 +45,8 @@ from sqlalchemy import select, func, delete
 from . import config, database, email_policy, metering
 from .models import (
     AccountDeletion, ApiKey, AutopilotRun, AutopilotSettings, CancellationFeedback,
-    CreditTopup, EvidenceEvent, MagicLinkToken, Project, Subscription, UploadPostProfile,
-    UsageLedger, User,
+    CreditTopup, EvidenceEvent, LoginCode, MagicLinkToken, Project, Subscription,
+    UploadPostProfile, UsageLedger, User,
 )
 
 PREFIX = "/api/support-ops/v1"
@@ -637,6 +637,8 @@ async def _set_email(ctx, new_email: str):
     # names this account: one of them would open a new, empty account there.
     await ctx.session.execute(delete(MagicLinkToken).where(
         MagicLinkToken.email == old, MagicLinkToken.used_at.is_(None)))
+    # Nor does a Google sign-in begun with the old address end in this account.
+    await ctx.session.execute(delete(LoginCode).where(LoginCode.user_id == ctx.user.id))
     await ctx.session.flush()
 
     async def forget(uid=ctx.user.id):
@@ -1005,7 +1007,10 @@ ACTIONS = {
         {"new_email": "string: the new address (stored normalized, like at sign-up)"},
         "Sign-in email. 409 if another account has it. Magic links go to the new address; "
         "a linked Google account is unlinked (Google at the new address links again), open "
-        "sessions end and pending links to the old address are voided. API keys keep working. "
+        "sessions end and pending links to the old address are voided. Tell the customer to sign "
+        "in with the new address from now on (by link, or with that address's Google): their "
+        "previous Google account no longer opens this account, it would start a new, empty one. "
+        "API keys keep working. "
         "Stripe's customer email is not touched.",
         _v_change_email, _a_change_email),
     "ban": _Action(

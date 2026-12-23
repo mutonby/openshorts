@@ -10,7 +10,7 @@ import { apiFetch, apiJson, getToken, setToken, clearToken } from '../lib/api';
 import { track, identify, reset as resetAnalytics } from '../lib/analytics';
 import { report as reportAttribution } from '../lib/attribution';
 import { reportAffiliate } from '../lib/affiliate';
-import { readPendingPlan } from '../lib/pendingPlan';
+import { readPendingPlan, clearPendingPlan } from '../lib/pendingPlan';
 import { takeTabAfterLogin } from '../lib/tabAfterLogin';
 import { ensureMediaToken, clearMediaToken } from '../lib/mediaToken';
 
@@ -36,6 +36,13 @@ const readGoogleLogin = () => {
 // can name the account when one it did not ask for is opened here.
 const LINK_ASKED_KEY = 'os_link_asked';
 const LINK_ASKED_MAX_AGE_MS = 60 * 60 * 1000;
+
+// Set while SignedInNotice is up, so it is still there after a reload or on the
+// way back from the checkout. This tab only.
+const LINK_NOTICE_KEY = 'os_link_notice';
+const readLinkNotice = () => {
+  try { return sessionStorage.getItem(LINK_NOTICE_KEY) === '1'; } catch (_) { return false; }
+};
 
 // Dots and +tags aside: the server drops the ones a provider ignores.
 const looseEmail = (email) => {
@@ -71,7 +78,14 @@ export function AuthProvider({ children }) {
   const [signingIn, setSigningIn] = useState(false);
   // Signed in just now by a link this browser did not ask for: SignedInNotice
   // says whose account it is.
-  const [linkFromElsewhere, setLinkFromElsewhere] = useState(false);
+  const [linkFromElsewhere, setLinkFromElsewhere] = useState(readLinkNotice);
+  const showLinkNotice = useCallback((on) => {
+    try {
+      if (on) sessionStorage.setItem(LINK_NOTICE_KEY, '1');
+      else sessionStorage.removeItem(LINK_NOTICE_KEY);
+    } catch (_) { /* ignore */ }
+    setLinkFromElsewhere(on);
+  }, []);
 
   const refreshMe = useCallback(async () => {
     if (!getToken()) { setMe(null); return null; }
@@ -103,6 +117,7 @@ export function AuthProvider({ children }) {
 
     setSigningIn(true);
     let destination = '#app';
+    let fromElsewhere = false;
     try {
       if (kind === 'callback') {
         // Scrub the code/token from the URL immediately (replaceState, no new
@@ -140,10 +155,11 @@ export function AuthProvider({ children }) {
           if (!data.token) data = await verify();
           if (data.token) {
             setToken(data.token);
-            setLinkFromElsewhere(!current?.user && !askedHereFor(data.user?.email));
+            fromElsewhere = !current?.user && !askedHereFor(data.user?.email);
           }
         }
       }
+      showLinkNotice(fromElsewhere);
       const signedInMe = await refreshMe();
       // This handler only runs on the auth redirect, so a resolved user here is
       // a fresh sign-in / sign-up — the top of the conversion funnel.
@@ -161,6 +177,9 @@ export function AuthProvider({ children }) {
       const paid = ['starter', 'creator', 'pro'].includes(signedInMe?.plan);
       // A plan picked before signing in: back to pricing, which opens its checkout.
       if (signedInMe?.user && !paid && readPendingPlan()) destination = '#/pricing';
+      // Not on its own after a link this browser did not ask for: the plan is
+      // picked again there, under the notice that says whose account it is.
+      if (fromElsewhere) clearPendingPlan();
       // Signed in from a deep link (the clips-ready email → History): back to
       // that tab, without the first-run tutorial, which would pin the
       // generator on top of it.
@@ -182,7 +201,7 @@ export function AuthProvider({ children }) {
       window.location.hash = destination;
     }
     return true;
-  }, [refreshMe]);
+  }, [refreshMe, showLinkNotice]);
 
   useEffect(() => {
     (async () => {
@@ -262,9 +281,9 @@ export function AuthProvider({ children }) {
     clearToken();
     clearMediaToken();
     setMe(null);
-    setLinkFromElsewhere(false);
+    showLinkNotice(false);
     resetAnalytics();
-  }, []);
+  }, [showLinkNotice]);
 
   const balance = (me?.balance || me?.minutes)
     ? {
@@ -283,7 +302,7 @@ export function AuthProvider({ children }) {
     loading,
     signingIn,
     linkFromElsewhere,
-    dismissLinkNotice: () => setLinkFromElsewhere(false),
+    dismissLinkNotice: () => showLinkNotice(false),
     user: me?.user || null,
     me,
     plan: me?.plan || null,
