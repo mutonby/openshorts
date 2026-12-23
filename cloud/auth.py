@@ -70,6 +70,15 @@ def _decode_jwt(token: str) -> Optional[dict]:
         return None
 
 
+def _session_ended(payload: dict, current) -> bool:
+    """True for a session opened with an address its account no longer has:
+    support moved the account to another one (cloud/support_ops.py), and
+    whoever signed in with the old one has to sign in with the new one."""
+    opened_with = payload.get("email")
+    now_has = getattr(current, "email", None)
+    return bool(opened_with and now_has and str(opened_with).lower() != str(now_has).lower())
+
+
 class CurrentUser:
     """Lightweight per-request user snapshot carried through endpoints.
 
@@ -231,13 +240,13 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
     if cacheable:
         hit = _cached_user(user_id)
         if hit is not None:
-            return hit
+            return None if _session_ended(payload, hit) else hit
     async with database.session() as session:
         current = await _refuse_banned(session, user_id,
                                        await _load_current_user(session, user_id))
     if cacheable:
         _remember_user(user_id, current)
-    return current
+    return None if _session_ended(payload, current) else current
 
 
 async def _refuse_banned(session, user_id, current):

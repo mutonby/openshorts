@@ -32,6 +32,26 @@ const readGoogleLogin = () => {
   return null;
 };
 
+// Email sign-in: the address a link was asked for from this browser, so the app
+// can name the account when one it did not ask for is opened here.
+const LINK_ASKED_KEY = 'os_link_asked';
+const LINK_ASKED_MAX_AGE_MS = 60 * 60 * 1000;
+
+// Dots and +tags aside: the server drops the ones a provider ignores.
+const looseEmail = (email) => {
+  const [local, domain] = String(email || '').trim().toLowerCase().split('@');
+  return `${local.split('+')[0].replace(/\./g, '')}@${domain}`;
+};
+
+const askedHereFor = (email) => {
+  try {
+    const asked = JSON.parse(localStorage.getItem(LINK_ASKED_KEY) || 'null');
+    localStorage.removeItem(LINK_ASKED_KEY);
+    return !!asked && Date.now() - asked.at < LINK_ASKED_MAX_AGE_MS
+      && looseEmail(asked.email) === looseEmail(email);
+  } catch (_) { return false; }
+};
+
 // A sign-in link for another account than the one signed in here switches this
 // browser to it: say whose account it is and let the person decide.
 const mayReplaceSession = (current, next) => {
@@ -49,6 +69,9 @@ export function AuthProvider({ children }) {
   const [me, setMe] = useState(null);           // /api/me payload, or null when signed out
   const [loading, setLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
+  // Signed in just now by a link this browser did not ask for: SignedInNotice
+  // says whose account it is.
+  const [linkFromElsewhere, setLinkFromElsewhere] = useState(false);
 
   const refreshMe = useCallback(async () => {
     if (!getToken()) { setMe(null); return null; }
@@ -115,7 +138,10 @@ export function AuthProvider({ children }) {
           if (!mayReplaceSession(current?.user, data.user)) return true;   // stays as it was
           // A link for another account comes back unused, to ask first.
           if (!data.token) data = await verify();
-          if (data.token) setToken(data.token);
+          if (data.token) {
+            setToken(data.token);
+            setLinkFromElsewhere(!current?.user && !askedHereFor(data.user?.email));
+          }
         }
       }
       const signedInMe = await refreshMe();
@@ -180,6 +206,9 @@ export function AuthProvider({ children }) {
     });
     if (res.status === 429) throw new Error('Too many attempts. Try again in a few minutes.');
     if (!res.ok) throw new Error('Could not send sign-in link.');
+    try {
+      localStorage.setItem(LINK_ASKED_KEY, JSON.stringify({ email, at: Date.now() }));
+    } catch (_) { /* ignore */ }
     // The app-directory review account signs in with a password instead.
     const data = await res.json().catch(() => ({}));
     return { passwordRequired: !!data.password_required };
@@ -233,6 +262,7 @@ export function AuthProvider({ children }) {
     clearToken();
     clearMediaToken();
     setMe(null);
+    setLinkFromElsewhere(false);
     resetAnalytics();
   }, []);
 
@@ -252,6 +282,8 @@ export function AuthProvider({ children }) {
     jobRetentionSeconds: config.jobRetentionSeconds || null,
     loading,
     signingIn,
+    linkFromElsewhere,
+    dismissLinkNotice: () => setLinkFromElsewhere(false),
     user: me?.user || null,
     me,
     plan: me?.plan || null,

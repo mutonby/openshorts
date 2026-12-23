@@ -341,6 +341,11 @@ recent activity (`GET /users/{id}/activity`) and fix it with one action at a tim
   write one committed `support_adjust` ledger row instead of rewriting history.
   `delete_account` runs `account.erase_account` without the Stripe step and
   without the goodbye email, and refuses a live subscription row.
+- `change_email` hands the account to the new address: the linked Google account
+  is unlinked (Google at the new address links again, `oauth._google_user`),
+  unused sign-in links to the old one are deleted, and a session token names the
+  address it was opened with, so the ones of the old address stop
+  (`auth._session_ended`). API keys are left alone: they run integrations.
 - `ban` sets `users.ban_reason`: sign-in (magic link, Google, review login) is
   refused and `_load_current_user` treats the account as nobody, so sessions, API
   keys, OAuth tokens and Autopilot stop with it (`get_current_user_optional`

@@ -537,6 +537,33 @@ class TestActions:
                                        lambda v: v["email"])
         assert applied["after"] == {"email": "new@example.com"}
 
+    def test_change_email_ends_what_the_old_address_opened(self, client, clean, monkeypatch):
+        from cloud import auth, database, oauth
+        monkeypatch.setenv("JWT_SECRET", "test-secret-" + "x" * 32)
+        uid = _run(_seed("old@example.com", google=True))
+        sub = "g-old@example.com"
+
+        def who(token, method="GET"):
+            class _Req:
+                headers = {"Authorization": f"Bearer {token}"}
+                url = type("U", (), {"path": "/api/me"})()
+            _Req.method = method
+            return _run(auth.get_current_user_optional(_Req()))
+
+        old = auth.issue_jwt(uid, "old@example.com")
+        # A dry run changes nothing: the session and the Google account stay.
+        _act(client, uid, "change_email", {"new_email": "new@example.com"})
+        assert who(old).email == "old@example.com"
+        assert _run(oauth._google_user("old@example.com", sub))[0] == uid
+
+        _act(client, uid, "change_email", {"new_email": "new@example.com"}, dry_run=False)
+        assert who(old) is None and who(old, "POST") is None
+        assert who(auth.issue_jwt(uid, "New@Example.com")).id == uid
+        # The old Google account opens an account of its own, not this one;
+        # Google at the new address links here.
+        assert _run(oauth._google_user("old@example.com", sub))[0] != uid
+        assert _run(oauth._google_user("new@example.com", "g-new"))[0] == uid
+
     def test_ban_and_unban(self, client, clean):
         uid = _run(_seed())
         dry, applied = self._roundtrip(client, uid, "ban", {"reason": "chargeback fraud"},

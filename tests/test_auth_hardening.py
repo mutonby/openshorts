@@ -2,6 +2,7 @@
 remembered by the owner check, an access token replaced by a refresh, a
 media token of a banned account, a session JWT with no expiry."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -210,6 +211,31 @@ def test_a_session_jwt_without_expiry_or_subject_is_refused(monkeypatch):
     expired = pyjwt.encode({"sub": UID, "exp": datetime.now(timezone.utc) - timedelta(seconds=5)},
                            SECRET_JWT, algorithm=auth.JWT_ALGO)
     assert auth._decode_jwt(expired) is None
+
+
+def test_a_session_ends_when_its_account_moves_to_another_address(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", SECRET_JWT)
+    now_has = {"email": "u@example.com"}
+
+    async def _load(session, user_id):
+        return auth.CurrentUser(id=user_id, email=now_has["email"])
+
+    monkeypatch.setattr(auth, "_load_current_user", _load)
+    monkeypatch.setattr(auth.database, "session", lambda: _NoSession())
+    token = auth.issue_jwt(UID, "U@example.com")
+
+    def who(method):
+        req = SimpleNamespace(method=method, url=SimpleNamespace(path="/api/me"),
+                              headers={"Authorization": f"Bearer {token}"})
+        return asyncio.run(auth.get_current_user_optional(req))
+
+    for method in ("GET", "POST", "GET"):          # read, written, remembered
+        assert who(method).email == "u@example.com"
+    now_has["email"] = "new@example.com"
+    auth.forget_current_user(UID)
+    for method in ("GET", "POST", "GET"):
+        assert who(method) is None
+    auth.forget_current_user(UID)
 
 
 # --- 7. A missing job and someone else's job get the same answer -------------

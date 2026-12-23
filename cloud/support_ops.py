@@ -629,11 +629,20 @@ async def _set_email(ctx, new_email: str):
         raise _Conflict("Another account already uses that email.")
     old = ctx.user.email
     ctx.user.email = new_email
+    # The Google account belongs to whoever had the old address. Signing in
+    # with Google at the new one links it again (oauth._google_user). Sessions
+    # opened with the old address end by themselves (auth._session_ended).
+    ctx.user.google_sub = None
     # Unused sign-in links still point at the old address, which no longer
     # names this account: one of them would open a new, empty account there.
     await ctx.session.execute(delete(MagicLinkToken).where(
         MagicLinkToken.email == old, MagicLinkToken.used_at.is_(None)))
     await ctx.session.flush()
+
+    async def forget(uid=ctx.user.id):
+        from . import owner_cache
+        owner_cache.forget_user(uid)
+    ctx.after_commit.append(forget)
 
 
 def _ban_snapshot(user) -> dict:
@@ -995,8 +1004,9 @@ ACTIONS = {
     "change_email": _Action(
         {"new_email": "string: the new address (stored normalized, like at sign-up)"},
         "Sign-in email. 409 if another account has it. Magic links go to the new address; "
-        "a linked Google account keeps signing in. Pending links to the old address are "
-        "voided. Stripe's customer email is not touched.",
+        "a linked Google account is unlinked (Google at the new address links again), open "
+        "sessions end and pending links to the old address are voided. API keys keep working. "
+        "Stripe's customer email is not touched.",
         _v_change_email, _a_change_email),
     "ban": _Action(
         {"reason": "string: why (kept on the account)"},
