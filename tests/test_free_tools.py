@@ -396,6 +396,7 @@ def test_transcript_asks_with_an_account_in_its_turn(monkeypatch, tmp_path):
         monkeypatch.delenv(name)
     monkeypatch.setenv("YOUTUBE_COOKIES", "one")
     monkeypatch.setenv("YOUTUBE_COOKIES_2", "two")
+    monkeypatch.setattr(yt_account.Session, "_live", {})    # only this test's sessions
     turns, asked, answer = [], [], {}
 
     @contextlib.contextmanager
