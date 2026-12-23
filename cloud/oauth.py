@@ -140,6 +140,7 @@ async def _google_user(email, google_sub):
     """Find (or create, or link) the account for a Google sign-in."""
     async with database.session() as session:
         async with session.begin():
+            email = await email_policy.account_email(session, email)
             await lock_signup_email(session, email)
             user = (await session.execute(
                 select(User).where(User.google_sub == google_sub)
