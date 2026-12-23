@@ -113,6 +113,17 @@ the live container behind it and deadlocked some: a step whose column or index
 already exists is now skipped after a catalog look, and a needed one waits at
 most `ADDITIVE_LOCK_TIMEOUT` for its lock.
 
+## Request size
+
+`body_limit.BodyLimit` (in `app.py`, so in the engine, in a front's own routes
+and in the single-process mode) counts a request's body as it arrives and
+answers 413 past `REQUEST_BODY_MAX_MB` (4), as a JSON route holds its whole
+body in memory. A multipart body on a route that takes a file has the upload
+limit instead, with at most `MAX_FORM_FILES` files and `MAX_FORM_FIELDS` other
+fields in it (400 past them: raise them there if a form outgrows them), and the
+routes that stream a raw body (`PUT /api/uploads/{id}`,
+the remote worker's files) count it themselves.
+
 ## Event loop and HTTP parser
 
 The image ships `uvloop` and `httptools` (in the locks); uvicorn picks them

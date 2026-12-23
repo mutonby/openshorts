@@ -59,6 +59,65 @@ def lying_mkv(tmp_path):
     return path
 
 
+class TestCodecs:
+    """Only codecs cameras, phones, recorders and editors write are read."""
+
+    @staticmethod
+    def _v(name, cover=0):
+        return {"codec_type": "video", "codec_name": name, "disposition": {"attached_pic": cover}}
+
+    @staticmethod
+    def _a(name=None):
+        return {"codec_type": "audio", **({"codec_name": name} if name else {})}
+
+    @pytest.mark.parametrize("video", ["h264", "hevc", "av1", "vp8", "vp9", "mpeg4", "mpeg2video",
+                                       "prores", "mjpeg", "dnxhd", "wmv3", "vc1", "flv1", "dvvideo",
+                                       "png", "jpeg2000", "v210", "cinepak", "qtrle"])
+    def test_usual_exports_pass(self, video):
+        for audio in ("aac", "mp3", "opus", "pcm_s16le", "pcm_f32le", "ac3", "alac", "wmav2"):
+            upload_media.check_codecs([self._v(video), self._a(audio)])
+
+    def test_cover_art_and_extra_tracks_do_not_matter(self):
+        upload_media.check_codecs([self._a("mp3"), self._v("png", cover=1)])
+        # A second audio track nothing here can name (spatial audio of a phone),
+        # timecode and subtitle tracks.
+        upload_media.check_codecs([self._v("hevc"), self._a("aac"), self._a(),
+                                   {"codec_type": "data"}, {"codec_type": "subtitle",
+                                                            "codec_name": "mov_text"}])
+
+    @pytest.mark.parametrize("streams", [
+        [{"codec_type": "video", "codec_name": "ffv1"}],
+        [{"codec_type": "video"}],
+        [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "video", "codec_name": "ffv1"}],
+        [{"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "cook"}],
+    ])
+    def test_anything_else_is_refused(self, streams):
+        with pytest.raises(upload_media.Refused) as e:
+            upload_media.check_codecs(streams)
+        assert e.value.status == 415 and "export it" in str(e.value)
+
+    @needs_ffmpeg
+    @pytest.mark.parametrize("codec,ext", [("png", ".mov"), ("qtrle", ".mov"), ("v210", ".mov"),
+                                           ("cinepak", ".mov"), ("jpeg2000", ".mxf")])
+    def test_editing_exports_are_stored(self, tmp_path, codec, ext):
+        src = _make(tmp_path / ("in" + ext), 2, size="64x48", rate=25, extra=("-c:v", codec))
+        out = upload_media.normalize(src, str(tmp_path / "out"))
+        assert out["video"] == [(64, 48)] and abs(out["seconds"] - 2) < 0.1
+
+    @needs_ffmpeg
+    def test_an_upload_and_a_link_are_checked_alike(self, tmp_path):
+        import ssrf_guard
+        good = _make(tmp_path / "good.mkv", 1, audio=True)
+        upload_media.inspect(good)
+        ssrf_guard.assert_plain_media_file(good)
+        rare = _make(tmp_path / "rare.mkv", 1, extra=("-c:v", "ffv1"))
+        with pytest.raises(upload_media.Refused):
+            upload_media.normalize(rare, str(tmp_path / "out"))
+        assert os.path.exists(rare) and not os.path.exists(tmp_path / "out.mkv")
+        with pytest.raises(ValueError):
+            ssrf_guard.assert_plain_media_file(rare)
+
+
 class TestStoredName:
     def test_known_extensions_are_kept_lowercase(self):
         assert upload_media.stored_name("Talk.MOV") == "Talk.mov"

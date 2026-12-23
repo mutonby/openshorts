@@ -132,6 +132,20 @@ def video_id(url):
     return vid if vid and _ID.match(vid) else None
 
 
+def canonical_url(url):
+    """``url`` as a plain watch link of the video it names (``video_id``), on
+    the same site; anything else comes back as it is.
+
+    What yt-dlp is given for a probe and a download, so the video it fetches
+    is always the one the entry is kept under: it reads links with rules of
+    its own (playlists, repeated parameters, fragments)."""
+    vid = video_id(url)
+    if not vid:
+        return url
+    host = (urlparse(str(url).strip()).hostname or "").lower()
+    return f"https://{host if host in _HOSTS else 'www.youtube.com'}/watch?v={vid}"
+
+
 def sanitize(title):
     """A title read back from the cache, made safe to use as a file name."""
     name = os.path.basename(str(title or "")).replace("\x00", "")

@@ -36,7 +36,9 @@ An upload (a `/api/process` file, an agent `PUT /api/uploads/{id}`, a Thumbnail
 Studio file) is checked and rewritten by `upload_media.normalize` before
 anything else reads it: only single-file containers (`-format_whitelist`, local
 file only), no picture past `UPLOAD_MAX_PIXELS` (decoding stops there), no
-timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second; the copy
+timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second, only the
+codecs cameras, phones, recorders and editors write (`upload_media.VIDEO_CODECS`
+/ `AUDIO_CODECS`, 415 otherwise; a file from a link too); the copy
 is an mp4 (mkv when mp4 cannot hold the codecs) under a name the server chose,
 with the first video and audio stream. At most `UPLOAD_CHECK_CONCURRENCY` run
 on the host and two per account (429/503 past that). A metered upload carries

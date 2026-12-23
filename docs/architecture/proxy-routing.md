@@ -300,7 +300,8 @@ empty; Cloud points it at `output/.source_cache`) a video is asked for once:
 
 - **Keyed by the YouTube id** (`source_cache.video_id`: watch, youtu.be,
   shorts, live, embed; never `/clip/`, never another host). The rest of the
-  URL (`t=`, `si=`, `list=`) does not matter.
+  URL (`t=`, `si=`, `list=`) does not matter: the probe and the download give
+  yt-dlp the plain watch link of that id (`source_cache.canonical_url`).
 - **The source.** `main.download_youtube_video` takes a fresh entry before
   any network call: hard-linked into the job dir (one inode, a copy only
   across filesystems), and the job prints `PROXY_ROUTE` with winner `cache`,

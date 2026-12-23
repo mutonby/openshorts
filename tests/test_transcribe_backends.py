@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import types
 from types import SimpleNamespace
@@ -933,3 +934,36 @@ def test_a_source_parakeet_covers_goes_to_it_as_before(monkeypatch, tmp_path, fa
     monkeypatch.setattr(tb, "_repair_script_drift", lambda t, w: 0)
     transcript = tb._transcribe_with_parakeet("x.mp4")
     assert transcript["segments"]
+
+
+# --- whisper hears what ffmpeg decoded, never the file ----------------------
+
+def _wav_of_halves(path, seconds=1.0):
+    import wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x40" * int(16000 * seconds))
+
+
+def test_whisper_is_given_samples_and_the_temporary_wav_goes(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    wav, heard = tmp_path / "a.wav", []
+    _wav_of_halves(wav)
+    monkeypatch.setattr(tb, "_extract_wav", lambda path: str(wav))
+    monkeypatch.setattr(tb, "run_whisper_transcription",
+                        lambda audio, **k: (heard.append(audio), ([], SimpleNamespace(language="es")))[1])
+    assert tb._transcribe_with_whisper("talk.mp4")["language"] == "es"
+    assert isinstance(heard[0], np.ndarray) and heard[0].dtype == np.float32
+    assert len(heard[0]) == 16000 and heard[0][0] == 0.5
+    assert not wav.exists()
+
+
+def test_audio_that_cannot_be_read_says_why_and_not_where(monkeypatch):
+    def fail(path):
+        raise subprocess.CalledProcessError(1, ["ffmpeg", "-i", path], stderr=b"x\nInvalid data found\n")
+    monkeypatch.setattr(tb, "_extract_wav", fail)
+    with pytest.raises(RuntimeError) as e:
+        tb._transcribe_with_whisper("/data/someone/talk.mp4")
+    assert "Invalid data found" in str(e.value) and "/data" not in str(e.value)

@@ -142,11 +142,11 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 # challenges fail and every format goes missing).
 RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" bgutil-ytdlp-pot-provider
 
-# Create non-root user before COPY so COPY --chown avoids duplicating the full /app layer.
+# The app runs as this user; the code below stays root's, so the process that
+# serves it (and every program it starts) can read it and not rewrite it.
 RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
 
-# Copy application code directly owned by appuser
-COPY --chown=appuser:appuser . .
+COPY . .
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
 # and filter threads (docs/architecture/jobs-and-deploys.md). Uncapped, each
@@ -161,17 +161,21 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && cp fonts/openshorts-fontmap.conf /etc/fonts/conf.d/60-openshorts.conf \
     && fc-cache -f
 
-# Create directories including Ultralytics cache config. /app/.cache/huggingface
-# exists in-image (appuser-owned via the chown below) so a persistent volume
+# The bytecode the app would otherwise write next to its code on first import,
+# and the YOLO model.
+RUN python -m compileall -q /app/*.py /app/cloud \
+    && HOME=/app python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
+
+# What the app writes: its data, and the caches libraries keep under its home
+# (/app). /app/.cache/huggingface exists in-image so a persistent volume
 # mounted there inherits writable ownership for the ASR model downloads.
-RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics \
-    && chown appuser:appuser /app /app/uploads /app/output /app/.cache /app/.cache/huggingface /tmp/Ultralytics
+RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /app/.nv \
+        /app/.config/Ultralytics /app/.config/matplotlib /tmp/Ultralytics \
+    && chown -R appuser:appuser /app/uploads /app/output /app/.cache /app/.nv \
+        /app/.config/Ultralytics /app/.config/matplotlib /tmp/Ultralytics
 
 # Switch to non-root user
 USER appuser
-
-# Pre-download YOLO model on build (now running as appuser)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
 # Expose FastAPI port
 EXPOSE 8000

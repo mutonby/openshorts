@@ -7,15 +7,24 @@ the same GOPs over and over: 89 CPU-s for one 20 s clip, against 6 CPU-s for
 a single forward pass that keeps the frames asked for (prod bench,
 25-sep-2026). The frames are byte-identical either way (checked on 217
 samples of NVENC-cut clips), so every downstream decision stays the same.
+
+``read_apart`` is for code that runs inside the API: the video is opened by a
+process of its own, which is this file run as a program.
 """
+import contextlib
+import os
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 
 import cv2
 import numpy as np
 
 import ffmpeg_utils
 import gpu_decode
+from confine import confined
 
 # Past this many frames ahead, one seek is cheaper than decoding forward to
 # the target: OpenCV seeks 16 frames short of it and decodes from the keyframe
@@ -128,3 +137,84 @@ def read_at_path(video_path, cap, indices, max_forward=MAX_FORWARD):
               f"{done}/{len(indices)} read: {detail or 'no message'}), "
               f"reading the rest on the CPU")
         yield from read_at(cap, indices[done:], max_forward)
+
+
+# What ``read_apart``'s process writes: the video's frame count and rate, then
+# index, height and width ahead of each frame's BGR bytes.
+_VIDEO = struct.Struct("<qd")
+_FRAME = struct.Struct("<qii")
+# All it is given of the environment.
+_APART_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "LD_LIBRARY_PATH", "MEDIA_CONFINE")
+
+
+@contextlib.contextmanager
+def read_apart(video_path, n, offset=0.0, max_pixels=None, timeout=600):
+    """``n`` frames spread over a video, opened and decoded by another process.
+
+    Gives ``(total, fps, frames)``: ``frames`` yields ``(index, frame)`` for
+    each ``index = int((i + offset) * total / n)`` that can be read, the frame
+    ``cap.set(CAP_PROP_POS_FRAMES, index); cap.read()`` gives. A video that
+    does not open has ``total`` 0, and one whose picture is past ``max_pixels``
+    (default: the upload limit) gives no frame. The process is started through
+    ``confine.confined`` and stopped after ``timeout`` seconds."""
+    if max_pixels is None:
+        import upload_media
+        max_pixels = upload_media.MAX_PIXELS
+    proc = subprocess.Popen(
+        confined([sys.executable, os.path.abspath(__file__),
+                  os.path.abspath(video_path), str(n), str(offset), str(max_pixels)]),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        env={k: os.environ[k] for k in _APART_ENV if k in os.environ})
+    watchdog = threading.Timer(timeout, proc.kill)
+    watchdog.daemon = True
+    watchdog.start()
+
+    def frames():
+        for _ in range(n):
+            head = proc.stdout.read(_FRAME.size)
+            if len(head) < _FRAME.size:
+                return
+            index, h, w = _FRAME.unpack(head)
+            if h <= 0 or w <= 0 or h * w > max_pixels:
+                return
+            buf = bytearray(h * w * 3)
+            if proc.stdout.readinto(buf) < len(buf):
+                return
+            yield index, np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+
+    try:
+        head = proc.stdout.read(_VIDEO.size)
+        total, fps = _VIDEO.unpack(head) if len(head) == _VIDEO.size else (0, 0.0)
+        yield total, fps, frames()
+    finally:
+        watchdog.cancel()
+        proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
+def _write_frames(video_path, n, offset, max_pixels):
+    """The process of ``read_apart``."""
+    out = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)      # what a library prints is not part of the answer
+    cap = cv2.VideoCapture(video_path)
+    # A file that does not open answers -1 (or 0) to everything.
+    total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+    out.write(_VIDEO.pack(total, max(0.0, cap.get(cv2.CAP_PROP_FPS))))
+    out.flush()
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if total <= 0 or width * height > max_pixels:
+        return
+    for i in range(n):
+        index = int((i + offset) * total / n)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+        ok, frame = cap.read()
+        if ok:
+            out.write(_FRAME.pack(index, *frame.shape[:2]))
+            out.write(frame.tobytes())
+    out.flush()
+
+
+if __name__ == "__main__":
+    _write_frames(sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]))

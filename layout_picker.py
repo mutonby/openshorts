@@ -200,6 +200,17 @@ def sample_frames(video_path, n=None, width=None):
     return out
 
 
+def sample_frames_apart(video_path, n, width):
+    """``sample_frames`` for code inside the API: another process opens the
+    video (``frame_sampler.read_apart``, or the ffmpeg CLI if OpenCV cannot)."""
+    from frame_sampler import read_apart
+
+    with read_apart(video_path, n) as (_total, _fps, frames):
+        out = [_encode_frame(frame, width) for _index, frame in frames]
+    out = out or [_encode_frame(frame, width) for frame in _ffmpeg_frames(video_path, n)]
+    return [jpg for jpg in out if jpg]
+
+
 def sample_frames_across(paths, n=None, width=None):
     """``n`` frames spread evenly over several files taken as one timeline
     (a light-source job's full-quality windows, light_source.py): each file

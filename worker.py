@@ -28,6 +28,7 @@ import requests
 import light_source
 import remote_worker
 import yt_account
+from confine import confined
 
 API = os.environ.get("WORKER_API_URL", "").rstrip("/")
 TOKEN = os.environ.get("WORKER_TOKEN", "").strip()
@@ -484,7 +485,7 @@ def run_job(job_id, claim):
             log(f"{job_id}: rendering ({os.path.getsize(source) >> 20} MB source"
                 f"{', transcript prepared' if prepared else ''}"
                 f"{', scenes prepared' if scenes else ''})")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen(confined(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 env=job_env(info.get("env"), link=link is not None),
                                 cwd=os.getcwd(),
                                 preexec_fn=(lambda: os.nice(NICE)) if NICE else None)

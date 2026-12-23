@@ -51,6 +51,69 @@ def test_video_id(url, vid):
     assert source_cache.video_id(url) == vid
 
 
+@pytest.mark.parametrize("url,canonical", [
+    ("https://www.youtube.com/watch?v=q6fgVVmdpgY", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://m.youtube.com/watch?v=q6fgVVmdpgY&list=PL1&t=9", "https://m.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://music.youtube.com/watch?v=q6fgVVmdpgY", "https://music.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://youtu.be/q6fgVVmdpgY?si=abc", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://www.youtube.com/shorts/q6fgVVmdpgY", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    # Not one cached video: passed on as it came.
+    ("https://www.twitch.tv/videos/123", "https://www.twitch.tv/videos/123"),
+    ("https://cdn.example/a.mp4?v=1", "https://cdn.example/a.mp4?v=1"),
+    ("not a url", "not a url"),
+])
+def test_canonical_url(url, canonical):
+    assert source_cache.canonical_url(url) == canonical
+
+
+@pytest.mark.parametrize("url", [
+    URL,
+    "https://youtu.be/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/shorts/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/watch?a=1;v=AAAAAAAAAAA&v=q6fgVVmdpgY",
+    "https://www.youtube.com/watch?v=q6fgVVmdpgY#/watch?v=AAAAAAAAAAA",
+    "https://www.youtube.com/watch?v=q6fgVVmdpgY&v=AAAAAAAAAAA",
+])
+def test_the_downloader_and_the_cache_name_the_same_video(url):
+    youtube = pytest.importorskip("yt_dlp.extractor.youtube")
+    link = source_cache.canonical_url(url)
+    assert youtube.YoutubeIE.suitable(link)
+    assert youtube.YoutubeIE._match_id(link) == source_cache.video_id(url) == "q6fgVVmdpgY"
+
+
+def test_the_probe_asks_for_the_video_the_cache_names(monkeypatch):
+    metering = pytest.importorskip("cloud.metering")
+    yt_dlp = pytest.importorskip("yt_dlp")
+    import security_utils
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
+    monkeypatch.delenv("STATIC_PROXY_URLS", raising=False)
+    monkeypatch.delenv("PROXY_URL", raising=False)
+    asked = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            asked.append(url)
+            return {"duration": 600, "formats": []}
+
+        @staticmethod
+        def sanitize_info(info, **k):
+            return dict(info)
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    assert metering.probe_url_minutes(
+        "https://www.youtube.com/shorts/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx") == 10.0
+    assert asked == ["https://www.youtube.com/watch?v=q6fgVVmdpgY"]
+
+
 def test_off_without_a_directory(monkeypatch, tmp_path):
     monkeypatch.delenv("SOURCE_CACHE_DIR")
     job, path = _download(tmp_path)

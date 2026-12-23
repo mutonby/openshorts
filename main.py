@@ -1652,6 +1652,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     reason = youtube_non_video_reason(url)
     if reason:
         raise NotASingleVideo(f"This link is {reason}.")
+    # The one video the link names, which is what the cache files it under.
+    import source_cache
+    url = source_cache.canonical_url(url)
 
     print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
     print("📥 Downloading video from YouTube...")

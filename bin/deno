@@ -1,0 +1,5 @@
+#!/bin/sh
+# A JavaScript runtime yt-dlp starts to answer a site's challenge, like
+# bin/ffprobe: see bin/confined.
+. "${0%/*}/media_env.sh"
+exec "${0%/*}/confined" "${DENO_REAL_BIN:-/usr/local/bin/deno}" "$@"

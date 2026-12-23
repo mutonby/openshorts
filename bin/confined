@@ -1,0 +1,41 @@
+#!/bin/sh
+# confined PROGRAM ARGS...: start a program that opens users' media without
+# what only the server needs (the image puts bin/ first on PATH; ffmpeg and
+# ffprobe there come through here, and Python uses confine.confined()).
+#
+# * The server's credentials are not in its environment: the names of
+#   app.CHILD_ENV_DENYLIST (tests/test_confined.py keeps the two lists equal).
+# * It cannot look into the processes of the API, which run as the same user:
+#   a Landlock domain cuts off the memory and environment of every process
+#   outside it. It restricts no file operation, nor the GPU or the network.
+#
+# Same pid all along (exec), so signals and niceness reach the program. Where
+# setpriv or the kernel has no Landlock, or with MEDIA_CONFINE=0, only the
+# environment is trimmed.
+unset DATABASE_URL POSTGRES_PASSWORD JWT_SECRET \
+    STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET \
+    SMTP_USER SMTP_PASSWORD \
+    TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID \
+    GOOGLE_CLIENT_SECRET \
+    AGENTLEDGER_API_KEY \
+    MANAGED_UPLOAD_POST_API_KEY MANAGED_GEMINI_API_KEY UPLOAD_POST_API_KEY \
+    R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY \
+    AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    OPENPANEL_CLIENT_SECRET ELEVENLABS_API_KEY \
+    REMOTE_WORKER_TOKEN \
+    SUPPORT_OPS_READ_KEY SUPPORT_OPS_WRITE_KEY \
+    REVIEW_LOGIN_PASSWORD \
+    LOG_ARCHIVE_ACCESS_KEY_ID LOG_ARCHIVE_SECRET_ACCESS_KEY \
+    R2_PRIVATE_SECRET \
+    TWITCH_EVENTSUB_SECRET
+
+# A job's ffmpeg gets a domain of its own inside the job's: it cannot look into
+# the job either (it holds the keys the job works with).
+case ${MEDIA_CONFINE:-1} in 0) exec "$@" ;; esac
+# Every domain refuses links and moves between directories unless a rule allows
+# them ("refer"): allowed everywhere, so files work as they do outside.
+domain="--no-new-privs --landlock-access fs:refer --landlock-rule path-beneath:refer:/"
+if setpriv $domain -- true 2>/dev/null; then
+    exec setpriv $domain -- "$@"
+fi
+exec "$@"

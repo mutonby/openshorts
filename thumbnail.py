@@ -48,9 +48,9 @@ def _parse_json(text):
 def _frame_parts(video_path, n=TITLE_FRAMES, width=TITLE_FRAME_WIDTH):
     """Evenly spaced frames as Gemini image parts (empty list on any failure)."""
     try:
-        from layout_picker import sample_frames
+        from layout_picker import sample_frames_apart
         return [types.Part.from_bytes(data=b, mime_type="image/jpeg")
-                for b in sample_frames(video_path, n=n, width=width)]
+                for b in sample_frames_apart(video_path, n, width)]
     except Exception as e:
         print(f"⚠️ [Thumbnail] Could not sample frames: {e}")
         return []
@@ -268,32 +268,18 @@ def extract_face_frames(video_path, session_id, n=5, samples=40):
     thumbnails dir. Returns [{"url", "path", "time", "face": [x, y, w, h]}].
     """
     import cv2
+    from frame_sampler import read_apart
     from main import detect_face_candidates
 
     out_dir = os.path.join("output", "thumbnails", session_id, "frames")
     os.makedirs(out_dir, exist_ok=True)
 
-    import upload_media
-
-    cap = cv2.VideoCapture(video_path)
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     scored = []
-    try:
-        if total <= 0:
-            return []
-        # This runs inside the API process: never decode a picture past the
-        # upload limit (app.thumbnail_frames checks the file before as well).
-        if width * height > upload_media.MAX_PIXELS:
-            return []
-        for i in range(samples):
-            idx = int((i + 0.5) * total / samples)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = cap.read()
-            if not ok:
-                continue
+    # This runs inside the API process, which never opens a user's video
+    # itself: it gets the pictures, already decoded.
+    with read_apart(video_path, samples, offset=0.5) as (total, fps, frames):
+        fps = fps or 25.0
+        for idx, frame in frames:
             faces = detect_face_candidates(frame)
             if not faces:
                 continue
@@ -302,8 +288,6 @@ def extract_face_frames(video_path, session_id, n=5, samples=40):
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             scored.append(rank_frame(idx, idx / fps, frame, [x, y, w, h], (fw, fh),
                                      cv2.Laplacian(gray, cv2.CV_64F).var()))
-    finally:
-        cap.release()
 
     picked = pick_spread(scored, n, total)
 

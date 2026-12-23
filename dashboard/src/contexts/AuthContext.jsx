@@ -32,6 +32,14 @@ const readGoogleLogin = () => {
   return null;
 };
 
+// A sign-in link for another account than the one signed in here switches this
+// browser to it: say whose account it is and let the person decide.
+const mayReplaceSession = (current, next) => {
+  if (!current?.email || !next?.email || current.email.toLowerCase() === next.email.toLowerCase()) return true;
+  return window.confirm(
+    `This link signs you in as ${next.email}. You are signed in as ${current.email}. Switch to ${next.email}?`);
+};
+
 const AuthContext = createContext(null);
 // eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => useContext(AuthContext);
@@ -97,11 +105,16 @@ export function AuthProvider({ children }) {
       } else if (kind === 'verify') {
         const ml = params.get('ml');
         if (ml) {
-          const data = await apiJson('/api/auth/magic-link/verify', {
+          const current = await refreshMe();   // null when nobody is signed in here
+          const verify = (body) => apiJson('/api/auth/magic-link/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token: ml }),
+            body: JSON.stringify({ token: ml, ...body }),
           });
+          let data = await verify({ signed_in_as: current?.user?.email });
+          if (!mayReplaceSession(current?.user, data.user)) return true;   // stays as it was
+          // A link for another account comes back unused, to ask first.
+          if (!data.token) data = await verify();
           if (data.token) setToken(data.token);
         }
       }

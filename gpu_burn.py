@@ -28,6 +28,7 @@ import tempfile
 import time
 
 import gpu_render
+from confine import confined
 from ffmpeg_utils import QUALITY
 
 ENABLED = os.environ.get("GPU_BURN", "1").strip() != "0"
@@ -174,7 +175,7 @@ def burn(video_path, outputs, hook=None, ass_vf=None, mark=None, video_size=None
             timeout = max(MIN_TIMEOUT, TIMEOUT_PER_SECOND * duration)
             with gpu_render.nvenc_slot():
                 started = time.time()
-                result = subprocess.run([gpu_render.BIN, "burn", spec_path],
+                result = subprocess.run(confined([gpu_render.BIN, "burn", spec_path]),
                                         capture_output=True, text=True, timeout=timeout)
         m = re.search(r"osrender: (\d+) frames", result.stderr or "")
         written = int(m.group(1)) if m else 0

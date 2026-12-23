@@ -280,6 +280,8 @@ class MagicLinkRequest(BaseModel):
 
 class MagicVerifyRequest(BaseModel):
     token: str
+    # The account signed in where the link was opened, when there is one.
+    signed_in_as: Optional[str] = None
 
 
 @router.post("/api/auth/magic-link")
@@ -443,8 +445,12 @@ async def verify_magic_link(payload: MagicVerifyRequest, request: Request = None
             )).scalar_one_or_none()
             if row is None or row.used_at is not None or row.expires_at < _now():
                 raise HTTPException(status_code=400, detail="This sign-in link is invalid or expired.")
-            row.used_at = _now()
             email = row.email.lower()
+            if payload.signed_in_as and payload.signed_in_as.lower() != email:
+                # The dashboard asks before it switches accounts, and calls
+                # again without this field: until then the link stays unused.
+                return {"token": None, "user": {"email": email}}
+            row.used_at = _now()
 
             await lock_signup_email(session, email)
             user = (await session.execute(

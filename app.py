@@ -39,6 +39,7 @@ import light_source
 import media_auth
 import remote_worker
 import source_cache
+from confine import confined
 import upload_media
 import yt_account
 import api_role as _api_role
@@ -4088,7 +4089,7 @@ def _archive_source_bg(job_id, job):
     async def _run():
         try:
             await _source_archive.archive_source(
-                owner, job_id, path, duration_probe=_source_duration_seconds)
+                owner, job_id, path, duration_probe=upload_media.picture_seconds)
         except Exception as e:
             print(f"⚠️  Source archive error for {job_id}: {e}")
 
@@ -4916,6 +4917,11 @@ app.include_router(_mcp_server.router)
 import free_tools as _free_tools
 app.include_router(_free_tools.router)
 
+# How much of a request's body is read (inside CORS, so the browser sees the
+# 413 for what it is).
+import body_limit
+app.add_middleware(body_limit.BodyLimit, upload_bytes=MAX_FILE_SIZE_MB * 1024 * 1024)
+
 # Enable CORS for frontend. Cloud mode locks this down to the configured origins;
 # self-host keeps the permissive wildcard it has always used.
 app.add_middleware(
@@ -5685,6 +5691,7 @@ async def _run_main(job_id, cmd, env, tick=None):
     nice = _job_nice()
     launch = (["nice", "-n", str(nice), *cmd]
               if nice and shutil.which("nice") else list(cmd))
+    launch = confined(launch)
     process = await asyncio.to_thread(
         subprocess.Popen,
         launch,
@@ -5692,7 +5699,7 @@ async def _run_main(job_id, cmd, env, tick=None):
         stderr=subprocess.STDOUT, # Merge stderr to stdout
         env=env,
         cwd=os.getcwd(),
-        preexec_fn=(_lower_priority if nice and launch[0] != "nice" else None),
+        preexec_fn=(_lower_priority if nice and "nice" not in launch[:2] else None),
     )
     # We need to capture logs in a thread because Popen isn't async
     t_log = threading.Thread(target=enqueue_output, args=(process.stdout, job_id))
@@ -6407,7 +6414,7 @@ async def _probe_youtube_quality(url: str) -> dict:
     def _run():
         try:
             proc = subprocess.run(
-                [sys.executable, QUALITY_PROBE_SCRIPT, "--url", url],
+                confined([sys.executable, QUALITY_PROBE_SCRIPT, "--url", url]),
                 capture_output=True, timeout=75, env=child_env(),
             )
             return json.loads(proc.stdout.decode(errors="replace").strip() or "{}")
@@ -8370,26 +8377,6 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
 # Cost is about 7 KB of JSON per minute of speech, fetched once per editor open.
 
 
-def _source_duration_seconds(path):
-    """Probe a video's duration; None when it can't be read."""
-    cap = None
-    try:
-        import cv2
-        cap = cv2.VideoCapture(path)
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        # OpenCV reports -1/-1 for files it can't read — a naive truthiness
-        # check would turn that into a phantom 1.0s duration.
-        if fps > 0 and frames > 0:
-            return round(frames / fps, 3)
-    except Exception:
-        pass
-    finally:
-        if cap is not None:
-            cap.release()
-    return None
-
-
 def _clip_recipe_parts(clip):
     """(segments, canonical_range) for a clip — synthesized from the flat
     start/end for clips that were never recut."""
@@ -8429,7 +8416,8 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
     words = recut.transcript_words(transcript)
 
     source_path = _locate_source(job_id)
-    source_duration = _source_duration_seconds(source_path) if source_path else None
+    source_duration = (await asyncio.to_thread(upload_media.picture_seconds, source_path)
+                       if source_path else None)
     # Not on the server but archived in R2: still available, played from
     # there by /api/source and fetched back by the endpoints that cut from it.
     archived = None if source_path else await _archived_source(job_id)
@@ -8561,7 +8549,8 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
 
     _, canonical_range = _clip_recipe_parts(clip)
     source_path = _locate_source(req.job_id)
-    source_duration = _source_duration_seconds(source_path) if source_path else None
+    source_duration = (await asyncio.to_thread(upload_media.picture_seconds, source_path)
+                       if source_path else None)
     # Archived in R2 (paid plan) counts as available, but is only downloaded
     # below once the edit really needs it: a trim inside the range stays on
     # the fast path and never pulls the source back.
@@ -11508,8 +11497,8 @@ async def thumbnail_frames(session_id: str, request: Request):
         if "frames" not in session:
             loop = asyncio.get_event_loop()
             try:
-                # OpenCV decodes in this process: a linked video's picture
-                # size passes the upload limits first (uploads already did).
+                # A linked video passes the upload limits first (uploads
+                # already did).
                 await asyncio.to_thread(upload_media.inspect, video_path)
                 frames = await loop.run_in_executor(None, extract_face_frames, video_path, session_id)
             except Exception as e:
@@ -11751,6 +11740,12 @@ async def saasshorts_analyze(
         raise HTTPException(status_code=400,
                             detail=f"num_scripts must be between 1 and {max_scripts}.")
     _check_text_length(req.description, _cloud_cfg().SAAS_DESCRIPTION_MAX_CHARS, "description")
+    _check_text_length(req.url, _cloud_cfg().SAAS_URL_MAX_CHARS, "url")
+    for field in ("style", "language", "actor_gender"):
+        _check_text_length(getattr(req, field), _cloud_cfg().SAAS_CHOICE_MAX_CHARS, field)
+    if BILLING_ENABLED:
+        # Its own hourly budget (EDITOR_ACTIONS_PER_HOUR, cloud.config).
+        _check_editor_rate(await _owner_id(request), bucket="saasshorts")
 
     # Meter the managed Gemini research/analysis (no-op for self-host).
     saas_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
@@ -11804,6 +11799,10 @@ class SaaSActorRequest(BaseModel):
     product_description: Optional[str] = None
 
 
+# An actor's picture, uploaded or read from a link. It is held in memory whole.
+ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
 @app.post("/api/saasshorts/actor-upload")
 async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)):
     """Upload a custom actor image (stored locally only, not S3)."""
@@ -11816,7 +11815,6 @@ async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)
     try:
         # Bounded read: an actor image has no business being large. Cap it so an
         # anonymous caller can't stream a multi-GB body into RAM (OOM DoS).
-        ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
         content = await file.read(ACTOR_IMAGE_MAX_BYTES + 1)
         if len(content) > ACTOR_IMAGE_MAX_BYTES:
             raise HTTPException(status_code=413, detail="Image too large (max 25 MB)")
@@ -12391,11 +12389,12 @@ async def saasshorts_generate(
                 import ssrf_guard
                 safe_actor_url = assert_public_url(req.selected_actor_url)
                 with ssrf_guard.guarded(), httpx.Client(timeout=30.0) as client:
-                    resp = client.get(safe_actor_url)
-                if resp.status_code != 200:
+                    resp, image, whole = ssrf_guard.fetch_capped(
+                        client, safe_actor_url, ACTOR_IMAGE_MAX_BYTES)
+                if resp.status_code != 200 or not whole:
                     return None
                 with open(actor_local, "wb") as f:
-                    f.write(resp.content)
+                    f.write(image)
                 return actor_local
 
             try:
