@@ -20,6 +20,10 @@
 # which are paced by the Python writing the frames. After NVENC_SLOT_WAIT
 # seconds (600) without a slot it runs anyway, so the cap can delay an encode,
 # never stall it. Unset, 0, no flock or no lock dir: no cap.
+#
+# It then starts through bin/confined, without the server's credentials.
+bin_dir=${0%/*}
+. "$bin_dir/media_env.sh"
 REAL_FFMPEG=${FFMPEG_REAL_BIN:-/usr/bin/ffmpeg}
 
 slots=${NVENC_SLOTS:-0}
@@ -71,7 +75,7 @@ fi
 
 n=${FFMPEG_THREADS:-0}
 case $n in
-    ''|0|*[!0-9]*) exec "$REAL_FFMPEG" "$@" ;;
+    ''|0|*[!0-9]*) exec "$bin_dir/confined" "$REAL_FFMPEG" "$@" ;;
 esac
 
 has_ft=0
@@ -103,4 +107,4 @@ while [ "$i" -lt "$count" ]; do
 done
 [ "$has_fct" = 1 ] || set -- -filter_complex_threads "$n" "$@"
 [ "$has_ft" = 1 ] || set -- -filter_threads "$n" "$@"
-exec "$REAL_FFMPEG" "$@"
+exec "$bin_dir/confined" "$REAL_FFMPEG" "$@"

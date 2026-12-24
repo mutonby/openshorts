@@ -17,8 +17,9 @@ Why yt-dlp and the static proxies. YouTube answers every anonymous request
 from a datacenter IP with "Sign in to confirm you're not a bot" (measured from
 the prod container on 23-sep-2026: direct = bot check in 0.8 s; the static ISP
 pool = full caption list in 1.1 s). So the transcript goes out through the same
-flat-rate ``STATIC_PROXY_URLS`` the download uses, anonymous first and with the
-account cookies only as the second attempt on a route. It **never** uses the
+flat-rate ``STATIC_PROXY_URLS`` the download uses, anonymous first and with one
+of the accounts (``yt_account.Session``: in turn, paced, from its own exit)
+only as the second attempt on a route. It **never** uses the
 per-GB ``PROXY_URL``: a free tool must not be able to run up a bandwidth bill.
 With no statics configured (self-host) it goes direct.
 
@@ -30,12 +31,12 @@ popular video is fetched once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import os
 import random
 import re
-import tempfile
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
@@ -44,6 +45,8 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
+
+import yt_account
 
 router = APIRouter()
 
@@ -311,13 +314,15 @@ def _cache_put(key, value):
             _TRANSCRIPT_CACHE.popitem(last=False)
 
 
-def transcript_routes():
-    """Proxies to try, in order. Statics only (rotated); direct when there are
-    none. Never the per-GB PROXY_URL."""
+def transcript_routes(account=None):
+    """Proxies to try, in order. Statics only (rotated, or from the exit of the
+    YouTube account that goes along); direct when there are none. Never the
+    per-GB PROXY_URL."""
     statics = [p.strip() for p in os.environ.get("STATIC_PROXY_URLS", "").split(",")
                if p.strip()]
     if statics:
-        k = random.randrange(len(statics))
+        k = (random.randrange(len(statics)) if account is None
+             else yt_account.home_exit(account, len(statics)))
         statics = statics[k:] + statics[:k]
         routes = statics[:3]
         if os.environ.get("DIRECT_FIRST", "").strip() == "1":
@@ -333,24 +338,34 @@ class _QuietLogger:
     def error(self, msg): pass
 
 
+class _LimitWatch(_QuietLogger):
+    """Whether YouTube said "rate-limited" in one attempt. With
+    ``ignore_no_formats_error`` yt-dlp says so in a warning and answers with an
+    empty video instead of raising."""
+    limited = False
+
+    def warning(self, msg):
+        self.limited = self.limited or yt_account.is_rate_limit(msg)
+
+
 def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
     """Blocking: resolve the caption track and download it. Raises
     TranscriptError with a user-facing message."""
     import yt_dlp
 
     url = f"https://www.youtube.com/watch?v={video_id}"
-    cookies_env = os.environ.get("YOUTUBE_COOKIES")
-    ck_path = None
     errors = []
+    deadline = time.monotonic() + TRANSCRIPT_TIMEOUT
+    # One of the configured accounts, paced and set aside like in a download.
+    session = yt_account.Session()
     try:
-        if cookies_env:
-            fd, ck_path = tempfile.mkstemp(prefix="tool_ck_", suffix=".txt")
-            with os.fdopen(fd, "w") as f:
-                f.write(cookies_env)
-        for proxy in transcript_routes():
-            for use_cookies in ([False, True] if ck_path else [False]):
+        for proxy in transcript_routes(session.account if session.path else None):
+            for use_cookies in ([False, True] if session.path else [False]):
+                if use_cookies and (session.spent or time.monotonic() > deadline):
+                    continue    # the account is limited, or nobody waits any more
+                said = _LimitWatch()
                 opts = {"skip_download": True, "quiet": True, "no_warnings": True,
-                        "noplaylist": True, "logger": _QuietLogger(),
+                        "noplaylist": True, "logger": said,
                         "socket_timeout": 15,
                         # Captions only: without this a video whose formats are
                         # SABR-only fails with "Requested format is not available"
@@ -360,11 +375,14 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                 if proxy:
                     opts["proxy"] = proxy
                 if use_cookies:
-                    opts["cookiefile"] = ck_path
+                    opts["cookiefile"] = session.path
                 try:
-                    with yt_dlp.YoutubeDL(opts) as ydl:
+                    with (session.request() if use_cookies else contextlib.nullcontext()), \
+                            yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(url, download=False)
                         kind, key, languages = choose_track(info, lang)
+                        if use_cookies and not said.limited and (kind or info.get("formats")):
+                            session.ok()        # it got something out of YouTube
                         meta = {
                             "video_id": video_id,
                             "title": info.get("title") or "",
@@ -372,7 +390,7 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                             "duration": info.get("duration") or 0,
                             "languages": languages,
                         }
-                        if not kind and is_degraded(info):
+                        if not kind and (said.limited or is_degraded(info)):
                             # A degraded answer: anonymous requests from two
                             # of the three statics got the watch page without
                             # its player response (title, but no duration, no
@@ -407,21 +425,26 @@ def fetch_transcript(video_id: str, lang: Optional[str] = None) -> dict:
                 except Exception as e:  # noqa: BLE001 — classified below
                     msg = str(e)
                     errors.append(msg[:300])
-                    if _UNAVAILABLE.search(msg) and not re.search(r"not a bot", msg, re.I):
+                    said.warning(msg)
+                    if (_UNAVAILABLE.search(msg) and not said.limited
+                            and not re.search(r"not a bot", msg, re.I)):
                         raise TranscriptError(
                             "unavailable",
                             "YouTube says this video is private, removed, age-restricted or not "
                             "available, so its captions cannot be read.", 422)
+                finally:
+                    # Out here yt-dlp has closed and written its cookies back:
+                    # the file may be handed to another account.
+                    if use_cookies and session.signed_out():
+                        session.move_on()
+                    elif use_cookies and said.limited:
+                        session.limited()
         raise TranscriptError(
             "youtube_blocked",
             "YouTube is not answering our servers right now. Try again in a minute, or open "
             "the video on YouTube and use \"Show transcript\" under the description.", 503)
     finally:
-        if ck_path:
-            try:
-                os.remove(ck_path)
-            except OSError:
-                pass
+        session.close()
 
 
 def _fetch_with_slot(video_id, lang):

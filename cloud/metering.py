@@ -433,6 +433,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
     strategy would just flood the API log, hence the quiet logger. The reason
     still reaches the caller through ``last_err``.
     """
+    import source_cache
     import yt_dlp
 
     class _QuietLogger:
@@ -490,7 +491,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                 # the previous request (yt_account), like the download.
                 with (session.request() if authed else contextlib.nullcontext()):
                     with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
+                        info = ydl.extract_info(source_cache.canonical_url(url), download=False)
                 if authed:
                     session.signed_out()    # sets a signed-out account aside
                     session.ok()

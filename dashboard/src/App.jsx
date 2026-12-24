@@ -17,6 +17,7 @@ import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
 import BillingNotice from './components/BillingNotice';
+import SignedInNotice from './components/SignedInNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import StarBanner from './components/StarBanner';
@@ -1756,6 +1757,9 @@ function App() {
             )}
           </div>
         </header>
+
+        {/* Signed in by a link this browser did not ask for: whose account it is. */}
+        {billingEnabled && isSignedIn && <SignedInNotice />}
 
         {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
         {billingEnabled && isSignedIn && <BillingNotice />}

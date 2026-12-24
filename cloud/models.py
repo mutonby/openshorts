@@ -174,6 +174,21 @@ class SignupAttribution(Base):
     )
 
 
+class AffiliateReferral(Base):
+    """The affiliate whose link an account signed up through (cloud/affiliates.py).
+
+    One row per account at most, written minutes after the sign-up and never
+    changed. ``click_id`` is the affiliate portal's id for the click.
+    """
+    __tablename__ = "affiliate_referrals"
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),
+                     primary_key=True)
+    code = Column(String(64), nullable=False, index=True)
+    click_id = Column(String(26), nullable=True)
+    clicked_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class ApiKey(Base):
     """A user-issued ``osk_...`` token for programmatic access (MCP, scripts, CI).
 

@@ -1155,6 +1155,33 @@ export default function Landing({ onLaunchApp }) {
         </div>
       </section>
 
+      {/* Affiliates. The figures are AFFILIATES in seo/data.js. */}
+      <section id="affiliates" className="py-20 px-6 border-t border-rule">
+        <div className="max-w-5xl mx-auto grid md:grid-cols-2 gap-10 md:gap-16 items-center">
+          <div>
+            <div className="eyebrow mb-3">Affiliate program</div>
+            <h2 className="font-display text-4xl md:text-5xl lowercase text-ink tracking-tight mb-5">earn 30% for as long as they stay.</h2>
+            <p className="text-muted leading-relaxed mb-8">Share your link. When someone subscribes through it, you get 30% of every subscription payment they make, every month, with no end date.</p>
+            <a href="/affiliates" className="btn-primary whitespace-nowrap">
+              become an affiliate
+              <ArrowRight size={16} />
+            </a>
+          </div>
+          <dl className="card divide-y divide-rule">
+            {[
+              ['30%', 'of every subscription payment, for life'],
+              ['60 days', 'to subscribe after they click your link'],
+              ['$20', 'minimum to get paid'],
+            ].map(([figure, label]) => (
+              <div key={figure} className="flex items-baseline gap-5 px-6 py-5">
+                <dt className="font-display text-3xl text-brass w-24 shrink-0">{figure}</dt>
+                <dd className="text-sm text-ink2">{label}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </section>
+
       {/* CTA Section — final statement */}
       <section className="py-24 px-6 border-t border-rule">
         <div className="max-w-3xl mx-auto text-center">
@@ -1231,6 +1258,7 @@ export default function Landing({ onLaunchApp }) {
             <a href="/use-cases/sermons" className="hover:text-ink transition-colors">sermon clip maker</a>
             <a href="/how-to/clip-a-youtube-video" className="hover:text-ink transition-colors">how to clip a youtube video</a>
             <a href="/pricing" className="hover:text-ink transition-colors">pricing</a>
+            <a href="/affiliates" className="hover:text-ink transition-colors">affiliate program</a>
             <a href="/self-hosted-ai-clip-maker#open-source-video-clipper" className="hover:text-ink transition-colors">open source video clipper</a>
             <a href="/self-hosted-ai-clip-maker" className="hover:text-ink transition-colors">self-hosted ai clip maker</a>
             <a href="/podcast-to-shorts" className="hover:text-ink transition-colors">podcast clips</a>
@@ -1260,6 +1288,7 @@ export default function Landing({ onLaunchApp }) {
               <a href="https://github.com/mutonby/openshorts" target="_blank" rel="noopener noreferrer" className="hover:text-ink transition-colors">GitHub</a>
               <a href="#features" className="hover:text-ink transition-colors">Features</a>
               <a href="#faq" className="hover:text-ink transition-colors">FAQ</a>
+              <a href="/affiliates" className="hover:text-ink transition-colors">Affiliates</a>
               <a href="/terms" className="hover:text-ink transition-colors whitespace-nowrap">Terms</a>
               <a href="/privacy" className="hover:text-ink transition-colors whitespace-nowrap">Privacy</a>
               <a href="/legal-notice" className="hover:text-ink transition-colors whitespace-nowrap">Legal Notice</a>

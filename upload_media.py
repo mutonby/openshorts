@@ -20,6 +20,10 @@ three things went through unchecked:
 * **How big its pictures are.** A few MB of 16000x16000 frames cost gigabytes
   in every decoder that touches them. Decoding stops at ``MAX_PIXELS``
   (ffmpeg's ``-max_pixels``) and such a stream is refused.
+* **Which decoder reads it.** Phones, cameras, screen recorders and editors
+  export a couple of dozen codecs; the decoders for the hundreds of others are
+  code nobody here needs to run. A stream outside ``VIDEO_CODECS`` /
+  ``AUDIO_CODECS`` is refused (``check_codecs``, also for a file from a link).
 
 Only the first video stream (cover art aside) and the first audio stream are
 kept: nothing downstream reads the others.
@@ -46,6 +50,17 @@ SINGLE_FILE_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,fl
 ALLOWED_EXTENSIONS = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".mts",
                       ".m2ts", ".mpg", ".mpeg", ".flv", ".wmv", ".asf", ".3gp", ".3g2",
                       ".mxf", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga", ".flac")
+
+# What cameras, phones, recorders and editors write into those containers.
+VIDEO_CODECS = frozenset(
+    "h264 hevc vvc av1 vp8 vp9 vp6 vp6f vp6a theora mpeg1video mpeg2video mpeg4 "
+    "msmpeg4v1 msmpeg4v2 msmpeg4v3 h261 h263 h263p flv1 wmv1 wmv2 wmv3 vc1 "
+    "mjpeg prores dnxhd dvvideo rawvideo v210 png qtrle cinepak jpeg2000".split())
+COVER_CODECS = VIDEO_CODECS | {"gif", "bmp", "webp"}
+AUDIO_CODECS = frozenset(
+    "aac aac_latm mp1 mp2 mp3 opus vorbis flac alac ac3 eac3 dts truehd mlp "
+    "wmav1 wmav2 wmapro wmalossless amr_nb amr_wb speex nellymoser gsm gsm_ms "
+    "adpcm_ms adpcm_ima_wav adpcm_ima_qt adpcm_swf adpcm_yamaha".split())
 
 # 4096x2304 (above UHD and DCI 4K). The clips come out at 1080p at most.
 MAX_PIXELS = _env_int("UPLOAD_MAX_PIXELS", 4096 * 2304)
@@ -87,16 +102,38 @@ def stored_name(name, default_ext=".mp4"):
     return (stem if ext else name or "upload") + default_ext
 
 
+def check_codecs(streams):
+    """Raise Refused unless every video stream and the first audio stream of
+    ffprobe's ``streams`` (``codec_type``, ``codec_name``, ``attached_pic``)
+    are of a codec this service reads. An audio track ffprobe has no name for
+    has no decoder either: it passes, as nothing will decode it."""
+    audio_seen = False
+    for s in streams:
+        kind, name = s.get("codec_type"), str(s.get("codec_name") or "")
+        if kind == "video":
+            cover = (s.get("disposition") or {}).get("attached_pic")
+            if name not in (COVER_CODECS if cover else VIDEO_CODECS):
+                raise Refused("This video's codec is not supported: export it as an H.264 "
+                              "MP4 and upload it again.", status=415)
+        elif kind == "audio" and not audio_seen:
+            audio_seen = True
+            if name not in AUDIO_CODECS and name not in ("", "unknown", "none") \
+                    and not name.startswith("pcm_"):
+                raise Refused("This video's audio codec is not supported: export it with AAC "
+                              "audio and upload it again.", status=415)
+
+
 def inspect(path):
     """The streams of ``path`` as ffprobe reads them with the upload limits.
 
     Raises Refused for a file that is not a single-file container, has no
-    audio or video, carries too many streams, or a picture past MAX_PIXELS /
-    MAX_SIDE. Returns ``{"format", "video": [(w, h)], "audio": n}``.
+    audio or video, carries too many streams, a codec ``check_codecs`` does not
+    take, or a picture past MAX_PIXELS / MAX_SIDE. Returns ``{"format", "video": [(w, h)], "audio": n}``.
     """
     cmd = ["ffprobe", "-v", "error", *_input_args(path)[:-2],
            "-show_entries",
-           "format=format_name:stream=index,codec_type,width,height:stream_disposition=attached_pic",
+           "format=format_name:stream=index,codec_type,codec_name,width,height"
+           ":stream_disposition=attached_pic",
            "-of", "json", "file:" + os.path.abspath(path)]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=PROBE_TIMEOUT)
@@ -111,6 +148,7 @@ def inspect(path):
     streams = info.get("streams") or []
     if len(streams) > MAX_STREAMS:
         raise Refused("The upload has too many streams.")
+    check_codecs(streams)
     video, audio = [], 0
     for s in streams:
         kind = s.get("codec_type")
@@ -177,6 +215,28 @@ def header_seconds(path, formats=True):
         return max(0.0, float(out.stdout.decode().strip() or 0))
     except ValueError:
         return 0.0
+
+
+def picture_seconds(path):
+    """How long the picture of ``path`` runs by its header: frames over rate,
+    or the container's length where the frames are not counted (mkv). None
+    when it can't be read."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", *_input_args(path)[:-2], "-select_streams", "V:0",
+             "-show_entries", "stream=nb_frames,avg_frame_rate:format=duration",
+             "-of", "json", "file:" + os.path.abspath(path)],
+            check=True, capture_output=True, timeout=PROBE_TIMEOUT).stdout
+        info = json.loads(out)
+        stream = info["streams"][0]
+        num, den = (int(v) for v in stream["avg_frame_rate"].split("/"))
+        if str(stream.get("nb_frames") or "").isdigit() and num > 0 and den > 0:
+            seconds = int(stream["nb_frames"]) * den / num
+        else:
+            seconds = float(info["format"]["duration"])
+        return round(seconds, 3) if seconds > 0 else None
+    except Exception:
+        return None
 
 
 def media_seconds(path, formats=True):

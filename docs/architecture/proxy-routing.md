@@ -10,6 +10,11 @@ step before any per-GB attempt: the fallback clients through a static
 
 ## yt-dlp clients
 
+yt-dlp, its JS solver and the PO token plugin are installed at the exact
+versions and sums of `requirements-ytdlp.lock`, and the token provider at the
+commit of `BGUTIL_COMMIT` (Dockerfile). Nothing moves on a rebuild: when YouTube
+breaks the installed build, raise the version there.
+
 **The client list is explicit and shared** (`yt_clients.py`: `default,mweb` +
 the bgutil PO token provider). With account cookies yt-dlp's own defaults are
 `tv_downgraded` + `web`, and on a share of videos both come back UNPLAYABLE /
@@ -82,9 +87,10 @@ the in-memory monthly counter or the rotating container log, is what answers
 
 The watcher probes the static pool against a real YouTube watch page (playable
 markers), not a generic connectivity endpoint: YouTube can refuse the static IPs
-while other hosts keep answering. When `YOUTUBE_COOKIES` is set it also checks
-the ytcfg `LOGGED_IN` marker and alerts on the first probe that says the session
-is gone (`cloud/alerts.py`).
+while other hosts keep answering. With cookies configured it probes with an
+account that is signed in and checks the ytcfg `LOGGED_IN` marker, moving to the
+next account when that session is gone; it alerts only when no account is left
+signed in (`cloud/alerts.py`).
 
 ## Static proxies' fair-usage cap (`cloud/static_proxy_budget.py`)
 
@@ -171,9 +177,7 @@ outright.
   before it counts the answer against `YT_ACCOUNT_ANSWERS_PER_VIDEO`. An
   account with `YT_ACCOUNT_REST_STRIKES` (3) such answers in a row rests
   `YT_ACCOUNT_REST_SECONDS` (900) while the others carry the load; with every
-  account resting, the one closest to waking is used, never none. The session
-  watcher (`cloud/alerts.py`) probes the first account; the others are
-  reported from what the jobs saw (below).
+  account resting, the one closest to waking is used, never none.
 - **An account YouTube signed out.** When Google rotates a session, yt-dlp
   only warns ("cookies are no longer valid") and every request with those
   cookies goes out anonymous: the statics answer "Sign in to confirm you're
@@ -184,9 +188,10 @@ outright.
   every process until its cookies change (`.yt-account-signed-out-N` holds a
   fingerprint of the cookies it was judged on, so a redeploy with a fresh
   export brings it back), and `Session.move_on()` gives the video to an
-  account it has not tried. The probe and the download both do it. The
-  watcher alerts once per account ("YouTube account N signed out"); with
-  every account signed out, downloads run without cookies.
+  account it has not tried. The probe and the download both do it. While
+  another account works the watcher only logs it, no alert; with every
+  account signed out, downloads run without cookies and it pages at once,
+  then every 2 h.
 - **Age-restricted videos.** YouTube opens them only to an age-verified
   account ("Sorry, this content is age-restricted ... provide more info so we
   can be sure you're an adult"; anonymous: "Sign in to confirm your age").
@@ -300,7 +305,8 @@ empty; Cloud points it at `output/.source_cache`) a video is asked for once:
 
 - **Keyed by the YouTube id** (`source_cache.video_id`: watch, youtu.be,
   shorts, live, embed; never `/clip/`, never another host). The rest of the
-  URL (`t=`, `si=`, `list=`) does not matter.
+  URL (`t=`, `si=`, `list=`) does not matter: the probe and the download give
+  yt-dlp the plain watch link of that id (`source_cache.canonical_url`).
 - **The source.** `main.download_youtube_video` takes a fresh entry before
   any network call: hard-linked into the job dir (one inode, a copy only
   across filesystems), and the job prints `PROXY_ROUTE` with winner `cache`,

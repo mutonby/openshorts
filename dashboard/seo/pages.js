@@ -23,6 +23,7 @@ import { clipToolPages } from './clip-tools.js'
 import { hubPages } from './hub-pages.js'
 import { productPages } from './product-pages.js'
 import { pricingPage } from './pricing-page.js'
+import { affiliatesPage } from './affiliates-page.js'
 import { blogPages } from './blog-pages.js'
 
 const li = (items) => `<ul>${items.map((i) => `<li>${i}</li>`).join('')}</ul>`
@@ -3288,6 +3289,7 @@ export function buildPages() {
     n8nTemplate(),
     opusVsVizard(),
     pricingPage(),
+    affiliatesPage(),
   ].map((p) => ({
     ...p,
     related: p.related || RELATED[p.path],

@@ -128,6 +128,33 @@ Speed at equal quality:
   Uncapped, each one sized its pools to the whole machine, so a few jobs kept
   more runnable threads than cores. Decoding and filtering are deterministic:
   the clips are byte-identical. Unset or 0 = uncapped.
+- **Media programs run apart from the API** (`bin/confined`): job processes,
+  the pro render, `osrender` and every ffmpeg, ffprobe, deno and node of the
+  image (yt-dlp starts the last two) start through it, without the server's
+  credentials in their environment and in a Landlock domain of their own, from
+  which the memory and environment of the API's processes cannot be read. The
+  domain restricts nothing they use (files, GPU, network). `MEDIA_CONFINE=0`, or a kernel or `setpriv` without
+  Landlock, leaves only the trimmed environment. Python calls it through
+  `confine.confined()`, a no-op outside the image. The code in the image
+  belongs to root: the app writes only to `output/`, `uploads/` and its caches
+  (`.cache`, `.nv`, `.config/Ultralytics`, `.config/matplotlib`).
+- **The API opens no source video itself** (the clips it reads are encodes made
+  here). Thumbnail Studio's frames come from
+  `frame_sampler.read_apart` (OpenCV in a confined process that hands back the
+  decoded pictures: the same frames, ~0.3 s more per call), the length of a
+  source from ffprobe (`upload_media.picture_seconds`), and whisper is given
+  the samples ffmpeg decoded (`transcribe_backends._whisper_audio`), as
+  Parakeet always was: PyAV, which faster-whisper decodes a path with, reads
+  nothing, in the API or in a job.
+- **Edits and outside services have threads of their own** (`app._run_edit`,
+  `app._run_for`): the event loop's default threads start the jobs and read
+  their files, so the work asked for on a finished clip (AI edit, hook, captions,
+  recut, reframe, pro mode, the scene list, its `wm_` copy) and Thumbnail
+  Studio's transcription and frames run on `EDIT_THREADS`, and what mostly waits
+  for an outside service (dubs, titles, descriptions, thumbnails, AI Shorts
+  scripts and actor pictures) on `REMOTE_THREADS`. An account holds at most
+  `EDITS_PER_ACCOUNT` / `REMOTE_PER_ACCOUNT` of them at once; the next request
+  waits its turn.
 - **Jobs run niced** (`JOB_NICE`, default 10, `app._lower_priority`): under CPU
   pressure the API and the editor endpoints, which run in the API process, go
   first. Containers compete by their CPU weight, not by nice, so this only

@@ -279,9 +279,13 @@ MAX_PENDING_UPLOADS_PER_USER = _env_int("MAX_PENDING_UPLOADS_PER_USER", 5)
 # registers once per connection; this only stops one stuck in a loop.
 OAUTH_REGISTRATIONS_PER_HOUR = _env_int("OAUTH_REGISTRATIONS_PER_HOUR", 60)
 
-# SaaSShorts analysis: scripts per request and manual description length.
+# SaaSShorts analysis: scripts per request, manual description length, and
+# the length of the short choices that go into the prompt (style, language,
+# actor gender: a word or two each).
 SAAS_MAX_SCRIPTS = _env_int("SAAS_MAX_SCRIPTS", 10)
 SAAS_DESCRIPTION_MAX_CHARS = _env_int("SAAS_DESCRIPTION_MAX_CHARS", 10000)
+SAAS_URL_MAX_CHARS = 4096
+SAAS_CHOICE_MAX_CHARS = 100
 
 
 class Settings:

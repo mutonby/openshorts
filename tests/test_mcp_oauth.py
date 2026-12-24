@@ -20,6 +20,16 @@ class TestHelpers:
         assert all(mcp_oauth.valid_redirect_uri(u) for u in ok)
         assert not any(mcp_oauth.valid_redirect_uri(u) for u in bad)
 
+    def test_only_addresses_every_parser_reads_alike(self):
+        for u in ("https://a.example\\@b.example/cb", "https://user@b.example/cb",
+                  "https://user:pw@b.example/cb", "https://b.example/a b", "https://b.example/\tcb",
+                  "https://b.example/cb\n", "https://b\u00e9.example/cb", "https://b%2eexample/cb",
+                  "https://intranet/cb", "http://localhost@b.example/cb"):
+            assert not mcp_oauth.valid_redirect_uri(u), u
+        for u in ("https://b.example/@me/cb?x=a@b", "https://b.example:8443/cb?q=%20",
+                  "https://localhost:9/cb", "http://[::1]:3000/cb", "https://10.0.0.1/cb"):
+            assert mcp_oauth.valid_redirect_uri(u), u
+
     def test_pkce_s256(self):
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(
@@ -168,6 +178,15 @@ class TestConsentDecisions:
         c = self._client(monkeypatch)
         body = c.get("/api/oauth/client/c1").json()
         assert body["redirect_hosts"] == ["claude.ai"]
+
+    def test_an_address_no_longer_accepted_does_not_connect(self, monkeypatch):
+        """The rule also covers the clients registered before it."""
+        uri = "https://user@b.example/cb"
+        c = self._client(monkeypatch, redirect_uris=(uri,))
+        r = c.get("/oauth/authorize", follow_redirects=False, params={
+            "client_id": "c1", "redirect_uri": uri, "response_type": "code",
+            "code_challenge": "x" * 43, "code_challenge_method": "S256"})
+        assert r.status_code == 400
 
     def test_a_malformed_request_is_shown_never_redirected(self, monkeypatch):
         """Registration is open, so any https URI can be "registered": an error

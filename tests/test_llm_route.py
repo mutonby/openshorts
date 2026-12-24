@@ -343,6 +343,27 @@ def test_floor_without_balance_source_or_budget_is_gemini(routed, monkeypatch):
     assert llm_route.allowed("clips")[0]
 
 
+def test_a_job_process_goes_by_the_balance_the_api_left(balance, monkeypatch):
+    t = time.time()
+    llm_route.watch_tick(now=t)                         # the API, with the key
+    monkeypatch.delenv("XAI_MANAGEMENT_KEY")            # a job process
+    monkeypatch.setenv("XAI_MONTHLY_BUDGET_USD", "50")
+    seen = len(balance["hits"])
+    assert llm_route.allowed("clips", now=t + 900) == (True, "")
+    assert llm_route.allowed("clips", now=t + 4000) == (False, "balance_unknown")
+    assert len(balance["hits"]) == seen
+
+    monkeypatch.setenv("XAI_MANAGEMENT_KEY", "test-mgmt")
+    balance["cents"] = -9_000                           # $90: under the floor
+    llm_route.refresh_balance(force=True, now=t + 4001)
+    monkeypatch.delenv("XAI_MANAGEMENT_KEY")
+    assert llm_route.allowed("clips", now=t + 4002) == (False, "balance_floor")
+
+    # A deployment that no longer reads the balance is bound by its budgets.
+    monkeypatch.delenv("XAI_TEAM_ID")
+    assert llm_route.allowed("clips", now=t + 4003)[0]
+
+
 def _spend(tmp_path, day, usd):
     path = tmp_path / "ledger.json"
     led = json.loads(path.read_text()) if path.exists() else {}

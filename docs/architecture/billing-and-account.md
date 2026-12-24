@@ -36,7 +36,9 @@ An upload (a `/api/process` file, an agent `PUT /api/uploads/{id}`, a Thumbnail
 Studio file) is checked and rewritten by `upload_media.normalize` before
 anything else reads it: only single-file containers (`-format_whitelist`, local
 file only), no picture past `UPLOAD_MAX_PIXELS` (decoding stops there), no
-timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second; the copy
+timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second, only the
+codecs cameras, phones, recorders and editors write (`upload_media.VIDEO_CODECS`
+/ `AUDIO_CODECS`, 415 otherwise; a file from a link too); the copy
 is an mp4 (mkv when mp4 cannot hold the codecs) under a name the server chose,
 with the first video and audio stream. At most `UPLOAD_CHECK_CONCURRENCY` run
 on the host and two per account (429/503 past that). A metered upload carries
@@ -227,6 +229,27 @@ who they are. Closed lists mirrored in the JSX (a test checks), stored in
 `onboarding_surveys` (user-owned; a skip is a row too, so it is asked once), and
 tracked as `SignupSurveyAnswered` with one `goal_<x>` prop per goal.
 
+## Affiliate referrals (`cloud/affiliates.py`, `dashboard/src/lib/affiliate.js`)
+
+The programme (codes, commissions, payouts) runs in a separate portal that
+listens to the same Stripe account and pays the code in the customer metadata
+(`affiliate_code`, `affiliate_click_id`). This repo only carries the code there:
+
+1. `/?ref=CODE` is kept in localStorage (`os_aff`, last click wins, 60 days) and
+   the click is posted to `VITE_AFFILIATE_PORTAL_URL`. Only with marketing
+   consent; without that build variable nothing happens. A click from a paid ad
+   is reported and not kept. Static pages have no banner, so they store nothing
+   and pass the code on in their links.
+2. Right after sign-up the browser posts it to `/api/auth/affiliate`, which
+   applies the programme terms: the account was created after the click and
+   within the window, is minutes old, and its address did not have an erased
+   account. One row per account in `affiliate_referrals` (user-owned).
+3. `ensure_stripe_customer` creates the customer with it. Reading the referral
+   can never fail the sale.
+
+Top-ups are one-time payments without an invoice, so the portal earns nothing on
+them. The figures the page states are `AFFILIATES` in `seo/data.js`.
+
 ## Account erasure (GDPR art. 17, `cloud/account.py`)
 
 `DELETE /api/account` (dashboard: Account → Delete account) is immediate and
@@ -256,6 +279,8 @@ directory and they are served publicly at `/thumbnails/`.
 What deliberately survives: the Stripe customer and its invoices (6-year
 retention, Spanish commercial law) and one `account_deletions` row holding a
 sha256 of the email as proof the erasure happened, itself purged after 5 years.
+It is taken of the mailbox's name (`email_policy.mailbox_email`); look one up with
+`account.email_fingerprints`, which also covers rows stored under an older spelling.
 The "why are you leaving" answer is a closed list (`DELETION_REASONS`), never
 free text: anything typed would land in a row designed to outlive the user.
 `_apply_topup` reads the user id from Stripe metadata, so it confirms the row
@@ -318,6 +343,13 @@ recent activity (`GET /users/{id}/activity`) and fix it with one action at a tim
   write one committed `support_adjust` ledger row instead of rewriting history.
   `delete_account` runs `account.erase_account` without the Stripe step and
   without the goodbye email, and refuses a live subscription row.
+- `change_email` hands the account to the new address: the linked Google account
+  is unlinked (Google at the new address links again, `oauth._google_user`),
+  unused sign-in links to the old one and Google sign-ins half way are deleted,
+  and a session token names the address it was opened with, so the ones of the
+  old address stop (`auth._session_ended`). The customer has to be told to sign
+  in with the new address: the previous Google account would start a new, empty
+  account. API keys are left alone: they run integrations.
 - `ban` sets `users.ban_reason`: sign-in (magic link, Google, review login) is
   refused and `_load_current_user` treats the account as nobody, so sessions, API
   keys, OAuth tokens and Autopilot stop with it (`get_current_user_optional`

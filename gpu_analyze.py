@@ -31,6 +31,7 @@ import numpy as np
 import gpu_decode
 import gpu_render
 import stale_tmp
+from confine import confined
 
 ENABLED = os.environ.get("GPU_ANALYZE", "1").strip() != "0"
 ANALYSIS_WIDTH = int(os.environ.get("GPU_ANALYZE_WIDTH", "480") or 480)
@@ -367,7 +368,7 @@ def analyze_clip(source_video, start, end, max_fps=None, stride=4, max_width=Non
         timeout = max(MIN_TIMEOUT, TIMEOUT_PER_SECOND * dur)
         started = time.time()
         result = subprocess.run(
-            [gpu_render.BIN, "analyze", spec_path],
+            confined([gpu_render.BIN, "analyze", spec_path]),
             capture_output=True, text=True, timeout=timeout,
         )
         if result.returncode != 0 or not os.path.isfile(meta_path):

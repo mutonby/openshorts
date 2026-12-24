@@ -232,7 +232,15 @@ Navigate to **`http://localhost:5175`**
 The ports are published on this machine only. Self-host has no login, so to
 reach it from another machine set `BIND_ADDRESS` in `.env` (for example
 `0.0.0.0`) and put your own access control in front (VPN, reverse proxy with
-auth).
+auth). For the same reason the page of another web site cannot use the API at
+`localhost`; `SELF_HOST_ORIGINS` (comma-separated addresses) lets one in. That
+goes by what the browser says, and it says nothing to a plain `http://` address
+of your network: there, your own access control is what keeps others out.
+
+If the dashboard and the API have a domain each and the dashboard gets a CORS
+error or a 403, the proxy in front of the API is not passing the name it was
+asked for. Have it do so (nginx: `proxy_set_header Host $host;`) or set
+`SELF_HOST_ORIGINS` to the dashboard's address.
 
 1. Go to **Settings** and enter your API keys (Gemini, fal.ai, ElevenLabs, Upload-Post)
 2. **Clip Generator**: Upload a long-form video to generate viral shorts

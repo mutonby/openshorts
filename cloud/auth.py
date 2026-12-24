@@ -70,6 +70,15 @@ def _decode_jwt(token: str) -> Optional[dict]:
         return None
 
 
+def _session_ended(payload: dict, current) -> bool:
+    """True for a session opened with an address its account no longer has:
+    support moved the account to another one (cloud/support_ops.py), and
+    whoever signed in with the old one has to sign in with the new one."""
+    opened_with = payload.get("email")
+    now_has = getattr(current, "email", None)
+    return bool(opened_with and now_has and str(opened_with).lower() != str(now_has).lower())
+
+
 class CurrentUser:
     """Lightweight per-request user snapshot carried through endpoints.
 
@@ -231,13 +240,13 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
     if cacheable:
         hit = _cached_user(user_id)
         if hit is not None:
-            return hit
+            return None if _session_ended(payload, hit) else hit
     async with database.session() as session:
         current = await _refuse_banned(session, user_id,
                                        await _load_current_user(session, user_id))
     if cacheable:
         _remember_user(user_id, current)
-    return current
+    return None if _session_ended(payload, current) else current
 
 
 async def _refuse_banned(session, user_id, current):
@@ -280,6 +289,8 @@ class MagicLinkRequest(BaseModel):
 
 class MagicVerifyRequest(BaseModel):
     token: str
+    # The account signed in where the link was opened, when there is one.
+    signed_in_as: Optional[str] = None
 
 
 @router.post("/api/auth/magic-link")
@@ -296,7 +307,8 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         raise HTTPException(status_code=400, detail=disposable_msg)
 
     # Normalize (strip +tags / Gmail dots) so aliases can't mint extra accounts.
-    email = email_policy.normalize_email(payload.email)
+    async with database.session() as session:
+        email = await email_policy.account_email(session, payload.email)
 
     if review_login_enabled() and email == _review_email():
         return {"ok": True, "password_required": True}
@@ -443,8 +455,12 @@ async def verify_magic_link(payload: MagicVerifyRequest, request: Request = None
             )).scalar_one_or_none()
             if row is None or row.used_at is not None or row.expires_at < _now():
                 raise HTTPException(status_code=400, detail="This sign-in link is invalid or expired.")
-            row.used_at = _now()
             email = row.email.lower()
+            if payload.signed_in_as and payload.signed_in_as.lower() != email:
+                # The dashboard asks before it switches accounts, and calls
+                # again without this field: until then the link stays unused.
+                return {"token": None, "user": {"email": email}}
+            row.used_at = _now()
 
             await lock_signup_email(session, email)
             user = (await session.execute(

@@ -27,6 +27,7 @@ import tempfile
 import time
 
 import gpu_decode
+from confine import confined
 from ffmpeg_utils import QUALITY_FAST, _NVENC_ARGS, nvenc_available
 
 ENABLED = os.environ.get("GPU_RENDER", "1").strip() != "0"
@@ -430,7 +431,7 @@ def render(input_video, scenes, src_w, src_h, out_w, out_h, fps, output, overlay
         timeout = max(MIN_TIMEOUT, TIMEOUT_PER_SECOND * sum(s[1] for s in scenes))
         with nvenc_slot():
             started = time.time()
-            result = subprocess.run([BIN, input_video, plan_path, output],
+            result = subprocess.run(confined([BIN, input_video, plan_path, output]),
                                     capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
             tail = (result.stderr or "").strip().splitlines()[-1:] or ["no output"]
@@ -496,7 +497,7 @@ def render_fused(input_video, plan_scenes, out_w, out_h, fps, expected_frames,
         timeout = max(MIN_TIMEOUT, TIMEOUT_PER_SECOND * dur)
         with nvenc_slot():
             started = time.time()
-            result = subprocess.run([BIN, input_video, plan_path, out_paths[0]],
+            result = subprocess.run(confined([BIN, input_video, plan_path, out_paths[0]]),
                                     capture_output=True, text=True, timeout=timeout)
         m = re.search(r"osrender: (\d+) frames", result.stderr or "")
         frames = int(m.group(1)) if m else 0

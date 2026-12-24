@@ -16,9 +16,10 @@
 //   necessary  — always on, never asked about: the session JWT, the media
 //                token, the UI preferences. All first-party, all localStorage.
 //   analytics  — OpenPanel (self-hosted script + TONVI's own instance).
-//   marketing  — nothing uses it today. It exists so that adding a pixel is a
-//                decision someone has to make here, in the open, rather than a
-//                <script> tag someone drops into index.html.
+//   marketing  — the affiliate link a visitor came through (lib/affiliate.js),
+//                and nothing else. Adding a pixel is a decision someone has to
+//                make here, in the open, rather than a <script> tag someone
+//                drops into index.html.
 
 const STORAGE_KEY = 'openshorts_consent';
 const VERSION = 1;

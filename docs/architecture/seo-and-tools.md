@@ -76,6 +76,11 @@ at `/#/pricing?<query>`, so the deep links in emails, API/MCP errors and the
 page's own plan buttons keep opening checkout. `/pricing/` and `/pricing.html`
 301 to `/pricing`.
 
+The affiliate programme has its own page, `/affiliates` (`seo/affiliates-page.js`),
+linked from the footers. The commission, the cookie length and the sign-up portal
+come from `AFFILIATES` in `data.js`, and the calculator's prices from
+`PRICE_MODELS`; keep both equal to the terms published on the portal.
+
 Comparison pages open on OpenShorts' name and price (`brandLede` in
 `seo/pages.js`), every `/alternatives/*` page carries a ranked "Best X
 alternatives" list (`ALT_PICKS` in `data.js`, edit it with the competitor
@@ -92,10 +97,12 @@ jump, and every logo on the site must reach the landing.
 
 - The router is always mounted. `GET /api/tools/youtube-transcript` reads the
   captions a video **already has** on YouTube via yt-dlp (never the GPU, never
-  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then the cookies),
-  direct when there are none; **never** the per-GB `PROXY_URL`. A static route
-  that answers with zero formats and zero captions is a degraded route, not a
-  "no captions" verdict.
+  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then one of the
+  accounts through `yt_account.Session`, from its own exit), direct when there
+  are none; **never** the per-GB `PROXY_URL`. A static route that answers with zero formats and zero captions is a degraded route, not a
+  "no captions" verdict. With `ignore_no_formats_error` yt-dlp reports an
+  account limit as a warning, not an error: `_LimitWatch` reads it, and an
+  account counts as working only when formats or captions came back.
 - `GET /api/tools/tiktok-transcript` reads the WebVTT captions TikTok's own
   player already serves (yt-dlp with `writesubtitles`, nothing downloaded),
   only through TikTok's extractors (`allowed_extractors`) and inside

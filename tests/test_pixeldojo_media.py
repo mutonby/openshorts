@@ -128,3 +128,82 @@ def test_pixeldojo_only_enabled_on_self_hosted_instances(monkeypatch, route, bod
     )
     assert response.status_code == 400
     assert "self-hosted" in response.json()["detail"]
+
+
+def test_portrait_request_runs_once_in_remote_pool(monkeypatch, tmp_path):
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    app = pytest.importorskip("app")
+    monkeypatch.setattr(app, "BILLING_ENABLED", False)
+    monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
+    calls = []
+
+    def generate(description, fal, folder, slug, count, *, product_description, pixeldojo_key):
+        calls.append((threading.current_thread().name.split("_")[0], description,
+                      fal, count, product_description, pixeldojo_key))
+        return [f"{folder}/{slug}_{i}.png" for i in range(count)]
+
+    monkeypatch.setattr(app, "generate_actor_images", generate)
+    upload = Mock(return_value=None)
+    monkeypatch.setattr(app, "upload_actor_to_s3", upload)
+    response = TestClient(app.app).post(
+        "/api/saasshorts/actor-options",
+        json={"actor_description": "barista", "product_description": "mug", "num_options": 2},
+        headers={"X-PixelDojo-Key": " fixture "},
+    )
+    assert response.status_code == 200
+    assert calls == [("remote", "barista", None, 2, "mug", "fixture")]
+    assert upload.call_count == 2
+    assert upload.call_args.kwargs == {"description": "barista (holding mug)", "owner_tag": None}
+    assert [path.split("/")[-1] for path in response.json()["images"]] == ["actor_0.png", "actor_1.png"]
+
+
+@pytest.mark.parametrize("key,count", [("fixture", 0), ("fixture", 4), ("  ", 1)])
+def test_invalid_portrait_request_never_queues(monkeypatch, key, count):
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    app = pytest.importorskip("app")
+    monkeypatch.setattr(app, "BILLING_ENABLED", False)
+    queue = AsyncMock()
+    monkeypatch.setattr(app, "_run_for", queue)
+    response = TestClient(app.app).post(
+        "/api/saasshorts/actor-options",
+        json={"actor_description": "barista", "num_options": count},
+        headers={"X-PixelDojo-Key": key},
+    )
+    assert response.status_code == 400
+    queue.assert_not_called()
+
+
+def test_expired_retry_does_not_create_new_job(monkeypatch, tmp_path):
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    app = pytest.importorskip("app")
+    monkeypatch.setattr(app, "BILLING_ENABLED", False)
+    monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(app, "generate_full_video", Mock())
+    response = TestClient(app.app).post(
+        "/api/saasshorts/generate",
+        json={"script": {}, "retry_job_id": str(uuid.uuid4())},
+        headers={"X-PixelDojo-Key": "fixture", "X-Fal-Key": "fal", "X-ElevenLabs-Key": "voice"},
+    )
+    assert response.status_code == 409
+    assert not list(tmp_path.iterdir())
+    app.generate_full_video.assert_not_called()
+
+
+def test_missing_selected_actor_does_not_buy_a_replacement(monkeypatch, tmp_path):
+    monkeypatch.setattr(saasshorts, "generate_actor_image", Mock())
+    monkeypatch.setattr(saasshorts, "generate_voiceover", Mock())
+    config = {"pixeldojo_key": "fixture", "fal_key": "fal", "elevenlabs_key": "voice",
+              "actor_selected": True, "selected_actor_path": None}
+    with pytest.raises(ValueError, match="Selected actor image"):
+        saasshorts.generate_full_video({}, config, str(tmp_path))
+    saasshorts.generate_actor_image.assert_not_called()
+    saasshorts.generate_voiceover.assert_not_called()

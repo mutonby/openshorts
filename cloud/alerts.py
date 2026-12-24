@@ -475,11 +475,25 @@ _static_cookie_src = None
 # had been warning "cookies are no longer valid" in every job log. The watch
 # page carries the same signal yt-dlp reads: ytcfg "LOGGED_IN".
 _COOKIE_TARGET = "YouTube session cookies"
-# The other accounts (YOUTUBE_COOKIES_2..), judged by what the jobs saw
-# (yt_account.signed_out): the probe above carries the first one only, and on
-# 18-dec-2026 a second signed-out account went unreported.
-_ACCOUNT_TARGET = "YouTube account"
+# With several accounts (YOUTUBE_COOKIES_2..) one ended session is no incident:
+# the jobs set it aside and the others carry the downloads. Paging for it every
+# 2 h, "every download runs anonymously", was noise about a service that was
+# working. Only no account left signed in is worth waking anybody.
 _session_seen = {"logged_in": None}
+_probe_account = {"index": 0}       # the account whose cookies the probe sends
+_signed_out_logged = {"accounts": []}
+
+
+def _youtube_accounts():
+    """(cookie texts, indexes of those the jobs have not seen signed out)."""
+    try:
+        import yt_account
+        texts = yt_account.accounts()
+        return texts, [i for i in range(len(texts))
+                       if not yt_account.signed_out(i, texts)]
+    except Exception as e:
+        print(f"⚠️  YouTube account watch error: {type(e).__name__}")
+        return [], []
 
 
 def _note_session(body):
@@ -491,15 +505,16 @@ def _note_session(body):
 
 
 def _probe_cookies():
-    """The download's YOUTUBE_COOKIES as a jar httpx can send, or None.
+    """The cookies of the account being probed as a jar httpx can send, or None.
 
     Parsed once and cached (the probe runs every 30 minutes). Never logged:
     the blob is a live YouTube session.
     """
     global _static_cookie_jar, _static_cookie_src
-    raw = os.environ.get("YOUTUBE_COOKIES", "")
-    if not raw:
+    texts, _ = _youtube_accounts()
+    if not texts:
         return None
+    raw = texts[min(_probe_account["index"], len(texts) - 1)]
     if raw == _static_cookie_src:
         return _static_cookie_jar
     jar = None
@@ -521,7 +536,7 @@ def _probe_cookies():
         jar = MozillaCookieJar(path)
         jar.load(ignore_discard=True, ignore_expires=True)
     except Exception as e:
-        print(f"\u26a0\ufe0f  Static probe could not read YOUTUBE_COOKIES ({type(e).__name__}); "
+        print(f"\u26a0\ufe0f  Static probe could not read the YouTube cookies ({type(e).__name__}); "
               f"probing anonymously, which YouTube bot-checks.")
         jar = None
     _static_cookie_src, _static_cookie_jar = raw, jar
@@ -601,21 +616,14 @@ def _watch_severity(name):
     safety net, not an outage: the first version of this alert said "jobs
     will keep failing" for that case and read as the platform being down
     (27-aug-2026, a single ReadTimeout on the paid proxy)."""
-    if name.startswith(_ACCOUNT_TARGET):
-        return "🟠", f"{name} signed out", (
-            "YouTube ended this account's session (its cookies were rotated): a "
-            "job that sent them saw LOGIN_INFO cleared. Jobs now set the account "
-            "aside and move their videos to the other accounts, so fewer accounts "
-            "carry the load until it is back. Fix: log in to YouTube in a private "
-            "window, export the cookies, close the window without logging out, "
-            "update this account's YOUTUBE_COOKIES variable and redeploy.")
     if name == _COOKIE_TARGET:
-        return "🟠", "YouTube session cookies expired", (
-            "YouTube no longer recognises the session in YOUTUBE_COOKIES, so every "
-            "download runs anonymously: the static IPs get bot-checked and jobs fall "
-            "to the PER-GB proxy (and fail once its daily budget is hit). Fix: log in "
-            "to YouTube in a private window, export the cookies, close the window "
-            "without logging out, update YOUTUBE_COOKIES and redeploy.")
+        return "🔴", "YouTube session cookies expired, no account left", (
+            "YouTube no longer recognises the session of any configured account "
+            "(YOUTUBE_COOKIES, YOUTUBE_COOKIES_2, ...), so every download runs "
+            "anonymously: the static IPs get bot-checked and jobs fall to the "
+            "PER-GB proxy (and fail once its daily budget is hit). Fix: log in to "
+            "YouTube in a private window, export the cookies, close the window "
+            "without logging out, update the variables and redeploy.")
     if name == _STATIC_TARGET and _static_capped["since"]:
         return "🔴", "static proxies hit their fair-usage cap", (
             "Every CONNECT through the static IPs gets 429 Too Many Requests: the "
@@ -674,7 +682,7 @@ async def _watch_update(name, ok, detail):
     # A rotated session or a spent fair-usage cap is deterministic (the same
     # answer on every IP), so it does not get the benefit of the doubt a
     # flaky proxy gets.
-    strikes = 1 if (name == _COOKIE_TARGET or name.startswith(_ACCOUNT_TARGET) or (
+    strikes = 1 if (name == _COOKIE_TARGET or (
         name == _STATIC_TARGET and _static_capped["since"])) else _PROXY_STRIKES
     if not _watch_down.get(name):
         if _watch_strikes[name] < strikes:
@@ -701,7 +709,7 @@ async def _watch_update(name, ok, detail):
         await send_admin_alert(
             f"{icon} {headline} ({hours:.1f} h)",
             f"{impact}\n\nProbe error: {detail[:400]}",
-            urgent=icon == "🔴" or name == _COOKIE_TARGET,
+            urgent=icon == "🔴",
         )
 
 
@@ -723,29 +731,39 @@ async def proxy_watch_tick():
     except Exception:
         pass
     _session_seen["logged_in"] = None
+    texts, live = _youtube_accounts()
     for name, urls in _watch_targets():
         ok, detail = False, "no urls"
-        for u in urls:
-            ok, detail = await _probe_one(u)
-            if ok:
+        # The pool is probed with an account that is signed in, as the jobs
+        # do: with an ended session a healthy IP answers LOGIN_REQUIRED. One
+        # that turns out signed out hands the probe to the next.
+        for account in (live or [0]) if name == _STATIC_TARGET else [0]:
+            _probe_account["index"] = account
+            if name == _STATIC_TARGET:
+                _session_seen["logged_in"] = None   # one account's verdict, not the last one's
+            for u in urls:
+                ok, detail = await _probe_one(u)
+                if ok:
+                    break
+            if name != _STATIC_TARGET or _session_seen["logged_in"] is not False:
                 break
         await _watch_update(name, ok, detail)
-    # Judged from the watch pages the static probes just fetched with the
-    # cookies attached; nothing to say when no static answered at all.
+    # Accounts the jobs set aside stay unused whatever the page says. Otherwise
+    # judged from the watch pages just fetched with the cookies attached;
+    # nothing to say when no static answered at all.
+    if texts and not live:
+        _session_seen["logged_in"] = False
     if _probe_cookies() is not None and _session_seen["logged_in"] is not None:
         await _watch_update(_COOKIE_TARGET, _session_seen["logged_in"],
-                            'watch page ytcfg says "LOGGED_IN":false with the '
-                            'configured cookies attached')
-    try:
-        import yt_account
-        texts = yt_account.accounts()
-        for i in range(1, len(texts)):
-            await _watch_update(f"{_ACCOUNT_TARGET} {i + 1}",
-                                not yt_account.signed_out(i, texts),
-                                "the cookie file a job sent came back without LOGIN_INFO "
-                                "(yt-dlp: \"cookies are no longer valid\")")
-    except Exception as e:
-        print(f"⚠️  YouTube account watch error: {type(e).__name__}")
+                            f"none of the {len(texts)} configured account(s) is "
+                            "signed in (LOGIN_INFO cleared in a job, or "
+                            '"LOGGED_IN":false on the watch page)')
+    out = [i + 1 for i in range(len(texts)) if i not in live]
+    if out != _signed_out_logged["accounts"]:
+        _signed_out_logged["accounts"] = out
+        if out and live:
+            print(f"🍪 YouTube accounts signed out: {out} of {len(texts)}; "
+                  "the others carry the downloads.")
     await _static_budget_tick()
 
 

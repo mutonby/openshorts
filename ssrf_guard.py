@@ -35,6 +35,7 @@ import contextlib
 import os
 import socket
 import threading
+import time
 from urllib.parse import urlparse
 
 from security_utils import _ip_is_public, assert_public_url
@@ -244,18 +245,23 @@ PLAIN_MEDIA_FORMATS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,avi,fl
 
 
 def assert_plain_media_file(path: str, timeout: int = 60) -> None:
-    """Raise ``ValueError`` unless ``path`` opens as a plain media container,
-    read with no network access at all. For a file fetched from a link nobody
+    """Raise ``ValueError`` unless ``path`` opens as a plain media container
+    with codecs this service reads (``upload_media.check_codecs``), read with
+    no network access at all. For a file fetched from a link nobody
     vetted, before any other ffmpeg, ffprobe or OpenCV call reads it: a
     playlist or manifest dressed as a video would have them fetch its URLs."""
+    import json
     import subprocess
+    import upload_media
     try:
-        subprocess.run(
+        out = subprocess.run(
             ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
              "-format_whitelist", PLAIN_MEDIA_FORMATS,
-             "-show_entries", "format=format_name", "-of", "csv=p=0", "file:" + os.path.abspath(path)],
-            check=True, capture_output=True, timeout=timeout)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+             "-show_entries", "stream=codec_type,codec_name:stream_disposition=attached_pic",
+             "-of", "json", "file:" + os.path.abspath(path)],
+            check=True, capture_output=True, timeout=timeout).stdout
+        upload_media.check_codecs(json.loads(out or b"{}").get("streams") or [])
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as e:
         raise ValueError("The link did not lead to a video file this tool can read.") from e
 
 
@@ -305,6 +311,29 @@ def final_public_url(url: str, max_hops: int = 5, timeout: float = 10.0) -> str:
         except (OSError, ValueError):
             return url
     raise UnsafeURLError("Too many redirects")
+
+
+def fetch_capped(client, url: str, max_bytes: int, headers=None, seconds: float = 60.0):
+    """``client.get(url)`` (httpx) for a site nobody vetted: ``(response, body, whole)``.
+
+    The body is read as it arrives, up to ``max_bytes`` once unpacked and for
+    ``seconds`` at most; ``whole`` is False when either cut it short. The
+    response has the status, the headers and the redirect, not the content. It
+    comes plain or packed once with gzip or deflate, which bound what a piece
+    unpacks to; anything else is a ``ValueError``."""
+    asked = {**(headers or {}), "Accept-Encoding": "gzip, deflate"}
+    with client.stream("GET", url, headers=asked) as response:
+        if response.has_redirect_location:
+            return response, b"", True
+        packed = response.headers.get("content-encoding", "").strip().lower()
+        if packed not in ("", "identity", "gzip", "deflate"):
+            raise ValueError("The site answered in a format this tool does not read.")
+        body, end = bytearray(), time.monotonic() + seconds
+        for piece in response.iter_bytes():
+            body += piece[:max_bytes + 1 - len(body)]
+            if len(body) > max_bytes or time.monotonic() > end:
+                return response, bytes(body[:max_bytes]), False
+        return response, bytes(body), True
 
 
 def assert_public_urls(info) -> None:

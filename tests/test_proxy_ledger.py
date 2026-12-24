@@ -187,6 +187,36 @@ def test_alert_folds_a_burst_into_one_message(monkeypatch):
     assert proxy_ledger._pending["count"] == 3
 
 
+@pytest.mark.parametrize("url,counted", [
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", True),
+    ("https://youtu.be/dQw4w9WgXcQ?si=a%20b", True),
+    (None, True),
+    ("https://cdn.example.com/video.mp4", False),
+    ("https://notyoutube.com/watch?v=dQw4w9WgXcQ", False),
+    ("https://rr1---sn-x.googlevideo.com/videoplayback?id=1", True),
+    # Downloaded as the plain link of its video (source_cache.canonical_url).
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=%0A", True),
+    # Not plain, and naming no video of its own.
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ\nx", False),
+    ("https://youtu.be/dQw4w9WgXcQ%0Ax", False),
+    ("https://www.youtube.com/clip/abc?x=%0A", False),
+])
+def test_only_a_youtube_link_counts_for_the_per_gb_proxy(monkeypatch, url, counted):
+    rows, alerts = [], []
+
+    async def _persist(source, job_id, host, label, paid_bytes, detail):
+        rows.append(paid_bytes)
+
+    async def _alert(line, nbytes):
+        alerts.append(nbytes)
+    monkeypatch.setattr(proxy_ledger, "_persist", _persist)
+    monkeypatch.setattr(proxy_ledger, "_alert", _alert)
+    route = _route("fallback", [{"label": "fallback", "ok": True, "bytes": 9_000_000, "paid": True}])
+    asyncio.run(proxy_ledger.record_download("job1xxxx", route, url))
+    assert rows == ([9_000_000] if counted else [0])
+    assert alerts == ([9_000_000] if counted else [])
+
+
 def test_host_of_strips_credentials_and_paths():
     assert proxy_ledger.host_of("https://user:pw@www.youtube.com/watch?v=1") == "www.youtube.com"
     assert proxy_ledger.host_of(None) is None

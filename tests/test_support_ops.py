@@ -331,6 +331,14 @@ class TestLookup:
         r = client.get(f"{BASE}/users", params={"email": "Foo.Bar@gmail.com"}, headers=_h(READ))
         assert [u["id"] for u in r.json()["users"]] == [str(uid)]
 
+    def test_the_address_they_write_from_finds_the_mailbox(self, client, clean):
+        for stored, typed in (("eva@gmail.com", "eva@googlemail.com"),
+                              ("ana@outlook.es", "ana+1@outlook.es"),
+                              ("leo+1@outlook.es", "leo+1@outlook.es")):
+            uid = _run(_seed(stored))
+            r = client.get(f"{BASE}/users", params={"email": typed}, headers=_h(READ))
+            assert [u["id"] for u in r.json()["users"]] == [str(uid)]
+
     def test_id_and_stripe_customer_lookups(self, client, clean):
         uid = _run(_seed(customer="cus_ABC"))
         for q in ({"id": str(uid)}, {"stripe_customer": "cus_ABC"}):
@@ -536,6 +544,58 @@ class TestActions:
         dry, applied = self._roundtrip(client, uid, "change_email", {"new_email": "New@Example.com"},
                                        lambda v: v["email"])
         assert applied["after"] == {"email": "new@example.com"}
+
+    def test_change_email_ends_what_the_old_address_opened(self, client, clean, monkeypatch):
+        from cloud import auth, database, oauth
+        monkeypatch.setenv("JWT_SECRET", "test-secret-" + "x" * 32)
+        uid = _run(_seed("old@example.com", google=True))
+        sub = "g-old@example.com"
+
+        def who(token, method="GET"):
+            class _Req:
+                headers = {"Authorization": f"Bearer {token}"}
+                url = type("U", (), {"path": "/api/me"})()
+            _Req.method = method
+            return _run(auth.get_current_user_optional(_Req()))
+
+        old = auth.issue_jwt(uid, "old@example.com")
+        # A dry run changes nothing: the session and the Google account stay.
+        _act(client, uid, "change_email", {"new_email": "new@example.com"})
+        assert who(old).email == "old@example.com"
+        assert _run(oauth._google_user("old@example.com", sub))[0] == uid
+
+        _act(client, uid, "change_email", {"new_email": "new@example.com"}, dry_run=False)
+        assert who(old) is None and who(old, "POST") is None
+        assert who(auth.issue_jwt(uid, "New@Example.com")).id == uid
+        # The old Google account opens an account of its own, not this one;
+        # Google at the new address links here.
+        assert _run(oauth._google_user("old@example.com", sub))[0] != uid
+        assert _run(oauth._google_user("new@example.com", "g-new"))[0] == uid
+
+    def test_change_email_ends_a_google_sign_in_half_way(self, client, clean, monkeypatch):
+        from fastapi import HTTPException
+        from cloud import auth
+        monkeypatch.setenv("JWT_SECRET", "test-secret-" + "x" * 32)
+        uid, other = _run(_seed("old@example.com", google=True)), _run(_seed("other@example.com"))
+        verifier = "v" * 43
+
+        def begin(user_id):
+            return _run(auth.create_login_code(user_id, auth.challenge_for(verifier)))
+
+        def finish(code):
+            return _run(auth.exchange_login_code(
+                auth.LoginExchangeRequest(code=code, verifier=verifier)))["user"]["email"]
+
+        kept, ended, others = begin(uid), begin(uid), begin(other)
+        _act(client, uid, "change_email", {"new_email": "new@example.com"})      # dry run
+        assert finish(kept) == "old@example.com"
+        _act(client, uid, "change_email", {"new_email": "new@example.com"}, dry_run=False)
+        with pytest.raises(HTTPException) as exc:
+            finish(ended)
+        assert exc.value.status_code == 400
+        # Someone else's goes on, and so does one begun afterwards.
+        assert finish(others) == "other@example.com"
+        assert finish(begin(uid)) == "new@example.com"
 
     def test_ban_and_unban(self, client, clean):
         uid = _run(_seed())

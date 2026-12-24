@@ -66,6 +66,41 @@ def normalize_email(email: str) -> str:
     return f"{local}@{domain}"
 
 
+# More providers that deliver "+tag" to the plain address, and that never let
+# anybody have a "+" in their own. They came after accounts existed, so they
+# decide what a NEW account is called (account_email) and whether two spellings
+# are one mailbox; never the name an existing account is kept under.
+_PLUS_ALIASING_NEW = frozenset({
+    "msn.com", "live.co.uk", "live.fr", "hotmail.fr", "hotmail.es", "hotmail.it",
+    "hotmail.co.uk", "hotmail.de", "outlook.es", "outlook.fr", "outlook.de", "outlook.it",
+    "zoho.com", "pm.me", "yandex.ru", "yandex.com",
+})
+
+
+def mailbox_email(email: str) -> str:
+    """``normalize_email`` for a new account: one name per mailbox, whichever
+    of its provider's spellings was typed."""
+    local, at, domain = normalize_email(email).rpartition("@")
+    if domain in _PLUS_ALIASING_NEW:
+        local = local.split("+", 1)[0] or local
+    if domain == "googlemail.com":
+        domain = "gmail.com"
+    return f"{local}{at}{domain}"
+
+
+async def account_email(session, email: str) -> str:
+    """The address an account is looked up and created under: the one it was
+    created with when there is one, else its mailbox's."""
+    known, mailbox = normalize_email(email), mailbox_email(email)
+    if known == mailbox:
+        return known
+    from sqlalchemy import select
+    from .models import User
+    found = (await session.execute(
+        select(User.id).where(User.email == known))).scalar_one_or_none()
+    return known if found is not None else mailbox
+
+
 # A temp-mail service now mints a new domain every few days, each with its own
 # "mail.<domain>" on a fresh server: no list knows it in advance, and each one
 # brings a run of email sign-ups that spend their free minutes.

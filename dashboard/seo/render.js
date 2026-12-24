@@ -430,6 +430,7 @@ const FOOTER_COLUMNS = [
 const FOOTER_PRODUCT = [
   [`${SITE.url}/`, 'OpenShorts'],
   ['/pricing', 'Pricing'],
+  ['/affiliates', 'Affiliate program'],
   ['/open-source-ai-video-generator', 'Open source AI video generator'],
   ['/blog', 'Blog'],
   [SITE.repo, 'Source on GitHub'],
@@ -506,6 +507,14 @@ const ANALYTICS = `
         trackScreenViews: true,
         trackOutgoingLinks: true,
         trackAttributes: true,
+        // An Aikount invoice opens with the token in its link: count the click without it.
+        filter: function (event) {
+          var props = event && event.payload && event.payload.properties;
+          for (var k in props || {}) {
+            if (typeof props[k] === "string") props[k] = props[k].replace(/(\\/p\\/invoices\\/)[^/?#]+/, "$1:token");
+          }
+          return true;
+        },
       });
       var s = document.createElement("script");
       s.src = "/op1.js";
@@ -547,6 +556,33 @@ const ATTRIBUTION = `
         utm_campaign: q.get("utm_campaign") || ""
       }));
     } catch (e) { /* private mode */ }
+  })();
+</script>`
+
+/* An affiliate link that lands on a static page (`/pricing?ref=CODE`).
+ *
+ * The click is recorded by the app alone (src/lib/affiliate.js): it needs
+ * marketing consent and these pages have no banner to ask for it. So nothing
+ * is stored here; the code, and whatever says the visit came from a paid ad,
+ * is passed on in the links to our own pages. Inert without the portal URL. */
+const AFFILIATE_LINKS = `
+<script>
+  (function () {
+    var portal = "%VITE_AFFILIATE_PORTAL_URL%";
+    if (!portal || portal.charAt(0) === "%") return;
+    try {
+      var q = new URLSearchParams(location.search);
+      if (!q.get("ref")) return;
+      var keep = ["ref", "gclid", "gbraid", "wbraid", "gad_source", "msclkid"];
+      document.addEventListener("DOMContentLoaded", function () {
+        Array.prototype.forEach.call(document.querySelectorAll('a[href^="/"]'), function (a) {
+          var u = new URL(a.getAttribute("href"), location.origin);
+          if (u.origin !== location.origin) return;
+          keep.forEach(function (k) { if (q.get(k)) u.searchParams.set(k, q.get(k)); });
+          a.setAttribute("href", u.pathname + u.search + u.hash);
+        });
+      });
+    } catch (e) { /* no URL API */ }
   })();
 </script>`
 
@@ -638,7 +674,7 @@ ${page.noindex ? '' : `<link rel="canonical" href="${canonical}">\n`}<meta name=
 ${hreflangLinks(page)}<link rel="icon" type="image/png" href="/logo-openshorts.png">
 <link rel="stylesheet" href="/fonts.css">
 ${ANALYTICS}
-${page.noindex ? '' : ATTRIBUTION}
+${page.noindex ? '' : ATTRIBUTION}${page.noindex ? '' : AFFILIATE_LINKS}
 <meta property="og:type" content="${ogType(page)}">
 <meta property="og:url" content="${canonical}">
 <meta property="og:title" content="${esc(page.title)}">

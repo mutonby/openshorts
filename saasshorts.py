@@ -161,6 +161,18 @@ def scrape_website(url: str) -> dict:
         return _scrape_website(url)
 
 
+# A page is read up to here (the largest home pages are around 3 MB of HTML);
+# the text that is kept of it is far shorter.
+PAGE_MAX_BYTES = 6 * 1024 * 1024
+
+
+def _get_page(client, url, headers):
+    """``(response, its HTML)``, at most ``PAGE_MAX_BYTES`` of it."""
+    from ssrf_guard import fetch_capped
+    response, body, _whole = fetch_capped(client, url, PAGE_MAX_BYTES, headers=headers)
+    return response, body.decode(response.encoding or "utf-8", errors="replace")
+
+
 def _scrape_website(url: str) -> dict:
     from bs4 import BeautifulSoup
     from security_utils import assert_public_url
@@ -175,16 +187,16 @@ def _scrape_website(url: str) -> dict:
     }
 
     with httpx.Client(timeout=30.0, follow_redirects=False) as client:
-        response = None
+        response, html = None, ""
         for _ in range(5):
-            response = client.get(current, headers=headers)
+            response, html = _get_page(client, current, headers)
             if response.has_redirect_location:
                 current = assert_public_url(str(response.next_request.url))
                 continue
             break
         response.raise_for_status()
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
 
     # Remove non-content elements
     for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "iframe"]):
@@ -239,15 +251,15 @@ def _scrape_website(url: str) -> dict:
             # host (e.g. 169.254.169.254 cloud metadata).
             sub_current = assert_public_url(sub_url)
             with httpx.Client(timeout=20.0, follow_redirects=False) as client:
-                resp = None
+                resp, html = None, ""
                 for _ in range(5):
-                    resp = client.get(sub_current, headers=headers)
+                    resp, html = _get_page(client, sub_current, headers)
                     if resp.has_redirect_location:
                         sub_current = assert_public_url(str(resp.next_request.url))
                         continue
                     break
                 if resp is not None and resp.status_code == 200:
-                    sub_soup = BeautifulSoup(resp.text, "html.parser")
+                    sub_soup = BeautifulSoup(html, "html.parser")
                     for tag in sub_soup(["script", "style", "nav", "footer", "header", "noscript"]):
                         tag.decompose()
                     sub_text = sub_soup.get_text(separator="\n", strip=True)[:5000]
@@ -257,8 +269,8 @@ def _scrape_website(url: str) -> dict:
 
     result = {
         "url": url,
-        "title": title,
-        "meta_description": meta_desc or og_desc,
+        "title": title[:500],
+        "meta_description": (meta_desc or og_desc)[:2000],
         "headings": headings[:20],
         "main_content": text,
         "additional_pages": additional[:15000],
@@ -1388,6 +1400,9 @@ def generate_full_video(
         log("[1/6] Using pre-selected actor image.")
 
     need_img = not _exists(actor_img)
+    if need_img and pixeldojo_key and config.get("actor_selected"):
+        # Never charge for a replacement when a chosen portrait is unavailable.
+        raise ValueError("Selected actor image is unavailable. Select an actor again.")
     need_voice = not _exists(audio_path)
 
     if need_img or need_voice:

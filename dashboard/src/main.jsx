@@ -4,9 +4,11 @@ import './index.css'
 import Landing from './Landing.jsx'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { capture as captureAttribution } from './lib/attribution'
+import { captureAffiliateClick } from './lib/affiliate'
 import PricingPage from './components/PricingPage'
 import AccountPage from './components/AccountPage'
 import LoginModal from './components/LoginModal'
+import SignedInNotice from './components/SignedInNotice'
 import { readPendingPlan } from './lib/pendingPlan'
 import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
@@ -23,6 +25,7 @@ function PageShell({ title, children }) {
         <a href="#app" className="font-display lowercase text-lg text-ink truncate">OpenShorts</a>
         <a href="#app" className="text-sm lowercase text-muted hover:text-ink transition-colors shrink-0">← <span className="hidden sm:inline">Back to app</span><span className="sm:hidden">back</span></a>
       </header>
+      <SignedInNotice />
       <main className="p-4 sm:p-6 md:p-8 pb-[max(2rem,env(safe-area-inset-bottom))]">
         {title && <h1 className="font-display lowercase text-2xl sm:text-3xl text-ink text-center mb-6 sm:mb-10">{title}</h1>}
         {children}
@@ -151,6 +154,8 @@ function Root() {
 // Before React mounts: AuthContext rewrites the URL on auth redirects, which
 // would destroy the referrer and any UTM params we still need to read.
 captureAttribution();
+// After it, on purpose: this one takes `ref` out of the address.
+captureAffiliateClick();
 
 // Start whatever the visitor previously agreed to. Nothing at all on a first
 // visit: index.html only publishes the analytics initialiser, it never runs it.

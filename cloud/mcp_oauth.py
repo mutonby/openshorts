@@ -133,19 +133,21 @@ def server_metadata(base: str) -> dict:
 
 def valid_redirect_uri(uri: str) -> bool:
     """https anywhere, or plain http only on the loopback (CLI clients open a
-    local listener to catch the redirect). No fragments, no wildcards."""
+    local listener to catch the redirect). No fragments, no wildcards, and
+    only an address every URL parser reads the same way: plain printable
+    ASCII, no backslash, no user:password@, an ordinary host name."""
+    if not uri.isascii() or not uri.isprintable() or " " in uri or "\\" in uri:
+        return False
     try:
         p = urlsplit(uri)
     except ValueError:
         return False
-    if p.fragment or not p.netloc:
+    if p.fragment or not p.netloc or "@" in p.netloc:
         return False
     host = (p.hostname or "").lower()
-    if p.scheme == "https":
-        return True
-    if p.scheme == "http":
-        return host in ("localhost", "127.0.0.1", "::1")
-    return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return p.scheme in ("https", "http")
+    return p.scheme == "https" and bool(_HOSTNAME_RE.match(host))
 
 
 def pkce_matches(code_verifier: str, code_challenge: str) -> bool:
@@ -292,7 +294,8 @@ async def _load_client(client_id: str) -> Optional[OAuthClient]:
 
 def _client_allows(client: OAuthClient, redirect_uri: str) -> bool:
     try:
-        return redirect_uri in json.loads(client.redirect_uris)
+        return (valid_redirect_uri(redirect_uri)
+                and redirect_uri in json.loads(client.redirect_uris))
     except ValueError:
         return False
 

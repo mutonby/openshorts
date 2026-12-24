@@ -27,6 +27,53 @@ class TestDisposable:
         assert ep.disposable_count() > 50
 
 
+class TestMailbox:
+    """What a new account is called: its mailbox, however it was typed."""
+
+    @pytest.mark.parametrize("typed,mailbox", [
+        ("Ana+1@outlook.es", "ana@outlook.es"), ("ana+x+y@hotmail.fr", "ana@hotmail.fr"),
+        ("ana+1@pm.me", "ana@pm.me"), ("ana+1@zoho.com", "ana@zoho.com"),
+        ("a.n.a+1@googlemail.com", "ana@gmail.com"), ("ana+1@gmail.com", "ana@gmail.com"),
+        # Not one of them: two addresses there may be two people.
+        ("ana+1@example.com", "ana+1@example.com"), ("ana+1@gmx.de", "ana+1@gmx.de"),
+        ("first.last@outlook.es", "first.last@outlook.es"), ("", ""), ("nobody", "nobody"),
+    ])
+    def test_one_name_per_mailbox(self, typed, mailbox):
+        assert ep.mailbox_email(typed) == mailbox
+
+    def test_an_account_keeps_the_address_it_was_created_with(self):
+        pytest.importorskip("sqlalchemy")
+        from types import SimpleNamespace
+
+        class _Session:
+            asked = 0
+
+            def __init__(self, *emails):
+                self.emails = emails
+
+            async def execute(self, stmt):
+                self.asked += 1
+                email = list(stmt.compile().params.values())[0]
+                return SimpleNamespace(
+                    scalar_one_or_none=lambda: "id" if email in self.emails else None)
+
+        async def of(typed, *existing):
+            s = _Session(*existing)
+            return await ep.account_email(s, typed), s.asked
+
+        def run(*a):
+            return asyncio.run(of(*a))
+        old = ("ana+1@outlook.es", "eva@googlemail.com")
+        assert run("Ana+1@outlook.es", *old) == ("ana+1@outlook.es", 1)
+        assert run("e.va@googlemail.com", *old) == ("eva@googlemail.com", 1)
+        assert run("ana+2@outlook.es", *old) == ("ana@outlook.es", 1)
+        assert run("new@googlemail.com", *old) == ("new@gmail.com", 1)
+        # Everybody else costs no query.
+        assert run("eva@gmail.com", *old) == ("eva@gmail.com", 0)
+        assert run("ana@outlook.es", *old) == ("ana@outlook.es", 0)
+        assert run("a+b@example.com", *old) == ("a+b@example.com", 0)
+
+
 class TestNormalize:
     def test_gmail_dots_and_tags_stripped(self):
         assert ep.normalize_email("Foo.Bar+promo@gmail.com") == "foobar@gmail.com"

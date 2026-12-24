@@ -417,8 +417,24 @@ def run_whisper_transcription(media_path, **params):
         return _run_whisper_once(media_path, **params)
 
 
+def _whisper_audio(media_path):
+    """The audio as whisper takes it, decoded by ffmpeg, which runs apart from
+    this process (bin/confined): given a path, faster-whisper decodes it here."""
+    try:
+        wav_path = _extract_wav(media_path)
+    except subprocess.CalledProcessError as e:
+        reason = (e.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
+        raise RuntimeError("could not read the audio to transcribe"
+                           + (f" ({reason[0][-200:]})" if reason else "")) from e
+    try:
+        return _read_wav_16k(wav_path)
+    finally:
+        os.remove(wav_path)
+
+
 def _transcribe_with_whisper(media_path):
-    segments, info = run_whisper_transcription(media_path, **WHISPER_TRANSCRIBE_PARAMS)
+    segments, info = run_whisper_transcription(_whisper_audio(media_path),
+                                               **WHISPER_TRANSCRIBE_PARAMS)
 
     out_segments = []
     text_parts = []

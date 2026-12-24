@@ -9,7 +9,8 @@ import { getApiUrl } from '../config';
 import { apiFetch, apiJson, getToken, setToken, clearToken } from '../lib/api';
 import { track, identify, reset as resetAnalytics } from '../lib/analytics';
 import { report as reportAttribution } from '../lib/attribution';
-import { readPendingPlan } from '../lib/pendingPlan';
+import { reportAffiliate } from '../lib/affiliate';
+import { readPendingPlan, clearPendingPlan } from '../lib/pendingPlan';
 import { takeTabAfterLogin } from '../lib/tabAfterLogin';
 import { ensureMediaToken, clearMediaToken } from '../lib/mediaToken';
 
@@ -31,6 +32,41 @@ const readGoogleLogin = () => {
   return null;
 };
 
+// Email sign-in: the address a link was asked for from this browser, so the app
+// can name the account when one it did not ask for is opened here.
+const LINK_ASKED_KEY = 'os_link_asked';
+const LINK_ASKED_MAX_AGE_MS = 60 * 60 * 1000;
+
+// Set while SignedInNotice is up, so it is still there after a reload or on the
+// way back from the checkout. This tab only.
+const LINK_NOTICE_KEY = 'os_link_notice';
+const readLinkNotice = () => {
+  try { return sessionStorage.getItem(LINK_NOTICE_KEY) === '1'; } catch (_) { return false; }
+};
+
+// Dots and +tags aside: the server drops the ones a provider ignores.
+const looseEmail = (email) => {
+  const [local, domain] = String(email || '').trim().toLowerCase().split('@');
+  return `${local.split('+')[0].replace(/\./g, '')}@${domain}`;
+};
+
+const askedHereFor = (email) => {
+  try {
+    const asked = JSON.parse(localStorage.getItem(LINK_ASKED_KEY) || 'null');
+    localStorage.removeItem(LINK_ASKED_KEY);
+    return !!asked && Date.now() - asked.at < LINK_ASKED_MAX_AGE_MS
+      && looseEmail(asked.email) === looseEmail(email);
+  } catch (_) { return false; }
+};
+
+// A sign-in link for another account than the one signed in here switches this
+// browser to it: say whose account it is and let the person decide.
+const mayReplaceSession = (current, next) => {
+  if (!current?.email || !next?.email || current.email.toLowerCase() === next.email.toLowerCase()) return true;
+  return window.confirm(
+    `This link signs you in as ${next.email}. You are signed in as ${current.email}. Switch to ${next.email}?`);
+};
+
 const AuthContext = createContext(null);
 // eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => useContext(AuthContext);
@@ -40,6 +76,16 @@ export function AuthProvider({ children }) {
   const [me, setMe] = useState(null);           // /api/me payload, or null when signed out
   const [loading, setLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
+  // Signed in just now by a link this browser did not ask for: SignedInNotice
+  // says whose account it is.
+  const [linkFromElsewhere, setLinkFromElsewhere] = useState(readLinkNotice);
+  const showLinkNotice = useCallback((on) => {
+    try {
+      if (on) sessionStorage.setItem(LINK_NOTICE_KEY, '1');
+      else sessionStorage.removeItem(LINK_NOTICE_KEY);
+    } catch (_) { /* ignore */ }
+    setLinkFromElsewhere(on);
+  }, []);
 
   const refreshMe = useCallback(async () => {
     if (!getToken()) { setMe(null); return null; }
@@ -71,6 +117,7 @@ export function AuthProvider({ children }) {
 
     setSigningIn(true);
     let destination = '#app';
+    let fromElsewhere = false;
     try {
       if (kind === 'callback') {
         // Scrub the code/token from the URL immediately (replaceState, no new
@@ -96,14 +143,23 @@ export function AuthProvider({ children }) {
       } else if (kind === 'verify') {
         const ml = params.get('ml');
         if (ml) {
-          const data = await apiJson('/api/auth/magic-link/verify', {
+          const current = await refreshMe();   // null when nobody is signed in here
+          const verify = (body) => apiJson('/api/auth/magic-link/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token: ml }),
+            body: JSON.stringify({ token: ml, ...body }),
           });
-          if (data.token) setToken(data.token);
+          let data = await verify({ signed_in_as: current?.user?.email });
+          if (!mayReplaceSession(current?.user, data.user)) return true;   // stays as it was
+          // A link for another account comes back unused, to ask first.
+          if (!data.token) data = await verify();
+          if (data.token) {
+            setToken(data.token);
+            fromElsewhere = !current?.user && !askedHereFor(data.user?.email);
+          }
         }
       }
+      showLinkNotice(fromElsewhere);
       const signedInMe = await refreshMe();
       // This handler only runs on the auth redirect, so a resolved user here is
       // a fresh sign-in / sign-up — the top of the conversion funnel.
@@ -112,6 +168,7 @@ export function AuthProvider({ children }) {
         // Server-side twin of the Signup event: the one place we learn which
         // channel produced an account. Awaited but never allowed to throw.
         await reportAttribution(apiJson);
+        await reportAffiliate(apiJson);
       }
       // Everyone lands in the app. First-time (unpaid) sign-in gets the Clip
       // Generator tutorial, not a pricing dump — they need one successful job
@@ -120,6 +177,9 @@ export function AuthProvider({ children }) {
       const paid = ['starter', 'creator', 'pro'].includes(signedInMe?.plan);
       // A plan picked before signing in: back to pricing, which opens its checkout.
       if (signedInMe?.user && !paid && readPendingPlan()) destination = '#/pricing';
+      // Not on its own after a link this browser did not ask for: the plan is
+      // picked again there, under the notice that says whose account it is.
+      if (fromElsewhere) clearPendingPlan();
       // Signed in from a deep link (the clips-ready email → History): back to
       // that tab, without the first-run tutorial, which would pin the
       // generator on top of it.
@@ -141,7 +201,7 @@ export function AuthProvider({ children }) {
       window.location.hash = destination;
     }
     return true;
-  }, [refreshMe]);
+  }, [refreshMe, showLinkNotice]);
 
   useEffect(() => {
     (async () => {
@@ -168,6 +228,9 @@ export function AuthProvider({ children }) {
     });
     if (res.status === 429) throw new Error('Too many attempts. Try again in a few minutes.');
     if (!res.ok) throw new Error('Could not send sign-in link.');
+    try {
+      localStorage.setItem(LINK_ASKED_KEY, JSON.stringify({ email, at: Date.now() }));
+    } catch (_) { /* ignore */ }
     // The app-directory review account signs in with a password instead.
     const data = await res.json().catch(() => ({}));
     return { passwordRequired: !!data.password_required };
@@ -221,8 +284,9 @@ export function AuthProvider({ children }) {
     clearToken();
     clearMediaToken();
     setMe(null);
+    showLinkNotice(false);
     resetAnalytics();
-  }, []);
+  }, [showLinkNotice]);
 
   const balance = (me?.balance || me?.minutes)
     ? {
@@ -242,6 +306,8 @@ export function AuthProvider({ children }) {
     jobRetentionSeconds: config.jobRetentionSeconds || null,
     loading,
     signingIn,
+    linkFromElsewhere,
+    dismissLinkNotice: () => showLinkNotice(false),
     user: me?.user || null,
     me,
     plan: me?.plan || null,

@@ -592,11 +592,44 @@ def test_oauth_registration_is_rate_limited_per_ip(monkeypatch):
     ({"description": "x", "num_scripts": 500}, "num_scripts"),
     ({"description": "x", "num_scripts": 0}, "num_scripts"),
     ({"description": "x" * (config.SAAS_DESCRIPTION_MAX_CHARS + 1)}, "description"),
+    ({"url": "https://x.example/" + "a" * config.SAAS_URL_MAX_CHARS}, "url"),
+    ({"description": "x", "style": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "style"),
+    ({"description": "x", "language": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "language"),
+    ({"description": "x", "actor_gender": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "actor_gender"),
 ])
 def test_saasshorts_inputs_are_bounded(body, field):
     r = _call("post", "/api/saasshorts/analyze", json=body, headers={"X-Gemini-Key": "k"})
     assert r.status_code in (400, 413)
     assert field in r.json()["detail"]
+
+
+def test_saasshorts_analysis_has_an_hourly_budget_of_its_own(cloud_user, monkeypatch):
+    calls = []
+
+    async def _owner(request):
+        return cloud_user.id
+
+    async def _reserve(*a, **k):
+        return None
+
+    async def _key(request):
+        return "k"
+
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "_cloud_config", config)
+    monkeypatch.setattr(app_module, "_editor_action_times", {})
+    monkeypatch.setattr(app_module, "_owner_id", _owner)
+    monkeypatch.setattr(app_module, "resolve_gemini", _key)
+    monkeypatch.setattr(app_module, "reserve_managed_action", _reserve)
+    monkeypatch.setattr(app_module, "generate_scripts",
+                        lambda *a, **k: calls.append(a) or [{"title": "t"}])
+    monkeypatch.setattr(config, "EDITOR_ACTIONS_PER_HOUR", 2)
+    body = {"description": "A calendar app", "style": "story", "language": "es", "actor_gender": "male"}
+    codes = [_call("post", "/api/saasshorts/analyze", json=body).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    assert [c[3:] for c in calls] == [("story", "es", "male")] * 2
+    # The editor's own budget is untouched.
+    app_module._check_editor_rate(cloud_user.id)
 
 
 # --------------------------------------------------------------------------- #

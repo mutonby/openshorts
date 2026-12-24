@@ -90,3 +90,61 @@ def test_it_seeks_once_the_target_is_a_gop_away(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(frame_sampler)
+
+
+# --- read_apart: the same frames, from a process of their own ---------------
+
+def _apart(path, n, **kw):
+    with frame_sampler.read_apart(path, n, **kw) as (total, fps, frames):
+        return total, fps, list(frames)
+
+
+@pytest.mark.parametrize("n,offset", [(10, 0.0), (7, 0.5)])
+def test_read_apart_gives_the_frames_a_seek_gives(video, n, offset):
+    total, fps, got = _apart(video, n, offset=offset)
+    idx = [int((i + offset) * N_FRAMES / n) for i in range(n)]
+    assert (total, fps) == (N_FRAMES, 30.0)
+    assert [i for i, _f in got] == idx
+    _same([f for _i, f in got], _seek_read(video, idx))
+
+
+def test_read_apart_of_a_file_that_does_not_open_is_empty(tmp_path):
+    broken = tmp_path / "x.mp4"
+    broken.write_bytes(b"not a video")
+    assert _apart(str(broken), 5)[2] == []
+    assert _apart(str(tmp_path / "missing.mp4"), 5)[::2] == (0, [])
+
+
+def test_read_apart_gives_no_picture_past_the_limit(video):
+    assert _apart(video, 5, max_pixels=64 * 48)[2]
+    assert _apart(video, 5, max_pixels=64 * 48 - 1)[2] == []
+
+
+def test_read_apart_starts_confined_and_with_a_bare_environment(video, monkeypatch):
+    seen = {}
+    popen = frame_sampler.subprocess.Popen
+
+    def spy(cmd, **kw):
+        seen.update(kw["env"])
+        return popen(cmd[1:], **kw)
+
+    monkeypatch.setattr(frame_sampler, "confined", lambda cmd: ["confined", *cmd])
+    monkeypatch.setattr(frame_sampler.subprocess, "Popen", spy)
+    monkeypatch.setenv("JWT_SECRET", "value")
+    monkeypatch.setenv("GEMINI_API_KEY", "value")
+    monkeypatch.setenv("MEDIA_CONFINE", "1")
+    assert len(_apart(video, 5)[2]) == 5
+    assert {"PATH", "MEDIA_CONFINE"} <= set(seen) <= set(frame_sampler._APART_ENV)
+
+
+def test_read_apart_leaves_no_process_behind(video, monkeypatch):
+    started = []
+    popen = frame_sampler.subprocess.Popen
+    monkeypatch.setattr(frame_sampler.subprocess, "Popen",
+                        lambda *a, **k: started.append(popen(*a, **k)) or started[-1])
+    with frame_sampler.read_apart(video, 40) as (_total, _fps, frames):
+        next(frames)
+    with pytest.raises(RuntimeError):
+        with frame_sampler.read_apart(video, 40):
+            raise RuntimeError("the caller failed")
+    assert [p.returncode is not None for p in started] == [True, True]

@@ -1652,6 +1652,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     reason = youtube_non_video_reason(url)
     if reason:
         raise NotASingleVideo(f"This link is {reason}.")
+    # The one video the link names, which is what the cache files it under.
+    import source_cache
+    url = source_cache.canonical_url(url)
 
     print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
     print("📥 Downloading video from YouTube...")
@@ -1678,7 +1681,11 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         print("⚠️ YOUTUBE_COOKIES env var not found.")
     
     # Optional HTTP proxy. Set PROXY_URL to route downloads through it; unset
-    # (self-host) goes direct as before.
+    # (self-host) goes direct as before. For plain links only, the ones its
+    # ledger counts (cloud/proxy_ledger.may_use_paid).
+    from urllib.parse import unquote
+    if re.search(r"[\x00-\x1f]", unquote(url)):
+        allow_paid = False
     _proxy = (os.environ.get("PROXY_URL", "").strip() or None) if allow_paid else None
     if _proxy:
         print("🌐 Using proxy for download.")

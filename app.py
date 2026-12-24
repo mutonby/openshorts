@@ -17,11 +17,12 @@ import itertools
 import functools
 import heapq
 import asyncio
+import concurrent.futures
 import signal
 import socket
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
-from typing import Any, Dict, Optional, List
+from typing import Annotated, Any, Dict, Optional, List
 from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,6 +40,7 @@ import light_source
 import media_auth
 import remote_worker
 import source_cache
+from confine import confined
 import upload_media
 import yt_account
 import api_role as _api_role
@@ -122,6 +124,9 @@ CHILD_ENV_DENYLIST = frozenset({
     "LOG_ARCHIVE_ACCESS_KEY_ID", "LOG_ARCHIVE_SECRET_ACCESS_KEY",
     "R2_PRIVATE_SECRET",
     "TWITCH_EVENTSUB_SECRET",
+    # Reads xAI's billing. The API refreshes the balance (_llm_route_watch);
+    # a job goes by the figure it leaves in the shared state (llm_route).
+    "XAI_MANAGEMENT_KEY",
 })
 
 
@@ -413,6 +418,38 @@ async def _ai_edit_minutes(request, job_id=""):
         except Exception as e:
             print(f"⚠️ Could not record a free AI edit: {e}")
     return _cloud_config.EDITOR_ACTION_MINUTES
+
+
+# What a person asks for on a finished clip (edits, hooks, captions, recuts, pro
+# mode) runs on threads of its own, and so does what mostly waits for an outside
+# service (dubs, titles, thumbnails, scripts, actor pictures): the event loop's
+# default threads, which start the jobs and read their files, are never taken by
+# either. One account holds at most *_PER_ACCOUNT of them at once, well above
+# what anyone keeps running together, so there are always some left for the
+# rest; past that its request waits its turn, it is never refused.
+EDIT_THREADS, EDITS_PER_ACCOUNT = 24, 16
+REMOTE_THREADS, REMOTE_PER_ACCOUNT = 36, 12
+_edit_pool = concurrent.futures.ThreadPoolExecutor(EDIT_THREADS, thread_name_prefix="edit")
+_remote_pool = concurrent.futures.ThreadPoolExecutor(REMOTE_THREADS, thread_name_prefix="remote")
+_edit_turns: dict = {}  # (remote or not, owner id) -> asyncio.Semaphore
+
+
+async def _run_for(owner, fn, *args, remote=False):
+    """``fn(*args)`` on the threads of the edits (or of the outside services),
+    within the turns of the account ``owner``; self-host has no owner and no
+    limit."""
+    pool, limit = (_remote_pool, REMOTE_PER_ACCOUNT) if remote else (_edit_pool, EDITS_PER_ACCOUNT)
+    loop = asyncio.get_running_loop()
+    if not owner:
+        return await loop.run_in_executor(pool, fn, *args)
+    async with _edit_turns.setdefault((remote, str(owner)), asyncio.Semaphore(limit)):
+        return await loop.run_in_executor(pool, fn, *args)
+
+
+async def _run_edit(job_id, fn, *args, remote=False):
+    """``_run_for`` the account that owns ``job_id``. The caller has already
+    checked that the request comes from it."""
+    return await _run_for((jobs.get(job_id) or {}).get('user_id'), fn, *args, remote=remote)
 
 
 # Submissions per caller, before anything else of /api/process runs. A client
@@ -1810,27 +1847,31 @@ def _strip_burned_hook(output_dir, filename):
         filename = m.group(1)
 
 
-async def _deliver(request, job_id, filename):
-    """The name to serve for a freshly derived clip file: the file itself, or
-    on the free plan its ``wm_`` copy (``main.mark_delivery``).
+async def _marks_deliveries(request, job_id):
+    """Whether this caller is served the ``wm_`` copies of this job.
 
     Decided from the caller's plan right now, not from the job's flag: the
     flag is lost on a restart/restore, and a user who upgraded mid-session
     must get clean files from their next edit on. Self-host never marks."""
     if not BILLING_ENABLED:
-        return filename
+        return False
     user = await _user_from_request(request)
     if user is None or user.plan != "free" or getattr(user, "watermark_free", False):
-        return filename
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+        return False
     # Only jobs the pipeline rendered under this scheme (marker file). A job
     # from before it has the mark burned into its canonical, so every
     # derivative already carries one and a copy would stack a second.
-    if not watermarked.job_is_marked(output_dir):
+    return watermarked.job_is_marked(os.path.join(OUTPUT_DIR, job_id))
+
+
+async def _deliver(request, job_id, filename):
+    """The name to serve for a freshly derived clip file: the file itself, or
+    on the free plan its ``wm_`` copy (``main.mark_delivery``)."""
+    if not await _marks_deliveries(request, job_id):
         return filename
     import main as _main
-    marked = await asyncio.get_event_loop().run_in_executor(
-        None, _main.mark_delivery, os.path.join(output_dir, filename))
+    marked = await _run_edit(job_id, _main.mark_delivery,
+                             os.path.join(OUTPUT_DIR, job_id, filename))
     return os.path.basename(marked)
 
 
@@ -2559,7 +2600,10 @@ async def _llm_route_watch():
     while not _draining:
         try:
             for text in await asyncio.to_thread(llm_route.watch_tick):
-                await _alerts.notify(f"🧮 {text}")
+                if _alerts:
+                    await _alerts.notify(f"🧮 {text}")
+                else:
+                    print(f"🧮 {text}")
         except Exception as e:
             print(f"⚠️  LLM route watch error: {type(e).__name__}: {e}")
         await asyncio.sleep(interval)
@@ -3688,7 +3732,10 @@ async def _track_proxy_usage(job_id):
         except Exception as e:
             print(f"⚠️ proxy ledger failed for {job_id}: {e}")
     nbytes = job.get('proxy_bytes') or 0
-    if not nbytes:
+    if not nbytes or not BILLING_ENABLED:
+        return
+    from cloud.proxy_ledger import may_use_paid
+    if not may_use_paid(_job_source_url(job)):
         return
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     if _proxy_month["month"] != month:
@@ -4088,7 +4135,7 @@ def _archive_source_bg(job_id, job):
     async def _run():
         try:
             await _source_archive.archive_source(
-                owner, job_id, path, duration_probe=_source_duration_seconds)
+                owner, job_id, path, duration_probe=upload_media.picture_seconds)
         except Exception as e:
             print(f"⚠️  Source archive error for {job_id}: {e}")
 
@@ -4843,10 +4890,6 @@ async def lifespan(app: FastAPI):
         # a single job-failure alert is easy to miss and ingest stays broken
         # until someone tops the balance up.
         asyncio.create_task(_alerts.proxy_watch_loop())
-        # Text model calls routed to xAI (llm_route): keep the cached credit
-        # balance fresh for the job processes and say when the spending guard
-        # pauses or resumes them. Idle unless a stage is routed.
-        asyncio.create_task(_llm_route_watch())
         # One Telegram message a day with the figures and every alert that was
         # not urgent (cloud/alerts.hold); only the active instance sends it.
         _alerts.configure_digest(OUTPUT_DIR)
@@ -4868,6 +4911,10 @@ async def lifespan(app: FastAPI):
         from cloud import geoip as _geoip
         _geoip.start(OUTPUT_DIR, wanted=lambda: bool(_queue_mode.slow_countries())
                      and not _queue_mode.killed())
+    # Text model calls routed to xAI (llm_route): keep the cached credit
+    # balance fresh for the job processes and say when the spending guard
+    # pauses or resumes them. Idle unless a stage is routed.
+    asyncio.create_task(_llm_route_watch())
     yield
     # Cleanup (optional: cancel worker)
     if BILLING_ENABLED:
@@ -4916,6 +4963,11 @@ app.include_router(_mcp_server.router)
 import free_tools as _free_tools
 app.include_router(_free_tools.router)
 
+# How much of a request's body is read (inside CORS, so the browser sees the
+# 413 for what it is).
+import body_limit
+app.add_middleware(body_limit.BodyLimit, upload_bytes=MAX_FILE_SIZE_MB * 1024 * 1024)
+
 # Enable CORS for frontend. Cloud mode locks this down to the configured origins;
 # self-host keeps the permissive wildcard it has always used.
 app.add_middleware(
@@ -4932,6 +4984,10 @@ app.add_middleware(
 if BILLING_ENABLED:
     # Outside CORS: the support-ops routes never answer a browser.
     app.add_middleware(cloud.support_ops.CorsGuard)
+else:
+    # Outside CORS: another site's page gets no answer, not even to a preflight.
+    import local_origin
+    app.add_middleware(local_origin.LocalOrigin)
 app.add_middleware(robots_headers.NoindexDocs)
 
 import security_headers
@@ -5685,6 +5741,7 @@ async def _run_main(job_id, cmd, env, tick=None):
     nice = _job_nice()
     launch = (["nice", "-n", str(nice), *cmd]
               if nice and shutil.which("nice") else list(cmd))
+    launch = confined(launch)
     process = await asyncio.to_thread(
         subprocess.Popen,
         launch,
@@ -5692,7 +5749,7 @@ async def _run_main(job_id, cmd, env, tick=None):
         stderr=subprocess.STDOUT, # Merge stderr to stdout
         env=env,
         cwd=os.getcwd(),
-        preexec_fn=(_lower_priority if nice and launch[0] != "nice" else None),
+        preexec_fn=(_lower_priority if nice and "nice" not in launch[:2] else None),
     )
     # We need to capture logs in a thread because Popen isn't async
     t_log = threading.Thread(target=enqueue_output, args=(process.stdout, job_id))
@@ -6407,7 +6464,7 @@ async def _probe_youtube_quality(url: str) -> dict:
     def _run():
         try:
             proc = subprocess.run(
-                [sys.executable, QUALITY_PROBE_SCRIPT, "--url", url],
+                confined([sys.executable, QUALITY_PROBE_SCRIPT, "--url", url]),
                 capture_output=True, timeout=75, env=child_env(),
             )
             return json.loads(proc.stdout.decode(errors="replace").strip() or "{}")
@@ -7803,7 +7860,8 @@ async def download_all_clips(job_id: str, request: Request):
         filename = (os.path.basename(url.split('/')[-1]) if url
                     else _canonical_clip_file(output_dir, base_name, i))
         path = os.path.join(output_dir, filename)
-        if filename and os.path.exists(path):
+        # Only what /videos would serve too (_media_guard).
+        if filename and os.path.exists(path) and _media_guard(f"{job_id}/{filename}"):
             files.append((i, path))
 
     if not files:
@@ -7928,6 +7986,8 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
             if not keys:
                 raise HTTPException(status_code=502,
                                     detail="Project files are no longer available")
+            if all(os.path.exists(os.path.join(job_dir, os.path.basename(k))) for k in keys):
+                keys = []   # what is missing is not in the library either: nothing to bring
             # Download into a temp dir first so a partial failure never leaves a
             # half-restored job dir that the fast path would mistake for complete.
             tmp_dir = job_dir + ".restoring"
@@ -7962,7 +8022,7 @@ async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
                     os.rename(tmp_dir, job_dir)
             # Moves, a tree removal and a rename: in a thread, not on the loop.
             await asyncio.to_thread(_settle)
-            pulled = True
+            pulled = bool(keys)
 
         # Register (or refresh) the in-memory job — same shape as
         # _recover_jobs_from_disk, so every edit endpoint works unchanged.
@@ -8115,8 +8175,8 @@ async def edit_clip(
         # Edit the clip WITHOUT its burned captions, then put them back on top —
         # otherwise the captions are baked into the edit and the next subtitle
         # pass stacks a second layer over them (see _reapply_captions).
-        clean_name = await asyncio.to_thread(
-            _strip_burned_captions, os.path.join(OUTPUT_DIR, req.job_id), filename)
+        clean_name = await _run_edit(
+            req.job_id, _strip_burned_captions, os.path.join(OUTPUT_DIR, req.job_id), filename)
         had_captions = clean_name != filename
         if had_captions:
             filename = clean_name
@@ -8205,14 +8265,13 @@ async def edit_clip(
                         os.remove(temp_path)
 
         # Run in thread pool
-        loop = asyncio.get_event_loop()
-        plan = await loop.run_in_executor(None, run_edit)
+        plan = await _run_edit(req.job_id, run_edit)
 
         # Captions back on top, so the clip the user sees keeps them and the
         # clean edited file stays available for a later restyle.
         if had_captions:
-            recap = await loop.run_in_executor(
-                None, _reapply_captions, req.job_id, req.clip_index, output_path)
+            recap = await _run_edit(
+                req.job_id, _reapply_captions, req.job_id, req.clip_index, output_path)
             if recap:
                 edited_filename = os.path.basename(recap)
 
@@ -8370,26 +8429,6 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
 # Cost is about 7 KB of JSON per minute of speech, fetched once per editor open.
 
 
-def _source_duration_seconds(path):
-    """Probe a video's duration; None when it can't be read."""
-    cap = None
-    try:
-        import cv2
-        cap = cv2.VideoCapture(path)
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        # OpenCV reports -1/-1 for files it can't read — a naive truthiness
-        # check would turn that into a phantom 1.0s duration.
-        if fps > 0 and frames > 0:
-            return round(frames / fps, 3)
-    except Exception:
-        pass
-    finally:
-        if cap is not None:
-            cap.release()
-    return None
-
-
 def _clip_recipe_parts(clip):
     """(segments, canonical_range) for a clip — synthesized from the flat
     start/end for clips that were never recut."""
@@ -8429,7 +8468,8 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
     words = recut.transcript_words(transcript)
 
     source_path = _locate_source(job_id)
-    source_duration = _source_duration_seconds(source_path) if source_path else None
+    source_duration = (await asyncio.to_thread(upload_media.picture_seconds, source_path)
+                       if source_path else None)
     # Not on the server but archived in R2: still available, played from
     # there by /api/source and fetched back by the endpoints that cut from it.
     archived = None if source_path else await _archived_source(job_id)
@@ -8561,7 +8601,8 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
 
     _, canonical_range = _clip_recipe_parts(clip)
     source_path = _locate_source(req.job_id)
-    source_duration = _source_duration_seconds(source_path) if source_path else None
+    source_duration = (await asyncio.to_thread(upload_media.picture_seconds, source_path)
+                       if source_path else None)
     # Archived in R2 (paid plan) counts as available, but is only downloaded
     # below once the edit really needs it: a trim inside the range stays on
     # the fast path and never pulls the source back.
@@ -8649,8 +8690,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                            if v_transcript else None))
 
     try:
-        loop = asyncio.get_event_loop()
-        served_name, _clean_recut_name = await loop.run_in_executor(None, run_recut)
+        served_name, _clean_recut_name = await _run_edit(req.job_id, run_recut)
         served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
@@ -8827,12 +8867,11 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
     if not os.path.exists(os.path.join(output_dir, served)):
         raise HTTPException(status_code=404, detail="Video file not found")
     # Walk the layers back to the clean file, noting which ones to put back.
-    uncaptioned = await asyncio.to_thread(
-        _strip_burned_captions, output_dir, served, False)
+    uncaptioned = await _run_edit(
+        req.job_id, _strip_burned_captions, output_dir, served, False)
     had_captions = uncaptioned != _strip_watermark_copy(output_dir, served)
     base = _strip_burned_hook(output_dir, uncaptioned)
     had_hook = base != uncaptioned and bool((clip.get('auto_hook') or {}).get('text'))
-    loop = asyncio.get_event_loop()
 
     reservation_id = None
     reuse = None
@@ -8859,8 +8898,8 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
             except (TypeError, ValueError):
                 hook_seconds = 5.0
         try:
-            new_base, updates = await loop.run_in_executor(
-                None, lambda: pro_mode.convert(
+            new_base, updates = await _run_edit(
+                req.job_id, lambda: pro_mode.convert(
                     base_path, clean_name, clip, data.get('transcript') or {},
                     wait=PRO_WAIT_SECONDS, api_key=api_key, hook_seconds=hook_seconds,
                     caption_style=CAPTION_PRESETS["cine"] if had_captions else None))
@@ -8927,7 +8966,7 @@ async def _set_clip_mode_locked(req: ClipModeRequest, request: Request, job):
                     name = os.path.basename(recap)
             return name
 
-        final = reuse or await loop.run_in_executor(None, layer)
+        final = reuse or await _run_edit(req.job_id, layer)
         final = await _deliver(request, req.job_id, final)
         clip['video_url'] = f"/videos/{req.job_id}/{final}"
         write_json_atomic(json_files[0], data, indent=2)
@@ -9149,8 +9188,7 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
     lock = _scenes_locks.setdefault(job_id, asyncio.Lock())
     async with lock:
         try:
-            loop = asyncio.get_event_loop()
-            orig_w, orig_h, scenes_out, preview_name = await loop.run_in_executor(None, build)
+            orig_w, orig_h, scenes_out, preview_name = await _run_edit(job_id, build)
         except Exception as e:
             print(f"Scene listing error: {e}")
             raise _failed(e, "/api/clip/{job_id}/{clip_index}/scenes")
@@ -9290,8 +9328,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
                            if v_transcript else None))
 
     try:
-        loop = asyncio.get_event_loop()
-        served_name, _clean = await loop.run_in_executor(None, run)
+        served_name, _clean = await _run_edit(req.job_id, run)
         served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
@@ -9476,8 +9513,9 @@ async def generate_effects_config(
         def run_effects_generation():
             editor = VideoEditor(api_key=final_api_key)
 
-            # Create safe ASCII filename to avoid encoding issues
-            safe_filename = f"temp_effects_{req.job_id}.mp4"
+            # Create safe ASCII filename to avoid encoding issues. A dotfile of
+            # this request's own: a working copy, never something to serve.
+            safe_filename = f".temp_effects_{uuid.uuid4().hex}.mp4"
             safe_input_path = os.path.join(OUTPUT_DIR, req.job_id, safe_filename)
             shutil.copy(input_path, safe_input_path)
 
@@ -9532,8 +9570,7 @@ async def generate_effects_config(
                 if os.path.exists(safe_input_path):
                     os.remove(safe_input_path)
 
-        loop = asyncio.get_event_loop()
-        effects_config = await loop.run_in_executor(None, run_effects_generation)
+        effects_config = await _run_edit(req.job_id, run_effects_generation)
 
         if effects_config is None:
             raise HTTPException(status_code=500, detail="Failed to generate effects config from Gemini")
@@ -9637,7 +9674,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
              filename = f"{base_name}_clip_{req.clip_index+1}.mp4"
 
     # Re-subtitling must replace previous subtitles instead of burning over them.
-    filename = await asyncio.to_thread(_strip_burned_captions, output_dir, filename)
+    filename = await _run_edit(req.job_id, _strip_burned_captions, output_dir, filename)
 
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
@@ -9705,14 +9742,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                     return generate_srt_from_video(input_path, srt_path, style="karaoke", **karaoke_opts)
                 return generate_srt_from_video(input_path, srt_path)
 
-            loop = asyncio.get_event_loop()
             try:
-                success = await loop.run_in_executor(None, run_transcribe_srt)
+                success = await _run_edit(req.job_id, run_transcribe_srt)
             finally:
                 # The ASR models must not stay resident in the API process:
                 # they held 7.7 GB of VRAM idle (transcribe_backends.release_models).
                 import transcribe_backends
-                await loop.run_in_executor(None, transcribe_backends.release_models)
+                await asyncio.to_thread(transcribe_backends.release_models)
             if not success:
                 raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
 
@@ -9723,13 +9759,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                                font_name=req.font_name, font_color=req.font_color,
                                border_color=req.border_color, border_width=req.border_width,
                                bg_color=req.bg_color, bg_opacity=req.bg_opacity)
-            await loop.run_in_executor(None, run_burn)
+            await _run_edit(req.job_id, run_burn)
         else:
             # Same code path the hook / edit / recut re-burn uses, so the look
             # recorded below is the look that was burned here.
             brand_kit = await _user_brand_kit(request)
-            success = await asyncio.get_event_loop().run_in_executor(
-                None, _burn_caption_style, input_path, output_path, srt_path,
+            success = await _run_edit(
+                req.job_id, _burn_caption_style, input_path, output_path, srt_path,
                 sub_transcript, sub_start, sub_end, caption_style, seam_ranges, brand_kit)
             if not success:
                 raise HTTPException(status_code=400, detail="This clip has no speech to caption.")
@@ -9825,7 +9861,7 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
                f"_clip_{req.clip_index + 1}.mp4")
 
     # Same walk-back the burn path uses, so this undoes any number of restyles.
-    filename = await asyncio.to_thread(_strip_burned_captions, output_dir, filename)
+    filename = await _run_edit(req.job_id, _strip_burned_captions, output_dir, filename)
 
     if not os.path.exists(os.path.join(output_dir, filename)):
         raise HTTPException(status_code=404,
@@ -9942,8 +9978,7 @@ async def add_hook(req: HookRequest, request: Request):
                     font=req.font, layout_ranges=clip_data.get('layout_ranges'),
                     has_captions=had_captions)
 
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, run_hook)
+            await _run_edit(req.job_id, run_hook)
 
         except Exception as e:
             print(f"❌ Hook Error: {e}")
@@ -9956,8 +9991,8 @@ async def add_hook(req: HookRequest, request: Request):
 
     # Captions back on top (see /api/edit for the same invariant).
     if had_captions:
-        recap = await asyncio.get_event_loop().run_in_executor(
-            None, _reapply_captions, req.job_id, req.clip_index, output_path)
+        recap = await _run_edit(
+            req.job_id, _reapply_captions, req.job_id, req.clip_index, output_path)
         if recap:
             output_filename = os.path.basename(recap)
 
@@ -10066,10 +10101,17 @@ async def translate_clip(
         if not filename:
              base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
              filename = f"{base_name}_clip_{req.clip_index+1}.mp4"
+             if await _marks_deliveries(request, req.job_id):
+                 # The copy it is served already, not a new one of this file.
+                 filename = _served_clip_file(job, output_dir, base_name, clip_data,
+                                              req.clip_index)
 
     input_path = os.path.join(output_dir, filename)
     if not os.path.exists(input_path):
         raise HTTPException(status_code=404, detail=f"Video file not found: {os.path.basename(str(input_path))}")
+    # What leaves for the dubbing service is the file this account is served.
+    filename = await _deliver(request, req.job_id, filename)
+    input_path = os.path.join(output_dir, filename)
 
     # Output video with language suffix.
     # Safety: target_language is now validated against the SUPPORTED_LANGUAGES
@@ -10082,7 +10124,7 @@ async def translate_clip(
     output_path = os.path.join(output_dir, output_filename)
 
     try:
-        # Run translation in thread pool (blocking API calls)
+        # On the outside services' threads (blocking API calls)
         def run_translate():
             return translate_video(
                 video_path=input_path,
@@ -10092,8 +10134,7 @@ async def translate_clip(
                 source_language=req.source_language,
             )
 
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, run_translate)
+        await _run_edit(req.job_id, run_translate, remote=True)
 
     except Exception as e:
         print(f"❌ Translation Error: {e}")
@@ -10103,8 +10144,7 @@ async def translate_clip(
     # says so in a way a machine can read. Best-effort by design — see
     # ffmpeg_utils.mark_ai_generated.
     from ffmpeg_utils import mark_ai_generated
-    await loop.run_in_executor(
-        None, lambda: mark_ai_generated(output_path, "AI voice dubbing"))
+    await _run_edit(req.job_id, mark_ai_generated, output_path, "AI voice dubbing", remote=True)
 
     output_filename = await _deliver(request, req.job_id, output_filename)
 
@@ -11094,14 +11134,13 @@ async def thumbnail_upload(
                 thumbnail_sessions[session_id]["video_path"] = vpath
 
             from main import transcribe_video
-            loop = asyncio.get_event_loop()
             try:
-                transcript = await loop.run_in_executor(None, transcribe_video, vpath)
+                transcript = await _run_for(_thumb_owner, transcribe_video, vpath)
             finally:
                 # See transcribe_backends.release_models: the API process is
                 # long-lived and the GPU is shared with every running job.
                 import transcribe_backends
-                await loop.run_in_executor(None, transcribe_backends.release_models)
+                await asyncio.to_thread(transcribe_backends.release_models)
             segments = transcript.get("segments", [])
             duration = segments[-1]["end"] if segments else 0
 
@@ -11202,9 +11241,9 @@ async def thumbnail_analyze(
             video_path = await _download_thumbnail_source(
                 download_url, session_id, paid_allowed=paid_allowed, cap_minutes=source_minutes)
 
-        # Run analysis in thread pool (skips Whisper if pre_transcript is available)
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, analyze_video_for_titles, api_key, video_path, pre_transcript)
+        # Skips Whisper if pre_transcript is available
+        result = await _run_for(await _owner_id(request), analyze_video_for_titles,
+                                api_key, video_path, pre_transcript, remote=True)
 
         # Store/update session context
         if session_id not in thumbnail_sessions:
@@ -11345,14 +11384,14 @@ async def thumbnail_titles(
     del session["conversation"][:-_cloud_cfg().THUMBNAIL_CONVERSATION_MAX_TURNS]
 
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
+        result = await _run_for(
+            await _owner_id(request),
             refine_titles,
             api_key,
             session["context"],
             req.message,
-            session["conversation"]
+            session["conversation"],
+            remote=True,
         )
 
         new_titles = result.get("titles", [])
@@ -11454,14 +11493,14 @@ async def thumbnail_generate(
             if frame:
                 frame_reference = next((f for f in session.get("frames", []) if f["url"] == frame), None)
 
-        loop = asyncio.get_event_loop()
-        thumbnails = await loop.run_in_executor(
-            None,
+        thumbnails = await _run_for(
+            await _owner_id(request),
             functools.partial(
                 generate_thumbnail, api_key, title, session_id, face_path, bg_path,
                 extra_prompt, count, video_context, burn_text=burn_text,
                 thumbnail_text_hint=text_hint, language=language,
                 frame_reference=frame_reference),
+            remote=True,
         )
 
         if not thumbnails:
@@ -11506,12 +11545,11 @@ async def thumbnail_frames(session_id: str, request: Request):
     lock = session.setdefault("_frames_lock", asyncio.Lock())
     async with lock:
         if "frames" not in session:
-            loop = asyncio.get_event_loop()
             try:
-                # OpenCV decodes in this process: a linked video's picture
-                # size passes the upload limits first (uploads already did).
+                # A linked video passes the upload limits first (uploads
+                # already did).
                 await asyncio.to_thread(upload_media.inspect, video_path)
-                frames = await loop.run_in_executor(None, extract_face_frames, video_path, session_id)
+                frames = await _run_for(session.get("user_id"), extract_face_frames, video_path, session_id)
             except Exception as e:
                 print(f"❌ [Thumbnail] Frame extraction failed: {e}")
                 frames = []
@@ -11545,9 +11583,8 @@ async def thumbnail_describe(
         raise HTTPException(status_code=400, detail="No transcript segments available. Please analyze a video first.")
 
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
+        result = await _run_for(
+            await _owner_id(request),
             generate_youtube_description,
             api_key,
             req.title,
@@ -11555,6 +11592,7 @@ async def thumbnail_describe(
             session.get("language", "en"),
             session.get("video_duration", 0),
             _cloud_cfg().DESCRIBE_TRANSCRIPT_MAX_CHARS,
+            remote=True,
         )
         return {"description": result.get("description", "")}
 
@@ -11751,14 +11789,18 @@ async def saasshorts_analyze(
         raise HTTPException(status_code=400,
                             detail=f"num_scripts must be between 1 and {max_scripts}.")
     _check_text_length(req.description, _cloud_cfg().SAAS_DESCRIPTION_MAX_CHARS, "description")
+    _check_text_length(req.url, _cloud_cfg().SAAS_URL_MAX_CHARS, "url")
+    for field in ("style", "language", "actor_gender"):
+        _check_text_length(getattr(req, field), _cloud_cfg().SAAS_CHOICE_MAX_CHARS, field)
+    if BILLING_ENABLED:
+        # Its own hourly budget (EDITOR_ACTIONS_PER_HOUR, cloud.config).
+        _check_editor_rate(await _owner_id(request), bucket="saasshorts")
 
     # Meter the managed Gemini research/analysis (no-op for self-host).
     saas_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
     reservation_id = await reserve_managed_action(request, saas_minutes, "saasshorts", "saasshorts_analyze")
 
     try:
-        loop = asyncio.get_event_loop()
-
         def run_analysis():
             web_research = None
 
@@ -11786,7 +11828,7 @@ async def saasshorts_analyze(
                 "web_research": web_research,
             }
 
-        result = await loop.run_in_executor(None, run_analysis)
+        result = await _run_for(await _owner_id(request), run_analysis, remote=True)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         return result
@@ -11804,6 +11846,12 @@ class SaaSActorRequest(BaseModel):
     product_description: Optional[str] = None
 
 
+MAX_ACTOR_OPTIONS = 10  # pictures per request; the dashboard asks for 3
+
+# An actor's picture, uploaded or read from a link. It is held in memory whole.
+ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
 @app.post("/api/saasshorts/actor-upload")
 async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)):
     """Upload a custom actor image (stored locally only, not S3)."""
@@ -11816,7 +11864,6 @@ async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)
     try:
         # Bounded read: an actor image has no business being large. Cap it so an
         # anonymous caller can't stream a multi-GB body into RAM (OOM DoS).
-        ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
         content = await file.read(ACTOR_IMAGE_MAX_BYTES + 1)
         if len(content) > ACTOR_IMAGE_MAX_BYTES:
             raise HTTPException(status_code=413, detail="Image too large (max 25 MB)")
@@ -11894,7 +11941,7 @@ async def saasshorts_actor_options(
     req: SaaSActorRequest,
     request: Request,
     x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-    x_pixeldojo_key: Optional[str] = Header(None, alias="X-PixelDojo-Key"),
+    x_pixeldojo_key: Annotated[Optional[str], Header(alias="X-PixelDojo-Key")] = None,
 ):
     """Generate multiple actor image options for the user to choose from."""
     await require_managed_entitlement(request)
@@ -11909,34 +11956,25 @@ async def saasshorts_actor_options(
         job_id = str(uuid.uuid4())
         out_dir = os.path.join(OUTPUT_DIR, f"saas_actors_{job_id}")
         os.makedirs(out_dir, exist_ok=True)
-        _write_owner_marker(out_dir, await _owner_id(request))
+        owner = await _owner_id(request)
+        _write_owner_marker(out_dir, owner)
 
-        loop = asyncio.get_running_loop()
-        import functools
-        paths = await loop.run_in_executor(
-            None,
-            functools.partial(
-                generate_actor_images,
-                req.actor_description, fal_key, out_dir, "actor", req.num_options,
-                product_description=req.product_description, pixeldojo_key=x_pixeldojo_key,
-            ),
-        )
-
-        # Upload each actor image to public S3 with description
         desc = req.actor_description
         if req.product_description:
             desc += f" (holding {req.product_description})"
-        urls = []
-        owner_tag = _actor_owner_tag(await _owner_id(request))
-        for p in paths:
-            s3_url = upload_actor_to_s3(p, description=desc, owner_tag=owner_tag)
-            if s3_url:
-                urls.append(s3_url)
-            else:
-                # Fallback to local URL if S3 fails
-                urls.append(f"/videos/saas_actors_{job_id}/{os.path.basename(p)}")
+        owner_tag = _actor_owner_tag(owner)
+        count = min(max(1, req.num_options), MAX_ACTOR_OPTIONS)
 
-        return {"images": urls}
+        def make():
+            paths = generate_actor_images(
+                req.actor_description, fal_key, out_dir, "actor", count,
+                product_description=req.product_description, pixeldojo_key=x_pixeldojo_key)
+            # Upload each actor image to S3 with its description; a local URL
+            # when that fails.
+            return [upload_actor_to_s3(p, description=desc, owner_tag=owner_tag)
+                    or f"/videos/saas_actors_{job_id}/{os.path.basename(p)}" for p in paths]
+
+        return {"images": await _run_for(owner, make, remote=True)}
 
     except Exception as e:
         print(f"❌ [AI Shorts] saasshorts_actor_options failed: {type(e).__name__}: {e}")
@@ -12325,8 +12363,8 @@ async def saasshorts_generate(
     req: SaaSGenerateRequest,
     request: Request,
     x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-    x_pixeldojo_key: Optional[str] = Header(None, alias="X-PixelDojo-Key"),
     x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
+    x_pixeldojo_key: Annotated[Optional[str], Header(alias="X-PixelDojo-Key")] = None,
 ):
     """Generate a SaaS UGC video from a script. Returns a job_id for polling."""
     await require_managed_entitlement(request)
@@ -12381,6 +12419,9 @@ async def saasshorts_generate(
             _write_owner_marker(job_output_dir, saas_jobs[job_id]["user_id"])
 
     if not reused:
+        if req.retry_job_id and x_pixeldojo_key:
+            # A fresh directory loses the receipts and would bill the same shots again.
+            raise HTTPException(status_code=409, detail="This job has expired. Start a new video to generate it again.")
         job_id = str(uuid.uuid4())
         job_output_dir = os.path.join(OUTPUT_DIR, f"saas_{job_id}")
         os.makedirs(job_output_dir, exist_ok=True)
@@ -12407,16 +12448,18 @@ async def saasshorts_generate(
                 import ssrf_guard
                 safe_actor_url = assert_public_url(req.selected_actor_url)
                 with ssrf_guard.guarded(), httpx.Client(timeout=30.0) as client:
-                    resp = client.get(safe_actor_url)
-                if resp.status_code != 200:
+                    resp, image, whole = ssrf_guard.fetch_capped(
+                        client, safe_actor_url, ACTOR_IMAGE_MAX_BYTES)
+                if resp.status_code != 200 or not whole:
                     return None
                 with open(actor_local, "wb") as f:
-                    f.write(resp.content)
+                    f.write(image)
                 return actor_local
 
             try:
                 # Off the event loop: DNS check + a download of up to 30 s.
-                selected_actor_path = await asyncio.to_thread(_fetch_actor)
+                selected_actor_path = await _run_for(
+                    saas_jobs[job_id]["user_id"], _fetch_actor, remote=True)
             except Exception:
                 pass
         else:
@@ -12432,6 +12475,7 @@ async def saasshorts_generate(
         "voice_id": req.voice_id or "21m00Tcm4TlvDq8ikWAM",
         "actor_description": req.actor_description,
         "selected_actor_path": selected_actor_path,
+        "actor_selected": bool(req.selected_actor_url),
         "video_mode": req.video_mode,
     }
 

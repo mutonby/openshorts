@@ -91,3 +91,36 @@ class TestSkipStatics:
 
     def test_default_is_unchanged(self):
         assert plan(True, STATICS, PAID, True, skip_statics=False) == plan(True, STATICS, PAID, True)
+
+
+@pytest.mark.parametrize("url,paid", [
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", PAID),
+    ("https://youtu.be/dQw4w9WgXcQ?si=a%20b", PAID),
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&x=%0A", PAID),
+    ("https://rr1---sn-x.googlevideo.com/videoplayback?id=1", PAID),
+    ("https://www.youtube.com/clip/abc", PAID),
+    ("https://www.youtube.com/clip/abc?x=%0A", None),
+])
+def test_the_per_gb_proxy_takes_the_links_its_ledger_counts(monkeypatch, tmp_path, url, paid):
+    import security_utils
+    import yt_account
+    from cloud.proxy_ledger import may_use_paid
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
+    monkeypatch.setenv("YT_ACCOUNT_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(yt_account, "MIN_INTERVAL", 0.0)
+    monkeypatch.setenv("PROXY_URL", PAID)
+    monkeypatch.setenv("STATIC_PROXY_URLS", ",".join(STATICS))
+
+    class _Stop(Exception):
+        pass
+    got = []
+
+    def _plan(_direct, _statics, proxy, *_a, **k):
+        assert k["youtube"]
+        got.append(proxy)
+        raise _Stop
+    monkeypatch.setattr(main, "plan_download_attempts", _plan)
+    with pytest.raises(_Stop):
+        main._download_youtube_video(url, str(tmp_path))
+    assert got == [paid]
+    assert may_use_paid(url) is bool(paid)

@@ -159,30 +159,95 @@ def test_the_download_moves_off_a_signed_out_account(accounts, monkeypatch, tmp_
 
 # --- the watcher (cloud/alerts.py) --------------------------------------------
 
-def test_the_watcher_names_a_signed_out_account(accounts, monkeypatch):
+@pytest.fixture
+def watcher(accounts, monkeypatch):
+    """The watcher over two accounts and one static; ``pages`` says what the
+    watch page answers to each account's cookies."""
     from cloud import alerts
-    monkeypatch.setenv("YOUTUBE_COOKIES_2", DEAD.replace("dead", "dead2"))
-    monkeypatch.delenv("STATIC_PROXY_URLS", raising=False)
+    monkeypatch.setenv("STATIC_PROXY_URLS", "http://s1")
     monkeypatch.delenv("PROXY_URL", raising=False)
-    for d in (alerts._watch_down, alerts._watch_nag, alerts._watch_strikes):
+    states = (alerts._watch_down, alerts._watch_nag, alerts._watch_strikes)
+    for d in states:
         d.clear()
-    sent = []
+    sent, probed, pages = [], [], {0: True, 1: True}
 
     async def fake_alert(subject, body, **kw):
         sent.append((subject, body, kw.get("urgent")))
+
+    async def fake_probe(_url):
+        account = alerts._probe_account["index"]
+        probed.append(account)
+        alerts._session_seen["logged_in"] = pages[account]
+        return bool(pages[account]), "" if pages[account] else "LOGIN_REQUIRED"
     monkeypatch.setattr(alerts, "send_admin_alert", fake_alert)
-    monkeypatch.setattr(alerts, "_probe_cookies", lambda: None)
-    try:
-        asyncio.run(alerts.proxy_watch_tick())
-        assert sent == []
-        yt_account.note_signed_out(1, os.environ["YOUTUBE_COOKIES_2"].strip() + "\n")
-        asyncio.run(alerts.proxy_watch_tick())
-        assert len(sent) == 1
-        subject, body, urgent = sent[0]
-        assert "YouTube account 2 signed out" in subject and urgent
-        assert "private window" in body
-        asyncio.run(alerts.proxy_watch_tick())
-        assert len(sent) == 1                          # not again inside the nag window
-    finally:
-        for d in (alerts._watch_down, alerts._watch_nag, alerts._watch_strikes):
-            d.clear()
+    monkeypatch.setattr(alerts, "_probe_one", fake_probe)
+    yield types.SimpleNamespace(
+        tick=lambda: asyncio.run(alerts.proxy_watch_tick()),
+        sent=sent, probed=probed, pages=pages, alerts=alerts)
+    for d in states:
+        d.clear()
+    alerts._probe_account["index"] = 0
+
+
+def _set_aside(account):
+    yt_account.note_signed_out(account, yt_account.accounts()[account])
+
+
+@pytest.mark.parametrize("out", [0, 1])
+def test_the_watcher_is_silent_while_another_account_works(watcher, out):
+    _set_aside(out)
+    watcher.pages[out] = False
+    for _ in range(3):
+        watcher.tick()
+    assert watcher.sent == []
+    assert set(watcher.probed) == {1 - out}            # never judged by the dead one
+
+
+def test_a_session_only_the_probe_saw_ended_hands_over_to_the_next(watcher):
+    watcher.pages[0] = False
+    for _ in range(3):
+        watcher.tick()
+    assert watcher.sent == []                          # neither cookies nor "pool down"
+    assert watcher.probed == [0, 1] * 3
+
+
+def test_an_account_that_could_not_be_read_is_not_a_dead_one(watcher):
+    watcher.pages.update({0: False, 1: None})          # the second page never came
+    watcher.tick()
+    assert watcher.sent == []
+
+
+def _cookie_alerts(sent):
+    return [a for a in sent if "cookies expired" in a[0]]
+
+
+@pytest.mark.parametrize("seen_by_jobs", [(0, 1), (0,), ()])
+def test_the_watcher_pages_when_no_account_is_left(watcher, seen_by_jobs):
+    for i in seen_by_jobs:
+        _set_aside(i)
+    watcher.pages.update({0: False, 1: False})
+    watcher.tick()
+    (subject, body, urgent), = _cookie_alerts(watcher.sent)
+    assert urgent and "no account left" in subject and "private window" in body
+    watcher.tick()
+    assert len(_cookie_alerts(watcher.sent)) == 1      # not again inside the nag window
+
+
+def test_the_page_goes_out_without_static_proxies(watcher, monkeypatch):
+    monkeypatch.delenv("STATIC_PROXY_URLS", raising=False)
+    _set_aside(0)
+    watcher.tick()
+    assert watcher.sent == []
+    _set_aside(1)
+    watcher.tick()
+    assert len(_cookie_alerts(watcher.sent)) == 1
+
+
+def test_the_probe_sends_the_cookies_of_the_account_it_judges(accounts, monkeypatch):
+    from cloud import alerts
+    monkeypatch.setattr(alerts, "_static_cookie_src", None)
+    monkeypatch.setattr(alerts, "_static_cookie_jar", None)
+    for index, value in ((0, "dead"), (1, "live")):
+        monkeypatch.setitem(alerts._probe_account, "index", index)
+        jar = {c.name: c.value for c in alerts._probe_cookies()}
+        assert jar["LOGIN_INFO"] == value

@@ -143,6 +143,28 @@ class TestActorStorage:
         assert mine[0]["url"].startswith("https://signed.example/private/actors/me/")
         assert not any("/them/" in i["url"] for i in mine)
 
+    def test_captions_are_read_in_parallel_and_stay_with_their_actor(self, s3, monkeypatch):
+        import threading
+        mod, fake = s3
+        for i in range(7):
+            fake.put_object(Bucket="b", Key=f"avatars/p{i}.png", Body=b"img")
+            fake.put_object(Bucket="b", Key=f"avatars/p{i}.json",
+                            Body=json.dumps({"description": f"person {i}"}).encode())
+        fake.put_object(Bucket="b", Key="avatars/nocaption.png", Body=b"img")
+        # 8 captions (one comes with the fixture), each waiting for three others: one after
+        # another this would time out.
+        together = threading.Barrier(4, timeout=5)
+        real = mod._read_description
+
+        def read(store, key):
+            together.wait()
+            return real(store, key)
+
+        monkeypatch.setattr(mod, "_read_description", read)
+        captions = {i["key"]: i["description"] for i in mod.list_actor_gallery()}
+        assert {f"avatars/p{i}.png": f"person {i}" for i in range(7)}.items() <= captions.items()
+        assert captions["avatars/nocaption.png"] == ""
+
     def test_shared_gallery_is_read_from_s3_once_per_ttl(self, s3, monkeypatch):
         mod, fake = s3
         clock = [1000.0]

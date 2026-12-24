@@ -357,6 +357,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
           script: scriptToSend,
           voice_id: selectedVoice,
           actor_description: actorDescription || undefined,
+          selected_actor_url: usePixelDojo ? selectedActor : undefined,
           retry_job_id: jobId,
           video_mode: videoMode,
           share_to_gallery: shareToGallery,
@@ -1093,7 +1094,7 @@ export default function SaaShortsTab({ geminiApiKey, elevenLabsKey, falKey, uplo
                             selectedActor === imgUrl ? 'border-brass' : 'border-rule hover:border-rule2'
                           }`}
                         >
-                          <img src={imgUrl} alt={`New ${i+1}`} className="w-full h-full object-cover" />
+                          <img src={getApiUrl(imgUrl)} alt={`New ${i+1}`} className="w-full h-full object-cover" />
                           {selectedActor === imgUrl && (
                             <div className="absolute top-2 right-2 w-6 h-6 bg-brass rounded-full flex items-center justify-center">
                               <Check size={12} className="text-brassink" />

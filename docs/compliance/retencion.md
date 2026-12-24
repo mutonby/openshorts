@@ -44,7 +44,7 @@ trabajo, es decir una hora después de la *última* subida de cualquier usuario.
 
 | Qué | Plazo | Dónde se aplica |
 |---|---|---|
-| `users`, `subscriptions`, `credit_topups`, `usage_ledger`, `projects`, `user_videos`, `api_keys`, `upload_post_profiles`, `signup_attribution`, `oauth_codes`, `clip_expiry_warnings` | Mientras exista la cuenta; **inmediato** al borrarla | `cloud/account.USER_OWNED_TABLES` |
+| `users`, `subscriptions`, `credit_topups`, `usage_ledger`, `projects`, `user_videos`, `api_keys`, `upload_post_profiles`, `signup_attribution`, `affiliate_referrals`, `oauth_codes`, `clip_expiry_warnings` | Mientras exista la cuenta; **inmediato** al borrarla | `cloud/account.USER_OWNED_TABLES` |
 | `magic_link_tokens` (incluye la IP que pidió el enlace) | **30 días** | `cloud/auth.py` |
 | **Declaración de derechos** (IP truncada a /24, user-agent, fecha, origen) | Con el proyecto al que pertenece → hasta 5 años, y se borra con la cuenta | `app.py` (captura) → `cloud/videos.archive_job` → `Project.state.rights_attestation` |
 | `account_deletions` (sha256 del email, sin la dirección) | **5 años** | `DELETION_LOG_RETENTION_DAYS` |
@@ -58,6 +58,7 @@ trabajo, es decir una hora después de la *última* subida de cualquier usuario.
 | Token de sesión (JWT) | 30 días o hasta cerrar sesión | `dashboard/src/lib/api.js` |
 | Token de medios (para descargar tus propios clips) | 12 h, se renueva solo | `dashboard/src/lib/mediaToken.js`, `MEDIA_TOKEN_TTL_SECONDS` |
 | Decisión sobre cookies | Hasta que la cambies, o hasta que cambie la versión del banner | `dashboard/src/lib/consent.js` |
+| Enlace de afiliado por el que llegaste (código y hora; solo con la categoría de marketing aceptada) | 60 días, o hasta que crees la cuenta o retires el consentimiento | `dashboard/src/lib/affiliate.js` |
 | Preferencias de interfaz, atribución de primera visita | Hasta que borres los datos del sitio | `dashboard/src/lib/attribution.js` |
 | Claves BYOK de proveedores de IA | Hasta que las borres. **Ofuscadas, no cifradas** | `dashboard/src/App.jsx` |
 

@@ -38,6 +38,8 @@ import wave
 
 import numpy as np
 
+from confine import confined
+
 SAMPLE_RATE = 48000
 
 # --- cuts ---------------------------------------------------------------------
@@ -971,7 +973,7 @@ def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seco
     with slot(wait):
         try:
             result = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), clip_path, out_path],
+                confined([sys.executable, os.path.abspath(__file__), clip_path, out_path]),
                 input=json.dumps({"words": list(words), "ranges": list(ranges or []),
                                   "titles": list(titles or []),
                                   "hook_seconds": float(hook_seconds or 0)}).encode(),

@@ -203,6 +203,7 @@ def test_a_job_starts_through_nice_without_a_preexec_fn(monkeypatch):
     monkeypatch.setattr(app_module, "threading", types.SimpleNamespace(
         Thread=lambda **kw: fake_thread(), Lock=app_module.threading.Lock))
     monkeypatch.setenv("JOB_NICE", "10")
-    monkeypatch.setattr(app_module.shutil, "which", lambda name: "/usr/bin/nice")
+    monkeypatch.setattr(app_module.shutil, "which",
+                        lambda name: "/usr/bin/nice" if name == "nice" else None)
     asyncio.run(app_module._run_main("j", ["python", "main.py"], {}))
     assert seen["cmd"][:3] == ["nice", "-n", "10"] and seen["preexec"] is None
