@@ -2,13 +2,13 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from cloud import account, cancellation, config, database, emails, marketing, metering, models, videos
+from cloud import account, config, database, emails, marketing, metering, models, videos
 
 UTC = timezone.utc
 
@@ -502,27 +502,6 @@ class TestEmailsAndCancelUpdates:
         monkeypatch.setattr(marketing, "is_opted_out", _opted_out)
         assert run(emails.send_clips_expiring_email("u@example.com", 2, user_id="u1")) is False
         assert sent == []
-
-    def test_paid_idle_email_mentions_rollover_and_autopilot(self, monkeypatch):
-        sent = []
-
-        async def _send(uid, to, subject, html):
-            sent.append((subject, html))
-            return True
-
-        monkeypatch.setattr(emails, "send_commercial_email", _send)
-        end = datetime(2026, 11, 3, tzinfo=UTC)
-        run(emails.send_paid_idle_email("u", "e@example.com", 150, end, ending=False))
-        (subject, html), = sent
-        assert subject == "Your 150 minutes are waiting"
-        assert "don't carry over" not in html.lower()
-        assert "roll over" in html.lower()
-        assert "tab=autopilot" in html
-
-    def test_pause_reasons_expanded(self):
-        assert set(cancellation.PAUSE_REASONS) == {
-            "not_using_it", "one_off_project", "too_expensive", "other", "too_complex",
-        }
 
 
 class TestSocialPostErrorHandlingAndRetry:

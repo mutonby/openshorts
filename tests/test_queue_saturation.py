@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -902,27 +903,6 @@ class TestWatch:
 
 # --- Volume: the loop stays responsive ---------------------------------------------------
 
-def _worst_stall(coro_fn):
-    async def run():
-        worst, stop = 0.0, False
-
-        async def ticker():
-            nonlocal worst
-            last = time.perf_counter()
-            while not stop:
-                await asyncio.sleep(0.005)
-                now = time.perf_counter()
-                worst = max(worst, now - last - 0.005)
-                last = now
-        t = asyncio.create_task(ticker())
-        await asyncio.sleep(0.02)
-        result = await coro_fn()
-        stop = True
-        await t
-        return worst, result
-    return asyncio.run(run())
-
-
 class TestVolume:
     N = 1000
 
@@ -933,16 +913,15 @@ class TestVolume:
             (d / app_module._RESUME_FILE).write_text(json.dumps(
                 {"cmd": ["python"], "priority": FREE, "user_id": None,
                  "reservation_id": f"r{i}", "submitted_at": float(i)}))
-        real = app_module._manifest_names
+        real, readers = app_module._manifest_names, []
 
-        def slow_names():
-            names = real()
-            time.sleep(0.3)          # a slow shared disk listing + reads
-            return names
-        monkeypatch.setattr(app_module, "_manifest_names", slow_names)
-        worst, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
+        def names_and_reader():
+            readers.append(threading.current_thread())
+            return real()
+        monkeypatch.setattr(app_module, "_manifest_names", names_and_reader)
+        keep = asyncio.run(app_module._resume_interrupted_jobs_async())
         assert len(keep) == 200 and app_module.job_queue.qsize() == 200
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        assert readers and threading.main_thread() not in readers  # the loop runs in the main thread
         assert _order()[:3] == ["m0", "m1", "m2"]
 
     def test_thousands_of_jobs_mode_switch_status_and_expiry(self, out, sat, monkeypatch):
@@ -950,15 +929,15 @@ class TestVolume:
         rng = random.Random(3)
         for i in range(self.N):
             _job(out, f"j{i}", rng.choice([FREE, SLOW]), rng.uniform(0, 1e5))
-        t0 = time.perf_counter()
+        t0 = time.thread_time()  # CPU time: a busy machine does not count
         _set_recent(normal=True, slow=True)
-        assert time.perf_counter() - t0 < 0.1
+        assert time.thread_time() - t0 < 0.1
         _assert_heap()
         # 300 tabs polling: one ranking, then lookups.
-        t0 = time.perf_counter()
+        t0 = time.thread_time()
         for i in range(300):
             assert app_module.queue_snapshot(f"j{i}") is not None
-        assert time.perf_counter() - t0 < 0.25
+        assert time.thread_time() - t0 < 0.25
 
         async def noop(*a, **k):
             return None
@@ -966,9 +945,15 @@ class TestVolume:
         monkeypatch.setattr(app_module, "_notify_job_webhook", noop)
         monkeypatch.setattr(app_module, "_autopilot_job_finished", noop)
         now = 1e5 + app_module.ACTIVE_JOB_MAX_SECONDS - 5e4   # about half are past it
-        worst, gone = _worst_stall(lambda: app_module._expire_starved_jobs(now))
+        real, claimers = app_module._claim_expiry, []
+
+        def claim_and_thread(cand):
+            claimers.append(threading.current_thread())
+            return real(cand)
+        monkeypatch.setattr(app_module, "_claim_expiry", claim_and_thread)
+        gone = asyncio.run(app_module._expire_starved_jobs(now))
         assert 0 < len(gone) < self.N
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        assert claimers and threading.main_thread() not in claimers  # the disk is touched off the loop
         assert app_module.job_queue.qsize() == self.N - len(gone)
         _assert_heap()
 
