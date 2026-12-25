@@ -21,18 +21,18 @@ jobs:
     env:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/openshorts_test
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
       # A throwaway Postgres for the tests that need the real schema (citext,
       # jsonb, row locks), e.g. tests/test_support_ops.py. They skip without it.
       # Started in the background, not as a service: the image is pulled while
-      # Python and the dependencies are installed.
+      # the code, Python and the dependencies are set up.
       - name: Start Postgres (background)
         run: |
           nohup docker run -d --name postgres -p 127.0.0.1:5432:5432 \
             -e POSTGRES_PASSWORD=test -e POSTGRES_DB=openshorts_test \
             postgres:17-alpine > "$RUNNER_TEMP/postgres.log" 2>&1 &
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -46,9 +46,11 @@ jobs:
       # modules, fastapi/boto3/PyJWT/python-multipart cover importing app.py
       # for the MCP endpoint tests, google-genai covers gemini_worker, asyncpg
       # reaches the Postgres service.
+      # --compile-bytecode: otherwise every test worker compiles the same
+      # packages again when it starts.
       - name: Install test dependencies
         run: >
-          uv pip install --system pytest pytest-xdist pillow httpx pydantic
+          uv pip install --system --compile-bytecode pytest pytest-xdist pillow httpx pydantic
           sqlalchemy greenlet numpy opencv-python-headless python-dotenv
           google-genai fastapi boto3 PyJWT email-validator python-multipart asyncpg
       # Over TCP: while the image initializes, only its unix socket answers.
