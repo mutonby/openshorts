@@ -2831,6 +2831,7 @@ function App() {
         uploadPostKey={uploadPostKey}
         uploadUserId={uploadUserId}
         isManaged={isManaged}
+        onOpenCalendar={handleOpenCalendar}
       />
 
       {/* Pre-flight quality gate */}
