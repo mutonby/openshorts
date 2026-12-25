@@ -3134,6 +3134,186 @@ ${trademarkNote('World of Warcraft, Warcraft, Blizzard and Twitch', 'Blizzard En
   ],
 })
 
+/* /harry-potter-clips: HBO's Harry Potter and the Philosopher's Stone started
+ * on 25 December 2026. The page is for people who talk about the show
+ * (reactions, reviews, recaps, podcasts), not for cutting up the episodes:
+ * those belong to Warner Bros., which confirmed copyright strikes against a
+ * fan channel in November 2026, and the page says so. The schedule comes from
+ * HBO's own release and help page; when the season ends (7 February 2027) or a
+ * second one is dated, update the schedule and the opening paragraph.
+ */
+const HP_CHECKED = '25 December 2026'
+const HP_RELEASE_URL = 'https://press.wbd.com/us/media-release/hbo-unveils-official-trailer-harry-potter-and-philosophers-stone'
+const HP_HELP_URL = 'https://help.hbomax.com/us/Answer/Detail/000002823'
+const HP_STRIKES_URL = 'https://www.dexerto.com/youtube/harry-potter-youtuber-loses-entire-channel-after-warner-bros-copyright-strikes-malfoid-videos-3431119/'
+const YT_FAIR_USE_URL = 'https://support.google.com/youtube/answer/9783148'
+
+const HP_SCHEDULE = [
+  ['1 and 2', 'Fri 25 Dec 2026', '3:00 am ET'],
+  ['3', 'Sun 3 Jan 2027', '8:00 pm ET'],
+  ['4', 'Sun 10 Jan 2027', '8:00 pm ET'],
+  ['5', 'Sun 17 Jan 2027', '8:00 pm ET'],
+  ['6', 'Sun 24 Jan 2027', '8:00 pm ET'],
+  ['7', 'Sun 31 Jan 2027', '8:00 pm ET'],
+  ['8 (finale)', 'Sun 7 Feb 2027', '8:00 pm ET'],
+]
+const hpScheduleTable = `<table>
+<thead><tr><th>Episode</th><th>Date</th><th>Time</th></tr></thead>
+<tbody>${HP_SCHEDULE.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+</table>`
+
+const hpSteps = [
+  ['Record your own video', 'A reaction, a review, a recap or a podcast about the episode, with your voice on it. Sources need at least 45 seconds of material.'],
+  ['Paste the link or upload the file', 'A YouTube link, a Twitch VOD link, or the file from your camera, phone or OBS.'],
+  ['Pick the stretch if it is long', 'Use "clip only part of it" to set a start and an end. Only that stretch is downloaded, analysed and billed.'],
+  ['Let the AI pick the moments', 'Gemini ranks the transcript for passages that stand alone and cuts them into 15 to 60 second vertical clips, with captions and a hook.'],
+  ['Check for spoilers, then post', 'Watch each clip, fix the cut or the hook in the editor, then download it or, on a paid plan, post it to TikTok, YouTube Shorts and Instagram Reels.'],
+]
+
+const hpQa = [
+  {
+    q: 'How do I turn a Harry Potter reaction or review into Shorts?',
+    a: 'Paste the YouTube link of your reaction, review or podcast into OpenShorts, or upload the file. It reads what you said, picks the passages that make sense on their own, and cuts them into 15 to 60 second vertical clips with captions and a hook, ready for TikTok, YouTube Shorts and Instagram Reels.',
+    detail: `${ol(hpSteps.map(([n, t]) => `<strong>${esc(n)}.</strong> ${esc(t)}`))}`,
+  },
+  {
+    q: 'When do new episodes of the Harry Potter series come out?',
+    a: 'The first two episodes of Harry Potter and the Philosopher\'s Stone came out on 25 December 2026 on HBO and HBO Max. Episode 3 follows on Sunday 3 January 2027 at 8 p.m. ET, then one episode every Sunday until the finale on 7 February. The season has eight episodes.',
+    detail: `${hpScheduleTable}
+<p>Dates and times are HBO's, for the United States (checked ${HP_CHECKED});
+at 8 p.m. in New York it is already Monday in Europe. For a channel that covers
+the show, that is one long video a week, and the clips from it can fill the days
+until the next episode.</p>`,
+  },
+  {
+    q: 'Can I clip the Harry Potter episodes themselves?',
+    a: 'No. The episodes belong to HBO and Warner Bros., and posting scenes from them without permission is copyright infringement. An HBO Max link does not work in OpenShorts either: the streams are copy protected and the tool does not get around that. Clip the video you made about the episode instead.',
+    detail: `<p>The same goes for somebody else's reaction or podcast: clip it only if
+its owner said yes, for example because you edit for them. You confirm that you
+have the rights to a video when you submit it.</p>`,
+  },
+  {
+    q: 'Will Warner Bros. take down my Harry Potter videos?',
+    a: 'It can. In November 2026 Warner Bros. confirmed it had sent the copyright notices behind the removal of a YouTube channel that made Harry Potter fan videos. That channel published fan-made scenes, not reviews, but nobody outside the company can promise you where the line is. The less of the show in your clip, the lower the risk.',
+    detail: `<p>The case was reported by <a href="${HP_STRIKES_URL}" rel="noopener">Dexerto</a>
+on 24 November 2026, which also says it is unclear which elements of the videos
+prompted the notices, and that the channel's owner has asked Warner Bros. to
+publish clear rules for fan content. In practice, a clip where you are on
+camera talking, with no footage and no soundtrack from the series, uses the
+least of what Warner Bros. owns.</p>`,
+  },
+  {
+    q: 'Are reaction videos fair use?',
+    a: 'Sometimes, and only a court can say for certain. YouTube\'s help page lists commentary and criticism as common examples of fair use in the United States, and says that adding new meaning counts for more than copying. It also says that crediting the owner or writing "no infringement intended" does not protect you.',
+    detail: `<p>YouTube names four factors a US judge weighs: the purpose of the use, the
+nature of the work, how much of it you took, and the effect on its market. A
+fictional series is harder ground than a factual one, and even a short extract
+can be too much if it is the heart of the work. Other countries have their own
+rules. This matters more in a short than in a long video: 20 seconds of scene
+with your face in a corner is mostly scene, while 20 seconds of your argument
+about it is yours. This is general information, not legal advice; the
+<a href="${YT_FAIR_USE_URL}" rel="noopener">YouTube page</a> is worth reading in full.</p>`,
+  },
+  {
+    q: 'What does a reaction or a podcast look like in vertical?',
+    a: 'It depends on what is in the frame. One person talking is followed by the crop. Two hosts in the same shot are stacked, one in each half, with the captions on the seam between them. A screen with your webcam in a corner becomes the screen on top and your face, enlarged, below.',
+    detail: `${demoBlock('split')}
+<p>The layout is chosen by itself when it is left on <strong>auto</strong>, and
+the reframe editor lets you draw the crop by hand for a scene it got wrong. The
+<a href="/podcast-to-shorts">podcast to Shorts</a> page goes further into
+two-person shows, and <a href="/auto-reframe">auto reframe</a> into the
+rest.</p>`,
+  },
+  {
+    q: 'Which Harry Potter moments work as shorts?',
+    a: 'One clear opinion that a stranger can follow without the rest of the video: a change from the book you loved or hated, a casting verdict, a theory about what comes next, a detail other viewers missed, a disagreement with your co-host. A scene-by-scene recap rarely works, because each part needs the one before it.',
+    detail: `<p>OpenShorts has no rules about Harry Potter. It ranks every stretch of your
+transcript for how well it would play to someone who was not there, so saying
+the point in one go, with the name of the character or the scene in the sentence,
+gives it better material than "that part was great".</p>`,
+  },
+  {
+    q: 'How do I avoid spoilers in my clips?',
+    a: 'Watch every clip before you post it, because the AI does not know what counts as a spoiler. Check the hook too: it is written on the first seconds of the picture, where people see it before they can scroll away. You can rewrite the hook, trim the cut or simply leave that clip out.',
+    detail: `<p>The books have been out for decades, but the changes the series makes to
+them are new, and plenty of viewers will watch days after each Sunday. If a clip
+gives away something from the latest episode, say the episode number in the hook
+or hold it back for a few days.</p>`,
+  },
+  {
+    q: 'Can it clip my weekly episode review automatically?',
+    a: 'Yes, on the paid plans. Connect your YouTube channel in the Autopilot tab and it checks for new videos about once an hour, clips each one, and emails you when the clips are ready. With autopublish on, it schedules the best ones, one a day, on the accounts you choose.',
+    detail: `<p>Autopilot clips the first 30 minutes of each video by default (you can set
+10 to 90), one automatic video a day, and only videos published after you switch
+it on. For a show with spoilers, leave autopublish off and approve the clips
+yourself. The <a href="/platforms/youtube#autopilot">Autopilot section of the
+YouTube clipper</a> has all the rules.</p>`,
+  },
+  {
+    q: 'How much does it cost?',
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    detail: `<p>January 2027 has five episode Sundays. A 30-minute review of each is 150
+minutes of source video, and the $${STARTER.monthly.price}/month plan includes
+${STARTER.monthly.minutes}. An hour-long podcast every week needs the
+$${CREATOR.monthly.price} plan, with ${CREATOR.monthly.minutes} minutes. All plans
+are on the <a href="/pricing">pricing page</a>.</p>`,
+  },
+]
+
+const harryPotterClips = () => ({
+  path: '/harry-potter-clips',
+  title: withBrand('Harry Potter Series Clips: Reactions Into Shorts'),
+  description:
+    `Turn your Harry Potter series reactions, reviews and podcasts into TikToks, Shorts and Reels, with the episode dates. From $${CLOUD.lowPrice}/month, or self-host free.`,
+  h1: 'Harry Potter series clips: turn your reactions and reviews into Shorts',
+  lede: `HBO's Harry Potter series is out. OpenShorts turns the video you make about it, a reaction, a review or a podcast, into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'Harry Potter series clips' }],
+  published: '2026-12-25',
+  updated: '2026-12-25',
+  pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'Link to your reaction, review or podcast' },
+  related: ['/podcast-to-shorts', '/platforms/youtube-shorts', '/auto-reframe', '/platforms/tiktok'],
+  tldr: [
+    'Harry Potter and the Philosopher\'s Stone started on 25 December 2026 with two episodes, and a new one arrives every Sunday from 3 January to 7 February 2027. If you talk about it on camera or on a podcast, each long video holds several short ones.',
+    'This page is about clipping your own video, not the episodes. Those belong to Warner Bros., which has had fan videos removed from YouTube, so below you will also find what is known about copyright and reactions.',
+  ],
+  body: `
+${ytEmbed('5wUzpKCAD6k', 'Harry Potter and the Philosopher\'s Stone | Official Final Trailer | HBO Max', 'The final trailer of Harry Potter and the Philosopher\'s Stone, from the official <a href="https://www.youtube.com/@hbomax" rel="noopener">HBO Max</a> YouTube channel.')}
+
+${qaSections(hpQa)}
+
+<h2>What it does not do</h2>
+<ul>
+<li><strong>It does not download or clip HBO Max episodes.</strong> Bring a video you made or have permission to use.</li>
+<li><strong>It does not generate Harry Potter scenes or characters.</strong> The clips are cut from your footage.</li>
+<li><strong>It does not protect you from a copyright claim.</strong> Cropping, captions and a hook do not change who owns a scene.</li>
+<li><strong>It does not recognise spoilers.</strong> Review each clip before it goes out.</li>
+<li><strong>Free clips carry a watermark.</strong> Upgrading removes it from clips already made.</li>
+</ul>
+
+${sources([
+  `Premiere, episode count and Sunday schedule: Warner Bros. Discovery, <a href="${HP_RELEASE_URL}" rel="noopener">HBO's trailer release for Harry Potter and the Philosopher's Stone</a>, and <a href="${HP_HELP_URL}" rel="noopener">HBO Max Help</a>. Both checked ${HP_CHECKED}.`,
+  `Copyright notices against a fan channel: <a href="${HP_STRIKES_URL}" rel="noopener">Dexerto</a>, 24 November 2026, checked ${HP_CHECKED}.`,
+  `Fair use: YouTube Help, <a href="${YT_FAIR_USE_URL}" rel="noopener">Fair use on YouTube</a>, checked ${HP_CHECKED}.`,
+  'Layouts: <code>split_layout.py</code>, <code>camera_inset.py</code> and <code>reframe_v2.py</code>; Autopilot rules: <code>cloud/autopilot.py</code>.',
+  `OpenShorts plan minutes: <a href="/pricing">pricing</a>. Source: <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+])}
+${trademarkNote('Harry Potter, HBO and HBO Max', 'Warner Bros., HBO or J.K. Rowling')}
+`,
+  faq: qaFaq(hpQa),
+  extraNodes: [
+    {
+      '@type': 'HowTo',
+      '@id': `${SITE.url}/harry-potter-clips#howto`,
+      name: 'How to turn a Harry Potter series reaction or review into Shorts',
+      description:
+        'Turn your own reaction, review or podcast about the Harry Potter series into vertical 9:16 clips for TikTok, YouTube Shorts and Instagram Reels.',
+      supply: [{ '@type': 'HowToSupply', name: 'A reaction, review or podcast you recorded or have permission to use' }],
+      tool: [{ '@type': 'HowToTool', name: 'OpenShorts (self-hosted with Docker, or OpenShorts Cloud)' }],
+      step: hpSteps.map(([name, text]) => ({ '@type': 'HowToStep', name, text })),
+    },
+  ],
+})
+
 /* Hand-picked neighbours for every page in this file, by topic: a review links
  * to its comparison and the hub, a pricing page to the brand page and the
  * comparison, a use case to its sibling use cases. relatedFor shows the first
@@ -3282,6 +3462,7 @@ export function buildPages() {
     gtaClips(),
     gta6Clips(),
     wowForeverClips(),
+    harryPotterClips(),
     podcastToShorts(),
     youtubeConverter(),
     mcpAgentsPage(),
@@ -3327,6 +3508,7 @@ export function relatedFor(page, all) {
     '/gta-5-clips': 'Stream VODs, webcam inset kept, no per-minute meter.',
     '/gta-6-clips': 'Console captures and stream VODs, facecam kept, silent footage handled.',
     '/wow-forever-clips': 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips.',
+    '/harry-potter-clips': 'Reactions, reviews and podcasts about the HBO series, cut into Shorts.',
     '/podcast-to-shorts': 'Podcast clips with both speakers kept in frame.',
     '/youtube-to-shorts-converter': 'Paste a link, get 9:16 clips with subtitles.',
     '/mcp': 'Drive the whole pipeline from Claude, ChatGPT or n8n.',

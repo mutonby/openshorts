@@ -149,6 +149,7 @@ export const USE_CASE_CHILDREN = [
   { path: '/gta-5-clips', name: 'GTA 5 and gaming clips', blurb: 'Stream VODs with the webcam inset kept, and quiet gameplay still handled.' },
   { path: '/gta-6-clips', name: 'GTA 6 clips', blurb: 'Console captures and stream VODs into TikToks, facecam kept, silent footage handled.' },
   { path: '/wow-forever-clips', name: 'WoW Forever clips', blurb: 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips with the facecam kept.' },
+  { path: '/harry-potter-clips', name: 'Harry Potter series clips', blurb: 'Your reactions, reviews and podcasts about the HBO series, cut into Shorts.' },
   { path: '/auto-reframe', name: 'Auto reframe 9:16', blurb: 'Horizontal to vertical by tracking the speaker, stacking two, or keeping the screen.' },
   { path: '/youtube-automation', name: 'YouTube automation', blurb: 'Autopilot, n8n or the API: automate a real channel, not a content farm.' },
   { path: '/ai-ugc-video-generator', name: 'AI UGC video generator', blurb: 'Short product videos with an AI presenter, for ads and social.' },

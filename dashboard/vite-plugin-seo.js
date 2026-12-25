@@ -73,6 +73,7 @@ const LLMS_KEY_PATHS = [
   '/use-cases/sermons',
   '/gta-6-clips',
   '/wow-forever-clips',
+  '/harry-potter-clips',
   '/auto-reframe',
   '/ai-ugc-video-generator',
   '/alternatives/arcads',

@@ -49,6 +49,7 @@ export const NAV_GROUPS = [
       { href: '/gta-5-clips', label: 'GTA 5 clips', sub: { en: 'Gaming', es: 'Videojuegos' } },
       { href: '/gta-6-clips', label: 'GTA 6 clips', sub: { en: 'Console captures', es: 'Capturas de consola' } },
       { href: '/wow-forever-clips', label: 'WoW Forever clips', sub: { en: 'Raids and streams', es: 'Bandas y directos' } },
+      { href: '/harry-potter-clips', label: 'Harry Potter series clips', sub: { en: 'Reactions and reviews', es: 'Reacciones y reseñas' } },
       { href: '/auto-reframe', label: 'Auto reframe 9:16' },
       { href: '/youtube-automation', label: 'YouTube automation', sub: 'Autopilot' },
       { href: '/ai-ugc-video-generator', label: 'AI UGC video ads', sub: { en: 'AI actors', es: 'Actores IA' } },
