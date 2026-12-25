@@ -6,12 +6,15 @@ retry runs the unmark again for live plans and points a history row that
 stayed on ``wm_`` at the clean file its project already serves.
 """
 import asyncio
+import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 videos = pytest.importorskip("cloud.videos")
+from sqlalchemy.dialects import postgresql  # noqa: E402
 from cloud.models import Project, UserVideo  # noqa: E402
 
 PAID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
@@ -132,3 +135,117 @@ def test_a_project_still_marked_is_left_to_the_unmark(monkeypatch):
         "clips": [{"index": 0, "server_file": "wm_t_clip_1.mp4"}]}))
     _run(monkeypatch, w)
     assert w.unmarked == [PAID] and v.r2_key.endswith("/wm_t_clip_1.mp4")
+
+
+def test_retry_query_requires_unexpired_subscription_period(monkeypatch):
+    """A stale active/trialing row whose period already ended is not a live plan."""
+    seen = []
+
+    class _Empty:
+        def all(self):
+            return []
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def execute(self, stmt):
+            seen.append(stmt)
+            return _Empty()
+
+    monkeypatch.setattr(type(videos.settings), "r2_configured", property(lambda _self: True))
+    monkeypatch.setattr(videos.database, "session", lambda: _Session())
+    before = datetime.now(timezone.utc)
+    asyncio.run(videos.retry_paid_unmarks(force=True))
+    after = datetime.now(timezone.utc)
+
+    assert len(seen) == 1
+    compiled = seen[0].compile(dialect=postgresql.dialect())
+    where = str(compiled).split("WHERE", 1)[1]
+    assert "subscriptions.current_period_end >" in where
+    period_cutoffs = [v for v in compiled.params.values() if isinstance(v, datetime)]
+    assert len(period_cutoffs) == 1
+    assert period_cutoffs[0].tzinfo == timezone.utc
+    assert before <= period_cutoffs[0] <= after
+
+
+DB_URL = os.environ.get("TEST_DATABASE_URL")
+try:
+    import asyncpg  # noqa: F401
+    _HAVE_ASYNCPG = True
+except ImportError:
+    _HAVE_ASYNCPG = False
+
+
+@pytest.mark.skipif(not (DB_URL and _HAVE_ASYNCPG),
+                    reason="TEST_DATABASE_URL (Postgres) and asyncpg needed")
+def test_retry_skips_expired_active_and_trialing_rows_in_postgres(monkeypatch):
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+    from cloud import database, models
+    from cloud.models import Subscription, User
+
+    now = datetime.now(timezone.utc)
+    unmarked = []
+
+    async def fake_unmark(uid, job_id=None):
+        unmarked.append(uid)
+        return 0
+
+    async def fake_follow(_uid):
+        return 0
+
+    monkeypatch.setattr(type(videos.settings), "r2_configured", property(lambda _self: True))
+    monkeypatch.setattr(videos, "unmark_user_library", fake_unmark)
+    monkeypatch.setattr(videos, "_follow_project", fake_follow)
+
+    async def run():
+        engine = create_async_engine(DB_URL, poolclass=NullPool)
+        saved = database._engine, database._sessionmaker
+        database._engine = engine
+        database._sessionmaker = async_sessionmaker(engine, expire_on_commit=False,
+                                                    class_=AsyncSession)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE EXTENSION IF NOT EXISTS citext"))
+                await conn.run_sync(models.Base.metadata.create_all)
+            users = {}
+            async with database.session() as s:
+                async with s.begin():
+                    specs = (
+                        ("live", "active", now + timedelta(days=5)),
+                        ("stale_active", "active", now - timedelta(hours=1)),
+                        ("stale_trialing", "trialing", now - timedelta(minutes=5)),
+                        ("canceled", "canceled", now + timedelta(days=5)),
+                    )
+                    for name, status, period_end in specs:
+                        tag = uuid.uuid4().hex[:10]
+                        u = User(email=f"{name}-{tag}@example.com", google_sub=f"g-{tag}")
+                        s.add(u)
+                        await s.flush()
+                        users[name] = u.id
+                        s.add(Subscription(
+                            user_id=u.id, stripe_subscription_id=f"sub_{tag}",
+                            plan="starter", interval="month", status=status,
+                            minutes_per_period=150,
+                            current_period_start=period_end - timedelta(days=30),
+                            current_period_end=period_end))
+                        s.add(UserVideo(
+                            user_id=u.id, job_id=f"job-{tag}", clip_index=0,
+                            r2_key=_key(u.id, f"job-{tag}", "wm_t_clip_1.mp4"),
+                            size_bytes=1))
+            await videos.retry_paid_unmarks(force=True)
+            return users
+        finally:
+            database._engine, database._sessionmaker = saved
+            await engine.dispose()
+
+    users = asyncio.run(run())
+    assert users["live"] in unmarked
+    assert users["stale_active"] not in unmarked
+    assert users["stale_trialing"] not in unmarked
+    assert users["canceled"] not in unmarked
