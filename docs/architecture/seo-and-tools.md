@@ -35,6 +35,9 @@ question is an H2 followed by a 40-60 word answer in bold, then the detail, and
 the same question/answer pairs feed the FAQPage node (`qaSections` / `qaFaq` in
 `seo/pages.js`). Console, recorder and publisher-policy facts on them carry the
 vendor page and the date it was checked; re-check those before editing.
+`/harry-potter-clips` has the same shape for a TV series: it is about clipping
+your own reaction or review, never the episodes, and its schedule comes from
+HBO's release. Update it when the season ends (7 February 2027).
 
 ## Site navigation (`seo/nav.js`)
 

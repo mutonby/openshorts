@@ -388,6 +388,7 @@ const FOOTER_COLUMNS = [
     ['/gta-5-clips', 'GTA 5 clips'],
     ['/gta-6-clips', 'GTA 6 clips'],
     ['/wow-forever-clips', 'WoW Forever clips'],
+    ['/harry-potter-clips', 'Harry Potter series clips'],
     ['/auto-reframe', 'Auto reframe'],
     ['/youtube-automation', 'YouTube automation'],
     ['/ai-ugc-video-generator', 'AI UGC video generator', { optional: true }],

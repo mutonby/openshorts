@@ -285,7 +285,7 @@ const PLATFORMS = [
     icon: FileVideo,
     title: 'Podcasts & talks',
     text: 'Both podcast hosts kept in frame, only the sermon clipped out of a service, and a speaker who walks the stage tracked.',
-    links: [['/podcast-to-shorts', 'Podcast clip maker'], ['/use-cases/sermons', 'Sermon clip maker'], ['/auto-reframe', 'Auto reframe']],
+    links: [['/podcast-to-shorts', 'Podcast clip maker'], ['/use-cases/sermons', 'Sermon clip maker'], ['/harry-potter-clips', 'Harry Potter series clips'], ['/auto-reframe', 'Auto reframe']],
   },
 ];
 
