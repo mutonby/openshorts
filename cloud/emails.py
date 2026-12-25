@@ -253,6 +253,25 @@ async def send_account_deleted_email(email: str):
     await send_email(email, "Your OpenShorts account has been deleted", html)
 
 
+async def send_renewal_failed_email(email: str, invoice_url: str, amount: str = ""):
+    """The charge for a renewal failed. ``invoice_url`` is Stripe's own page for
+    that invoice, where it can be paid with the same card or another one."""
+    charge = f"the {amount} renewal" if amount else "the renewal"
+    html = f"""
+      <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
+        <h2>Your renewal payment didn't go through</h2>
+        <p>We couldn't charge {charge} of your OpenShorts plan. Your plan's
+           minutes are on hold until it's paid.</p>
+        <p>You can pay it now, with the same card or a different one:</p>
+        <p><a href="{_html.escape(invoice_url, quote=True)}" style="display:inline-block;background:#111;color:#fff;
+           padding:12px 20px;border-radius:8px;text-decoration:none">Pay the invoice</a></p>
+        <p style="color:#666;font-size:13px">Already paid? Ignore this email.
+           Reply if something didn't work.</p>
+      </div>
+    """
+    await send_email(email, "Your OpenShorts renewal payment didn't go through", html)
+
+
 # --------------------------------------------------------------------------- #
 # Lifecycle emails (cloud/lifecycle.py decides who gets which, and when).
 # All of them are commercial communications: send_commercial_email skips
