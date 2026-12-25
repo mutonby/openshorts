@@ -18,25 +18,21 @@ concurrency:
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
-    # A throwaway Postgres for the tests that need the real schema (citext,
-    # jsonb, row locks): tests/test_support_ops.py. They skip without it.
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_PASSWORD: test
-          POSTGRES_DB: openshorts_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s
-          --health-timeout 5s --health-retries 15
     env:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/openshorts_test
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # A throwaway Postgres for the tests that need the real schema (citext,
+      # jsonb, row locks), e.g. tests/test_support_ops.py. They skip without it.
+      # Started in the background, not as a service: the image is pulled while
+      # Python and the dependencies are installed.
+      - name: Start Postgres (background)
+        run: |
+          nohup docker run -d --name postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD=test -e POSTGRES_DB=openshorts_test \
+            postgres:17-alpine > "$RUNNER_TEMP/postgres.log" 2>&1 &
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -55,8 +51,17 @@ jobs:
           uv pip install --system pytest pytest-xdist pillow httpx pydantic
           sqlalchemy greenlet numpy opencv-python-headless python-dotenv
           google-genai fastapi boto3 PyJWT email-validator python-multipart asyncpg
+      # Over TCP: while the image initializes, only its unix socket answers.
+      - name: Wait for Postgres
+        run: |
+          for _ in $(seq 1 120); do
+            docker exec postgres pg_isready -q -h 127.0.0.1 -U postgres 2>/dev/null && exit 0
+            sleep 0.5
+          done
+          cat "$RUNNER_TEMP/postgres.log"; docker logs postgres; exit 1
+      # One worker per vCPU. tests/conftest.py gives each worker its own database.
       - name: Run tests
-        run: pytest tests/ -v -n 2 --dist loadfile
+        run: pytest tests/ -v -n 4 --dist loadfile
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -74,10 +79,11 @@ jobs:
           cache-dependency-path: dashboard/package-lock.json
       - name: Install dependencies
         run: npm ci
-      - name: Lint
-        run: npm run lint
-      - name: Build
-        run: npm run build
+      - name: Lint and build
+        run: |
+          npm run lint & lint=$!
+          npm run build
+          wait "$lint"
       # Lint and build never run the app: open the built pages in headless
       # Chrome and fail on a blank page or an uncaught error at start.
       - name: Smoke test the built app

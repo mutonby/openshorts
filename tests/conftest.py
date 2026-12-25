@@ -24,6 +24,39 @@ os.environ.setdefault("YT_ACCOUNT_MIN_INTERVAL", "0")
 os.environ.setdefault("PROBE_PROCESSES", "0")
 
 
+def _own_database():
+    """Give each xdist worker its own Postgres database: several modules drop,
+    recreate or truncate every table, so two workers must never share one. The
+    modules read TEST_DATABASE_URL at import time, hence here."""
+    url, worker = os.environ.get("TEST_DATABASE_URL"), os.environ.get("PYTEST_XDIST_WORKER")
+    if not (url and worker):
+        return
+    try:
+        import asyncpg
+    except ImportError:
+        return  # the tests that need it skip
+    import asyncio
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    name = f"{parts.path.lstrip('/')}_{worker}"
+
+    async def create():
+        conn = await asyncpg.connect(parts._replace(scheme="postgresql").geturl())
+        try:
+            await conn.execute(f'CREATE DATABASE "{name}"')
+        except asyncpg.DuplicateDatabaseError:
+            pass
+        finally:
+            await conn.close()
+
+    asyncio.run(create())
+    os.environ["TEST_DATABASE_URL"] = parts._replace(path=f"/{name}").geturl()
+
+
+_own_database()
+
+
 import pytest  # noqa: E402
 
 
