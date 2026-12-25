@@ -235,10 +235,10 @@ class TestPaidEmails:
         run(emails.send_paid_idle_email("u", "e", 100, end, ending=True))
         run(emails.send_paid_idle_email("u", "e", 100, end, ending=False))
         (s1, h1), (s2, h2) = sent
-        assert s1 == "Your 100 minutes are waiting"
+        assert s1 == s2 == "Your 100 minutes are waiting"
         assert "ends on November 3" in h1
         assert "roll over" in h2.lower() and "don't carry over" not in h2.lower()
-        assert "tab=autopilot" in h1
+        assert "tab=autopilot" in h1 and "tab=autopilot" in h2
 
     def test_comeback_has_no_discount(self, monkeypatch):
         sent = []

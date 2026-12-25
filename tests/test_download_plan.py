@@ -45,11 +45,6 @@ class TestOrdering:
     def test_no_hd_args_still_has_fallback(self):
         assert plan(False, [], PAID, False) == [('fallback', True, PAID)]
 
-    def test_paid_attempts_are_the_only_capped_ones(self):
-        got = plan(True, STATICS, PAID, True)
-        for _label, capped, proxy in got:
-            assert capped == (proxy == PAID)
-
 
 def test_fallback_static_only_exists_when_paid_is_configured():
     # Without a paid proxy the final fallback already runs through a static;

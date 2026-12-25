@@ -67,10 +67,6 @@ class TestSanitizeFilename:
         assert main.sanitize_filename(precomposed) == precomposed
         assert "\u0301" not in main.sanitize_filename("Ha\u0301bitos_Nº1")
 
-    def test_the_old_character_cap_would_have_overflowed(self):
-        # Documents why the rule changed: 100 chars of Bengali is ~300 bytes.
-        assert len((BENGALI * 4)[:100].encode("utf-8")) > FS_LIMIT
-
 
 class TestHookTempName:
     def test_hook_helper_trims_by_bytes(self):
