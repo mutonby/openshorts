@@ -284,16 +284,16 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def _hf_offline():
-    """Temporarily force HuggingFace Hub offline mode (env + cached constant).
+def _hf_mode(offline):
+    """Temporarily set HuggingFace Hub mode (env + cached constant).
 
     huggingface_hub evaluates ``HF_HUB_OFFLINE`` into ``constants.HF_HUB_OFFLINE``
     at import time, so setting only ``os.environ`` after an earlier import has
-    no effect. Patching both avoids per-file ETag round-trips on cached models
-    without changing any model constructor signature.
+    no effect. Patching both keeps cached-model lookups offline and makes the
+    download retry explicitly online.
     """
     prev_env = os.environ.get("HF_HUB_OFFLINE")
-    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HUB_OFFLINE"] = "1" if offline else "0"
     hfc = sys.modules.get("huggingface_hub.constants")
     if hfc is None:
         try:
@@ -302,7 +302,7 @@ def _hf_offline():
             hfc = None
     prev_const = getattr(hfc, "HF_HUB_OFFLINE", None) if hfc is not None else None
     if hfc is not None:
-        hfc.HF_HUB_OFFLINE = True
+        hfc.HF_HUB_OFFLINE = offline
     try:
         yield
     finally:
@@ -312,6 +312,14 @@ def _hf_offline():
             os.environ["HF_HUB_OFFLINE"] = prev_env
         if hfc is not None and prev_const is not None:
             hfc.HF_HUB_OFFLINE = prev_const
+
+
+def _hf_offline():
+    return _hf_mode(True)
+
+
+def _hf_online():
+    return _hf_mode(False)
 
 
 def _get_whisper_model():
@@ -335,8 +343,9 @@ def _get_whisper_model():
                     _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
                                                   **kwargs)
             except Exception:
-                _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
-                                              **kwargs)
+                with _hf_online():
+                    _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
+                                                  **kwargs)
             _whisper_key = key
     return _whisper_model, cfg["device"]
 
