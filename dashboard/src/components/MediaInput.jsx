@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link2, Upload, FileVideo, X, Info, Loader2, ChevronDown } from 'lucide-react';
 import { track } from '../lib/analytics';
+import { version } from '../lib/experiments';
 import { getApiUrl } from '../config';
 import SourceCost from './SourceCost';
 import { useAuth } from '../contexts/AuthContext';
@@ -34,6 +35,7 @@ const readVideoDuration = (file) => new Promise((resolve) => {
 
 export default function MediaInput({ onProcess, isProcessing }) {
     const { plan } = useAuth();
+    const showLongVideoHint = version('avisar-antes-de-subir-de-que-hace-falta-8d27') === 'b';
     const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
     // File upload is the primary path; the link is secondary.
     const [mode, setMode] = useState('file'); // 'file' | 'url'
@@ -260,6 +262,12 @@ export default function MediaInput({ onProcess, isProcessing }) {
                             </label>
                         )}
                     </div>
+                )}
+
+                {showLongVideoHint && (
+                    <p className="mt-3 text-xs leading-relaxed text-muted">
+                        Use a long video: a podcast, interview, talk or stream. If it&apos;s already a short clip, we can&apos;t cut it into more.
+                    </p>
                 )}
 
                 <SourceCost
