@@ -234,3 +234,22 @@ def test_hf_offline_restores_env_and_constant(monkeypatch):
     assert "HF_HUB_OFFLINE" not in os.environ
     if hfc is not None:
         assert hfc.HF_HUB_OFFLINE is False
+
+
+def test_hf_online_forces_download_mode_and_restores(monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    hfc = None
+    try:
+        import huggingface_hub.constants as hfc
+        monkeypatch.setattr(hfc, "HF_HUB_OFFLINE", True)
+    except Exception:
+        hfc = None
+
+    with transcribe_backends._hf_online():
+        assert os.environ.get("HF_HUB_OFFLINE") == "0"
+        if hfc is not None:
+            assert hfc.HF_HUB_OFFLINE is False
+
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+    if hfc is not None:
+        assert hfc.HF_HUB_OFFLINE is True
