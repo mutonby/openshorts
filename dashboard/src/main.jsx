@@ -12,6 +12,7 @@ import SignedInNotice from './components/SignedInNotice'
 import { readPendingPlan } from './lib/pendingPlan'
 import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
+import { loadExperiments } from './lib/experiments'
 import CookieBanner from './components/CookieBanner'
 
 const App = lazy(() => import('./App.jsx'))
@@ -161,7 +162,9 @@ captureAffiliateClick();
 // visit: index.html only publishes the analytics initialiser, it never runs it.
 applyConsent();
 
-createRoot(document.getElementById('root')).render(
+// Which A/B tests are on has to be known before the first paint, or a visitor
+// would see version A turn into B. The static page stays up meanwhile.
+loadExperiments().then(() => createRoot(document.getElementById('root')).render(
   <StrictMode>
     <AuthProvider>
       <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm lowercase">loading…</div>}>
@@ -170,4 +173,4 @@ createRoot(document.getElementById('root')).render(
       <CookieBanner />
     </AuthProvider>
   </StrictMode>,
-)
+))
