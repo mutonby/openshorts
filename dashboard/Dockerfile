@@ -32,6 +32,9 @@ ENV VITE_OPENPANEL_CLIENT_ID=$VITE_OPENPANEL_CLIENT_ID
 # Affiliate portal of the hosted edition. Empty = `?ref=` links do nothing.
 ARG VITE_AFFILIATE_PORTAL_URL=""
 ENV VITE_AFFILIATE_PORTAL_URL=$VITE_AFFILIATE_PORTAL_URL
+# File that says which A/B tests are on (src/lib/experiments.js). Empty = none.
+ARG VITE_AB_FLAGS_URL=""
+ENV VITE_AB_FLAGS_URL=$VITE_AB_FLAGS_URL
 RUN npm run build
 
 # ---- static serving (nginx) ----
