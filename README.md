@@ -1,4 +1,6 @@
 # OpenShorts.app
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-mutonby-openshorts-9d73bfe0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-mutonby-openshorts-9d73bfe0)
+
 
 **The open-source OpusClip alternative.** Turn long videos into viral 9:16 Shorts, TikToks and Reels. Self-host free (MIT) or use the hosted cloud.
 
