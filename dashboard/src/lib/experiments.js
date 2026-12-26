@@ -5,6 +5,7 @@ import { allows } from './consent';
 // sees. The tests that are on live in a small JSON file (VITE_AB_FLAGS_URL), so
 // one is started or stopped without a deploy. No URL (self-host), a slow or
 // broken file, or no analytics consent: version A for everybody, not counted.
+// The same for a test past its `until`: nobody has looked after it for days.
 //
 //   if (version('annual-total-1f2a') === 'b') …
 //
@@ -43,7 +44,7 @@ function assign(test, id) {
   if (test.status === 'shipped') {
     return bucket(test.salt, id) < (test.share ?? 1) ? test.arm : (test.arm === 'b' ? 'a' : 'b');
   }
-  if (test.status !== 'running' || bucket(`${test.salt}/in`, id) >= (test.allocation ?? 1)) return null;
+  if (test.status !== 'running' || Date.now() / 1000 > (test.until ?? Infinity) || bucket(`${test.salt}/in`, id) >= (test.allocation ?? 1)) return null;
   return bucket(test.salt, id) < (test.share ?? 0.5) ? 'b' : 'a';
 }
 
