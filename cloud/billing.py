@@ -446,6 +446,11 @@ async def handle_event(event: dict):
         await _set_subscription_status(obj, "canceled", created)
     elif etype == "invoice.payment_failed":
         await _set_subscription_status_by_invoice(obj, "past_due", created)
+        from . import lifecycle
+        try:
+            await lifecycle.on_renewal_failed(obj)
+        except Exception as e:  # an email must never make Stripe retry the event
+            print(f"⚠️  Failed-renewal email failed: {e}")
     elif etype == "invoice.paid":
         await _set_subscription_status_by_invoice(obj, "active", created)
         await _notify_invoice_paid(obj)
