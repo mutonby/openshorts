@@ -29,8 +29,8 @@ import { blogPages } from './blog-pages.js'
 const li = (items) => `<ul>${items.map((i) => `<li>${i}</li>`).join('')}</ul>`
 const ol = (items) => `<ol>${items.map((i) => `<li>${i}</li>`).join('')}</ol>`
 
-const faqBlock = (faq, { lang } = {}) =>
-  `<h2>${lang === 'es' ? 'Preguntas frecuentes' : 'Common questions'}</h2><dl class="faq">${faq
+const faqBlock = (faq, { lang, title } = {}) =>
+  `<h2>${title || (lang === 'es' ? 'Preguntas frecuentes' : 'Common questions')}</h2><dl class="faq">${faq
     .map((f) => `<dt>${esc(f.q)}</dt><dd>${esc(f.a)}</dd>`)
     .join('')}</dl>`
 
@@ -1469,8 +1469,28 @@ ${sources([
   ],
 })
 
+const MCP_FAQ = [
+  {
+    q: 'Does OpenShorts have an MCP server, and what does it do?',
+    a: 'Yes, a native one at mcp.openshorts.app/mcp. It lets an AI assistant that supports MCP use OpenShorts for you: you ask in plain words, and it turns a long video into short vertical clips with captions for TikTok, Reels and Shorts. The assistant can also restyle the captions, re-cut a clip and publish it.',
+  },
+  {
+    q: 'What do I need to connect Claude or ChatGPT to OpenShorts?',
+    a: 'An OpenShorts account and an assistant that supports MCP. Claude and ChatGPT connect with the server URL and a sign-in, with no key to copy; Claude Code, Cursor and n8n use an API key from your account page. The steps for each are further up this page.',
+  },
+  {
+    q: 'What can I ask Claude or ChatGPT to do with OpenShorts?',
+    a: 'Start with "Clip this YouTube video and aim for five clips" and you get finished vertical clips with titles and download links. Then try "Change the captions on the first clip to one word at a time" or "End the second clip five seconds earlier", and you get a new version of that clip.',
+  },
+  {
+    q: 'How much does it cost, and do API calls cost extra?',
+    a: `API and MCP calls cost nothing extra: every plan includes them, and they use the same minutes as the dashboard. OpenShorts Cloud has a Free plan with ${CLOUD.freeMinutes} minutes a month and a watermark, paid plans at $${STARTER.monthly.price} (Starter), $${CREATOR.monthly.price} (Creator) and $${PRO.monthly.price} (Pro) a month, and one-off minute packs from $9. OpenShorts is also open source, so you can host it yourself with no meter.`,
+  },
+]
+
 const mcpAgentsPage = () => ({
   path: '/mcp',
+  updated: '2026-12-26',
   title: 'OpenShorts MCP Server: Clip Video From Claude or ChatGPT',
   description:
     'Connect Claude, ChatGPT, Cursor or n8n with one URL and clip, subtitle and publish videos from a chat. 8 MCP tools, a REST API and signed webhooks.',
@@ -1605,27 +1625,16 @@ ${pricingParagraph('mcp')}
 balance as the dashboard, so automation does not change the price of anything.</p>
 
 ${faqBlock([
-  {
-    q: 'Does OpenShorts have an MCP server?',
-    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip, plus send_feedback, which lets the agent report a tool problem to the team. Authentication is an API key created in the dashboard, sent as a Bearer token.',
-  },
-  {
-    q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
-    a: 'Yes. Any MCP-capable client, including Claude and ChatGPT, can connect to mcp.openshorts.app/mcp with an API key and drive the whole flow: submit a video URL, wait for processing, list the generated clips and publish them to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky.',
-  },
+  ...MCP_FAQ,
   {
     q: 'Is there an API for OpenShorts?',
     a: 'Yes, a REST API documented at api.openshorts.app/docs, authenticated with per-user osk_ keys created in the dashboard. It covers processing, status, subtitles, publishing and completion webhooks.',
   },
   {
-    q: 'Do API calls cost extra?',
-    a: 'No. API and MCP usage draws from the same minute balance as the dashboard: 20 free minutes a month on the hosted free tier, and paid plans from $12/month. The self-hosted edition is free under MIT and serves the same endpoints with no metering. Most competing APIs are billed per source minute or per operation on top of a subscription.',
-  },
-  {
     q: 'How is this different from the Opus Clip MCP server?',
     a: 'The tool surface is similar: both expose around six tools covering processing, captions and publishing. The differences are billing and deployment. Opus Clip meters MCP usage in credits per source minute, and those credits expire in 60 days; OpenShorts draws from a flat minute balance with no per-call pricing. And only OpenShorts can run the same MCP server on your own machine, unmetered, because the code is MIT-licensed.',
   },
-])}
+], { title: 'Common questions about OpenShorts MCP' })}
 
 ${sources([
   `MCP specification and transports at <a href="https://modelcontextprotocol.io" rel="noopener">modelcontextprotocol.io</a>.`,
@@ -1633,18 +1642,7 @@ ${sources([
 ])}
 `,
   faq: [
-    {
-      q: 'Does OpenShorts have an MCP server?',
-      a: 'Yes, a native MCP server at mcp.openshorts.app/mcp with six tools covering the full pipeline, authenticated with an API key created in the dashboard.',
-    },
-    {
-      q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
-      a: 'Yes. Any MCP-capable client can connect with an API key and drive the whole flow from video URL to published clip.',
-    },
-    {
-      q: 'Do API calls cost extra?',
-      a: 'No. API and MCP usage draws from the same minute balance as the dashboard: 20 free minutes a month on the hosted free tier, paid plans from $12/month, and the self-hosted edition is free under MIT.',
-    },
+    ...MCP_FAQ,
     {
       q: 'How is this different from the Opus Clip MCP server?',
       a: 'Similar tool surface, different billing and deployment: Opus Clip meters MCP usage in credits per source minute that expire in 60 days, while OpenShorts draws from a flat minute balance, and only OpenShorts can run the same MCP server self-hosted and unmetered.',
