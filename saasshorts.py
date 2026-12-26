@@ -12,6 +12,7 @@ Pipeline:
   7. Composite final video with subtitles (FFmpeg)
 """
 
+import math
 import os
 import re
 import json
@@ -718,10 +719,10 @@ def _fal_upload_file(file_path: str, fal_key: str) -> str:
 
 def generate_actor_images(
     description: str, fal_key: str, output_dir: str, title_slug: str, num_options: int = 3,
-    product_description: str = None,
+    product_description: str = None, *, pixeldojo_key: Optional[str] = None,
 ) -> List[str]:
-    """Generate multiple hyper-realistic actor portrait options using Flux 2 Pro."""
-    print(f"[SaaSShorts] 🎨 Generating {num_options} actor image options (Flux 2 Pro)...")
+    """Generate multiple hyper-realistic actor portrait options using the selected provider."""
+    print(f"[SaaSShorts] 🎨 Generating {num_options} actor image options...")
 
     # Clean description: strip scene/actions, keep only physical appearance
     clean_desc = description
@@ -742,8 +743,11 @@ def generate_actor_images(
     print(f"[SaaSShorts]   Prompt: {prompt[:120]}...{' (with product)' if product_description else ''}")
 
     paths = []
-    # Flux 2 Pro — #1 for photorealistic faces
     def _gen_one(i):
+        if pixeldojo_key:
+            from pixeldojo_media import generate_media
+            return generate_media(pixeldojo_key, prompt, os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png"))
+
         result = _fal_run(
             "fal-ai/flux-2-pro",
             {
@@ -788,12 +792,12 @@ def generate_actor_images(
 
 
 def generate_actor_image(
-    description: str, fal_key: str, output_path: str
+    description: str, fal_key: str, output_path: str, *, pixeldojo_key: Optional[str] = None
 ) -> str:
-    """Generate a single actor image using Recraft V4."""
+    """Generate a single actor image."""
     output_dir = os.path.dirname(output_path)
     title_slug = os.path.basename(output_path).replace("_actor.png", "")
-    paths = generate_actor_images(description, fal_key, output_dir, title_slug, num_options=1)
+    paths = generate_actor_images(description, fal_key, output_dir, title_slug, num_options=1, pixeldojo_key=pixeldojo_key)
     if paths:
         import shutil
         shutil.move(paths[0], output_path)
@@ -992,11 +996,13 @@ def generate_talking_head_lowcost(
 
 
 def generate_broll(
-    prompt: str, fal_key: str, output_path: str, duration: str = "5"
+    prompt: str, fal_key: str, output_path: str, duration: str = "5", *, pixeldojo_key: Optional[str] = None
 ) -> str:
-    """
-    Generate b-roll: Recraft V4 image + Ken Burns zoom effect via FFmpeg.
-    """
+    """Generate a vertical video or use the default still with a Ken Burns zoom."""
+    if pixeldojo_key:
+        from pixeldojo_media import generate_media
+        return generate_media(pixeldojo_key, prompt, output_path, seconds=int(duration))
+
     print(f"[SaaSShorts] 🎬 Generating b-roll image + Ken Burns effect...")
 
     dur_secs = int(duration)
@@ -1348,6 +1354,7 @@ def generate_full_video(
         script: A single script object from generate_scripts()
         config: {
             "fal_key": str,
+            "pixeldojo_key": str (optional for portraits and vertical B-roll),
             "elevenlabs_key": str,
             "voice_id": str (optional),
             "actor_description": str (optional, overrides script),
@@ -1361,6 +1368,7 @@ def generate_full_video(
     os.makedirs(output_dir, exist_ok=True)
 
     fal_key = config["fal_key"]
+    pixeldojo_key = config.get("pixeldojo_key")
     elevenlabs_key = config["elevenlabs_key"]
     voice_id = config.get("voice_id", "21m00Tcm4TlvDq8ikWAM")
     actor_desc = config.get("actor_description") or script.get("actor_description", "a young professional in their late 20s, wearing a casual modern outfit, clean background")
@@ -1392,6 +1400,9 @@ def generate_full_video(
         log("[1/6] Using pre-selected actor image.")
 
     need_img = not _exists(actor_img)
+    if need_img and pixeldojo_key and config.get("actor_selected"):
+        # Never charge for a replacement when a chosen portrait is unavailable.
+        raise ValueError("Selected actor image is unavailable. Select an actor again.")
     need_voice = not _exists(audio_path)
 
     if need_img or need_voice:
@@ -1403,7 +1414,7 @@ def generate_full_video(
         log(f"[1/6] Generating {' + '.join(tasks)} (parallel)...")
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            future_img = executor.submit(generate_actor_image, actor_desc, fal_key, actor_img) if need_img else None
+            future_img = executor.submit(generate_actor_image, actor_desc, fal_key, actor_img, pixeldojo_key=pixeldojo_key) if need_img else None
             future_voice = executor.submit(
                 generate_voiceover, full_narration, elevenlabs_key, audio_path, voice_id
             ) if need_voice else None
@@ -1458,8 +1469,10 @@ def generate_full_video(
             with ThreadPoolExecutor(max_workers=3) as executor:
                 futures = {}
                 for i, seg, broll_path in broll_to_generate:
+                    duration = min(5, max(1, math.ceil(seg["end"] - seg["start"]))) if pixeldojo_key else 5
                     future = executor.submit(
-                        generate_broll, seg["broll_prompt"], fal_key, broll_path
+                        generate_broll, seg["broll_prompt"], fal_key, broll_path,
+                        str(duration), pixeldojo_key=pixeldojo_key,
                     )
                     futures[future] = {"seg": seg, "path": broll_path}
 
@@ -1474,6 +1487,8 @@ def generate_full_video(
                         })
                         log(f"  ✅ B-roll clip ready: {os.path.basename(path)}")
                     except Exception as e:
+                        if pixeldojo_key:
+                            raise  # Keep the receipt and let the caller retry this job.
                         log(f"  ⚠️ B-roll failed (skipping): {e}")
         else:
             log("[4/6] ✅ All b-roll cached, skipping.")
@@ -1514,7 +1529,11 @@ def generate_full_video(
             "broll_kling": round(len(broll_clips) * 5 * 0.07, 2),
             "ffmpeg_compositing": 0.00,
         }
-    cost["total"] = round(sum(cost.values()), 2)
+    if pixeldojo_key:
+        # The default USD estimate does not account for separately billed credits.
+        cost = {}
+    else:
+        cost["total"] = round(sum(cost.values()), 2)
 
     return {
         "video_path": final_path,

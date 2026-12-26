@@ -107,7 +107,8 @@ def actors(job, monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "_owner_id", owner)
     made = []
 
-    def generate(description, key, out_dir, slug, count, product_description=None):
+    def generate(description, key, out_dir, slug, count, product_description=None, *, pixeldojo_key=None):
+        assert pixeldojo_key is None
         made.append((threading.current_thread().name.split("_")[0], description, count,
                      product_description))
         return [f"{out_dir}/{slug}_{i}.png" for i in range(count)]

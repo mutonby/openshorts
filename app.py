@@ -22,7 +22,7 @@ import signal
 import socket
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
-from typing import Any, Dict, Optional, List
+from typing import Annotated, Any, Dict, Optional, List
 from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -11926,16 +11926,30 @@ async def _own_actor_image(url: str, caller) -> Optional[str]:
     return src if os.path.isfile(src) else None
 
 
+def _self_hosted_pixeldojo_key(key: Optional[str]) -> Optional[str]:
+    if key is None:
+        return None
+    if BILLING_ENABLED:
+        raise HTTPException(status_code=400, detail="PixelDojo is available on self-hosted instances only")
+    if not key.strip():
+        raise HTTPException(status_code=400, detail="Missing PixelDojo API Key")
+    return key.strip()
+
+
 @app.post("/api/saasshorts/actor-options")
 async def saasshorts_actor_options(
     req: SaaSActorRequest,
     request: Request,
     x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
+    x_pixeldojo_key: Annotated[Optional[str], Header(alias="X-PixelDojo-Key")] = None,
 ):
     """Generate multiple actor image options for the user to choose from."""
     await require_managed_entitlement(request)
     fal_key = x_fal_key
-    if not fal_key:
+    x_pixeldojo_key = _self_hosted_pixeldojo_key(x_pixeldojo_key)
+    if x_pixeldojo_key and not 1 <= req.num_options <= 3:
+        raise HTTPException(status_code=400, detail="Choose 1 to 3 PixelDojo portraits")
+    if not fal_key and not x_pixeldojo_key:
         raise HTTPException(status_code=400, detail="Missing fal.ai API Key")
 
     try:
@@ -11954,7 +11968,7 @@ async def saasshorts_actor_options(
         def make():
             paths = generate_actor_images(
                 req.actor_description, fal_key, out_dir, "actor", count,
-                product_description=req.product_description)
+                product_description=req.product_description, pixeldojo_key=x_pixeldojo_key)
             # Upload each actor image to S3 with its description; a local URL
             # when that fails.
             return [upload_actor_to_s3(p, description=desc, owner_tag=owner_tag)
@@ -12350,10 +12364,12 @@ async def saasshorts_generate(
     request: Request,
     x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
     x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
+    x_pixeldojo_key: Annotated[Optional[str], Header(alias="X-PixelDojo-Key")] = None,
 ):
     """Generate a SaaS UGC video from a script. Returns a job_id for polling."""
     await require_managed_entitlement(request)
     fal_key = x_fal_key
+    x_pixeldojo_key = _self_hosted_pixeldojo_key(x_pixeldojo_key)
     elevenlabs_key = x_elevenlabs_key
 
     if not fal_key:
@@ -12403,6 +12419,9 @@ async def saasshorts_generate(
             _write_owner_marker(job_output_dir, saas_jobs[job_id]["user_id"])
 
     if not reused:
+        if req.retry_job_id and x_pixeldojo_key:
+            # A fresh directory loses the receipts and would bill the same shots again.
+            raise HTTPException(status_code=409, detail="This job has expired. Start a new video to generate it again.")
         job_id = str(uuid.uuid4())
         job_output_dir = os.path.join(OUTPUT_DIR, f"saas_{job_id}")
         os.makedirs(job_output_dir, exist_ok=True)
@@ -12451,10 +12470,12 @@ async def saasshorts_generate(
 
     config = {
         "fal_key": fal_key,
+        "pixeldojo_key": x_pixeldojo_key,
         "elevenlabs_key": elevenlabs_key,
         "voice_id": req.voice_id or "21m00Tcm4TlvDq8ikWAM",
         "actor_description": req.actor_description,
         "selected_actor_path": selected_actor_path,
+        "actor_selected": bool(req.selected_actor_url),
         "video_mode": req.video_mode,
     }
 
