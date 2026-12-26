@@ -199,7 +199,7 @@ def main(argv=None):
 
     p = sub.add_parser("process", help="submit a video URL for clipping")
     p.add_argument("url", help="YouTube or direct video URL")
-    p.add_argument("--layouts", help="comma list: auto,split,screencast,speaker_cut,punch_in")
+    p.add_argument("--layouts", help="comma list: auto,split,screencast,inset,speaker_cut,punch_in")
     p.add_argument("--format", help="output format, e.g. 1080p")
     p.add_argument("--webhook", help="webhook URL fired once when the job ends")
     p.add_argument("--webhook-secret", help="HMAC secret for X-OpenShorts-Signature")

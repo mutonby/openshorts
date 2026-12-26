@@ -142,3 +142,90 @@ class TestInsetFiltergraph:
         cam = graph.split("[ca]")[-1].split("[cam]")[0]
         for key in ("w=", "h=", "x=", "y="):
             assert int(cam.split(key)[1].split(":")[0].split(",")[0]) % 2 == 0
+
+
+class TestInsetLayoutOption:
+    """Explicit ``layouts=["inset"]`` runs corner-webcam detection directly
+    without requiring Gemini SHOT_CONTENT_PROMPT to label gameplay as a screen."""
+
+    def test_layout_env_maps_inset_to_camera_inset(self):
+        import pytest
+        app_module = pytest.importorskip("app")
+        assert app_module.layout_env(["inset"]) == {"CAMERA_INSET": "1"}
+
+    def test_reframe_v2_applies_inset_and_wide_without_content_ranges(self, monkeypatch):
+        import sys
+        import types
+        import pytest
+        import camera_inset
+        import reframe_v2
+        import screencast_layout
+
+        class _FT:
+            def __init__(self, frames):
+                self._f = frames
+
+            def get_frames(self):
+                return self._f
+
+        class _Stop(Exception):
+            pass
+
+        fake_main = types.ModuleType("main")
+        fake_main.detect_scenes = lambda path: ([(_FT(0), _FT(90)), (_FT(90), _FT(180)), (_FT(180), _FT(270))], 30.0)
+        fake_main.get_video_resolution = lambda path: (1920, 1080)
+        fake_main.analyze_scenes_strategy = lambda path, scenes: ["GENERAL", "GENERAL", "TRACK"]
+        fake_main.SmoothedCameraman = lambda *a, **k: types.SimpleNamespace(crop_width=608, crop_height=1080)
+        fake_main.SpeakerTracker = lambda *a, **k: None
+        monkeypatch.setitem(sys.modules, "main", fake_main)
+
+        monkeypatch.setattr(screencast_layout, "ENABLED", False)
+        monkeypatch.setattr(camera_inset, "ENABLED", True)
+        monkeypatch.setattr(reframe_v2.split_layout, "detect_split_scenes", lambda *a, **k: {})
+        monkeypatch.setattr(camera_inset, "detect", lambda path: (1500, 880, 350, 200))
+        monkeypatch.setattr(camera_inset, "present_in_scene",
+                            lambda path, box, s, e: s == 0)
+        monkeypatch.setattr(reframe_v2, "_wide_crop", lambda *a, **k: (200, 1480))
+
+        seen = {}
+
+        def stop_trajectory(video, bounds, strategies, *a, **k):
+            seen["strategies"] = list(strategies)
+            raise _Stop()
+
+        monkeypatch.setattr(reframe_v2, "_analyze_trajectory", stop_trajectory)
+        with pytest.raises(_Stop):
+            reframe_v2.render("clip.mp4", "out.mp4", 9 / 16)
+
+        # Scene 0 (webcam present) -> INSET; Scene 1 (cutscene, no cam) -> WIDE;
+        # Scene 2 (full-screen speaker, no corner cam) -> TRACK preserved.
+        assert seen["strategies"] == ["INSET", "WIDE", "TRACK"]
+
+    def test_reframe_v2_does_nothing_when_camera_inset_disabled(self, monkeypatch):
+        import sys
+        import types
+        import pytest
+        import camera_inset
+        import reframe_v2
+        import screencast_layout
+
+        class _FT:
+            def __init__(self, frames):
+                self._f = frames
+
+            def get_frames(self):
+                return self._f
+
+        monkeypatch.setattr(screencast_layout, "ENABLED", False)
+        monkeypatch.setattr(camera_inset, "ENABLED", False)
+        monkeypatch.setattr(camera_inset, "detect",
+                            lambda *a, **k: pytest.fail("disabled CAMERA_INSET must not detect"))
+        fake_main = types.ModuleType("main")
+        fake_main.detect_scenes = lambda path: ([(_FT(0), _FT(90))], 30.0)
+        fake_main.get_video_resolution = lambda path: (1920, 1080)
+        fake_main.analyze_scenes_strategy = lambda path, scenes: ["GENERAL"]
+        monkeypatch.setitem(sys.modules, "main", fake_main)
+        monkeypatch.setattr(reframe_v2.split_layout, "detect_split_scenes", lambda *a, **k: {})
+        with pytest.raises(Exception) as err:
+            reframe_v2.render("clip.mp4", "out.mp4", 9 / 16)
+        assert "must not detect" not in str(err.value)
