@@ -138,6 +138,11 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 - This repository is public: no hosts, IPs, server paths, production metrics, business figures or customer data in code, comments, docs or commit messages.
 - The free slow lane's countries (`FREE_SLOW_LANE_COUNTRIES`) live only in the deployment env: tests and docs use user-assigned codes (`XA`, `XB`), and no user-facing text names a country or region (`cloud/queue_mode.py`).
 
+## Comments stay true (every feature, every fix)
+- When you change behaviour, reread the comments, docstrings and docs that describe it (same file, callers, and a search for the old name or number). Fix or delete the stale ones in the same commit.
+- If a comment and the code disagree, find out which one is wrong before you edit either.
+- Comment only what the code cannot show: a platform limit, an odd case, why the obvious way fails. Do not restate the next line or tell change history (git has it).
+
 ## CI: a green pipeline closes the task, not the push
 
 - Before pushing, run locally what CI runs: `pytest tests/ -v` and `npm run build` (+ `npm run lint`) in `dashboard/`.
