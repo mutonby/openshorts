@@ -617,7 +617,7 @@ class TestSocialPostErrorHandlingAndRetry:
 
         def _timeout(*a, **k):
             attempts["n"] += 1
-            raise httpx.ReadTimeout("timed out")
+            raise httpx.ConnectTimeout("timed out")
 
         monkeypatch.setattr(app_module, "_post_video_blocking", _timeout)
         try:
@@ -626,3 +626,21 @@ class TestSocialPostErrorHandlingAndRetry:
             app_module.jobs.pop(job_id, None)
         assert attempts["n"] == 2
         assert resp.status_code == 503
+
+    def test_read_timeout_is_not_retried(self, tmp_path, monkeypatch):
+        # Upload-Post already has the whole clip when the answer times out:
+        # a second POST would publish the same clip twice.
+        app_module, job_id = self._setup_job(tmp_path, monkeypatch)
+        attempts = {"n": 0}
+
+        def _read_timeout(*a, **k):
+            attempts["n"] += 1
+            raise httpx.ReadTimeout("timed out")
+
+        monkeypatch.setattr(app_module, "_post_video_blocking", _read_timeout)
+        try:
+            resp = self._post(app_module, job_id)
+        finally:
+            app_module.jobs.pop(job_id, None)
+        assert attempts["n"] == 1
+        assert resp.status_code == 504

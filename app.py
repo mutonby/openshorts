@@ -733,11 +733,30 @@ async def reserve_process_minutes(request, url, input_path, job_id, max_minutes=
                             detail="You already have the maximum number of jobs running. Please wait.")
     _begin_submission(job_id, user.id)
     try:
+        # `jobs` is this instance's memory only. During a deploy handover the
+        # other container holds jobs this one has not adopted yet (and the
+        # old one never sees the new one's), so a free account could queue a
+        # second job there. The ledger is shared: every queued or running job
+        # holds a reservation from submission to its end.
+        if await _reserved_jobs_elsewhere(user.id) >= limit:
+            raise HTTPException(status_code=429,
+                                detail="You already have the maximum number of jobs running. Please wait.")
         return await _reserve_after_job_limit(request, user, url, input_path, job_id,
                                               max_minutes, source_range, priority)
     except BaseException:
         _end_submission(job_id)
         raise
+
+
+async def _reserved_jobs_elsewhere(user_id) -> int:
+    """The owner's clip jobs holding a reservation, on any instance. Fails
+    open (0): a database hiccup must not refuse a submission the in-memory
+    check allowed; the reservation that follows needs the database anyway."""
+    try:
+        return int(await _metering.reserved_process_jobs(user_id))
+    except Exception as e:
+        print(f"⚠️ Cross-instance job count unavailable: {e}")
+        return 0
 
 
 # job_id -> (owner id, monotonic start) for /api/process submissions that
@@ -4881,6 +4900,9 @@ async def lifespan(app: FastAPI):
         cloud.videos.register_clean_render(_render_clean_twin)
         # And for the queue: paying moves the user's waiting videos up.
         cloud.billing.register_local_reprioritize(reprioritize_user_jobs)
+        # A payment whose webhook delivery failed is applied within minutes,
+        # not at Stripe's next retry (30 min to hours later).
+        cloud.billing.start_reconciler(is_active=lambda: not _draining)
         # Autopilot: watch connected YouTube channels for new videos. Paused
         # while this instance drains so only the new container submits jobs.
         cloud.autopilot.start(app, is_active=lambda: not _draining)
@@ -10467,13 +10489,21 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
 
         # The upload is a blocking multipart POST of the whole clip; run it in
         # a worker thread so the event loop stays responsive. Retry once on
-        # transient network errors or 502/503/504 upstream responses.
+        # transient network errors or 502/503/504 upstream responses, but not
+        # on a read timeout: by then Upload-Post has the whole clip and may be
+        # publishing it, so a second POST would post it twice.
         print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
         response = None
         for attempt in range(2):
             try:
                 response = await asyncio.to_thread(
                     _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
+                )
+            except httpx.ReadTimeout:
+                raise HTTPException(
+                    status_code=504,
+                    detail="The social publishing service did not answer in time. The post may "
+                           "still go out: check your recent posts before trying again.",
                 )
             except (httpx.TimeoutException, httpx.ConnectError) as exc:
                 if attempt == 0:

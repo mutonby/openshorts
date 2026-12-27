@@ -1,0 +1,5 @@
+# These run inside the Linux containers, straight from the checkout that
+# docker-compose mounts: with CRLF (Git for Windows' default) their first line
+# is not a valid interpreter and nothing in bin/ starts.
+bin/* text eol=lf
+*.sh text eol=lf

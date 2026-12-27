@@ -762,6 +762,7 @@ async def retry_paid_unmarks(force=False) -> int:
     """
     global _last_unmark_retry
     import time
+    from datetime import datetime, timezone
     if not settings.r2_configured:
         return 0
     started = time.time()
@@ -769,11 +770,15 @@ async def retry_paid_unmarks(force=False) -> int:
         return 0
     fixed = 0
     try:
+        now = datetime.now(timezone.utc)
         async with database.session() as s:
             rows = (await s.execute(
                 select(UserVideo.user_id, UserVideo.r2_key)
                 .join(Subscription, Subscription.user_id == UserVideo.user_id)
-                .where(Subscription.status.in_(("active", "trialing")))
+                .where(
+                    Subscription.status.in_(("active", "trialing")),
+                    Subscription.current_period_end > now,
+                )
             )).all()
         owners = sorted({u for u, key in rows
                          if watermarked.is_marked((key or "").rsplit("/", 1)[-1])}, key=str)

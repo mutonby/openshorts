@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -234,3 +235,26 @@ def test_hf_offline_restores_env_and_constant(monkeypatch):
     assert "HF_HUB_OFFLINE" not in os.environ
     if hfc is not None:
         assert hfc.HF_HUB_OFFLINE is False
+
+
+def test_hf_offline_leaves_a_first_import_of_the_hub_online(tmp_path, monkeypatch):
+    """The hub reads HF_HUB_OFFLINE once, when it is imported. When that first
+    import happened inside the block, it stayed offline afterwards and a fresh
+    install could not download its Whisper model."""
+    pkg = tmp_path / "huggingface_hub"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "constants.py").write_text(
+        "import os\nHF_HUB_OFFLINE = os.environ.get('HF_HUB_OFFLINE') == '1'\n")
+    for name in [m for m in sys.modules if m.split(".")[0] == "huggingface_hub"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    try:
+        with transcribe_backends._hf_offline():
+            hub = sys.modules["huggingface_hub.constants"]
+            assert hub.HF_HUB_OFFLINE is True
+        assert hub.HF_HUB_OFFLINE is False
+    finally:
+        for name in ("huggingface_hub.constants", "huggingface_hub"):
+            sys.modules.pop(name, None)
