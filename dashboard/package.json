@@ -11,15 +11,15 @@
     "smoke": "bash scripts/smoke-app.sh"
   },
   "dependencies": {
-    "@remotion/media": "^4.0.447",
-    "@remotion/media-utils": "^4.0.447",
-    "@remotion/player": "^4.0.447",
-    "@remotion/web-renderer": "^4.0.447",
+    "@remotion/media": "^4.0.551",
+    "@remotion/media-utils": "^4.0.551",
+    "@remotion/player": "^4.0.551",
+    "@remotion/web-renderer": "^4.0.551",
     "lucide-react": "^0.344.0",
     "mediabunny": "^1.39.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "remotion": "^4.0.447",
+    "remotion": "^4.0.551",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -34,6 +34,6 @@
     "globals": "^15.15.0",
     "postcss": "^8.5.6",
     "tailwindcss": "^3.4.19",
-    "vite": "^4.5.3"
+    "vite": "^6.4.6"
   }
 }

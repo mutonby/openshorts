@@ -10,16 +10,14 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.541",
-    "@remotion/renderer": "4.0.541",
+    "@remotion/bundler": "4.0.551",
+    "@remotion/renderer": "4.0.551",
     "express": "^4.21.0",
-    "remotion": "4.0.541",
-    "uuid": "^10.0.0",
+    "remotion": "4.0.551",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
-    "@types/uuid": "^10.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.4.0"
   }
