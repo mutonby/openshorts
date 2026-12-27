@@ -19,9 +19,9 @@ from sqlalchemy import select
 
 from .config import (settings, PLAN_MINUTES, TRIAL_DAYS, SUBSCRIPTION_LOOKUP_KEYS,
                      TOPUP_LOOKUP_KEYS, new_subscriber_label)
-from . import analytics, config, database, evidence
+from . import affiliates, analytics, config, database, evidence
 from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution
-from .auth import get_current_user_required, get_session_user_required
+from .auth import get_session_user_required
 
 router = APIRouter()
 
@@ -40,6 +40,12 @@ def _money(cents, currency="usd") -> str:
     """'$59.00' from Stripe's integer-cents + currency."""
     sym = {"usd": "$", "eur": "€", "gbp": "£"}.get((currency or "usd").lower(), "")
     return f"{sym}{(cents or 0) / 100:,.2f} {(currency or 'usd').upper()}"
+
+
+def _period_minutes(plan: str, interval: str) -> int:
+    """Authoritative minutes granted per billing period (12x upfront for yearly)."""
+    monthly = PLAN_MINUTES[plan]
+    return monthly * 12 if interval == "year" else monthly
 
 
 # --------------------------------------------------------------------------- #
@@ -64,9 +70,13 @@ async def get_catalog(force=False):
             interval = md.get("interval") or p.recurring.get("interval")
             if plan not in PLAN_MINUTES:
                 continue
+            monthly_minutes = PLAN_MINUTES[plan]
+            period_minutes = _period_minutes(plan, interval)
             entry = {
                 "kind": "subscription", "price_id": p.id, "lookup_key": p.lookup_key,
-                "plan": plan, "interval": interval, "minutes": PLAN_MINUTES[plan],
+                "plan": plan, "interval": interval, "minutes": period_minutes,
+                "monthly_minutes": monthly_minutes,
+                "upfront_annual": interval == "year",
                 "amount": p.unit_amount, "currency": p.currency,
             }
             plans.append(entry)
@@ -74,7 +84,8 @@ async def get_catalog(force=False):
             minutes = int(md.get("topup_minutes", 0))
             entry = {
                 "kind": "topup", "price_id": p.id, "lookup_key": p.lookup_key,
-                "minutes": minutes, "amount": p.unit_amount, "currency": p.currency,
+                "minutes": minutes, "watermark_free": True,
+                "amount": p.unit_amount, "currency": p.currency,
             }
             topups.append(entry)
         by_id[p.id] = entry
@@ -98,8 +109,9 @@ async def ensure_stripe_customer(user_id, email) -> str:
             u = await s.get(User, user_id)
             if u.stripe_customer_id:
                 return u.stripe_customer_id
+            metadata = {"user_id": str(user_id), **await affiliates.customer_metadata(s, user_id)}
             cust = await asyncio.to_thread(
-                lambda: stripe.Customer.create(email=email, metadata={"user_id": str(user_id)})
+                lambda: stripe.Customer.create(email=email, metadata=metadata)
             )
             u.stripe_customer_id = cust.id
             return cust.id
@@ -162,7 +174,7 @@ class CheckoutRequest(BaseModel):
 
 @router.post("/api/billing/checkout")
 async def create_checkout(body: CheckoutRequest, request: Request):
-    user = await get_current_user_required(request)
+    user = await get_session_user_required(request, "API keys cannot manage billing. Sign in to the dashboard.")
     cat = await get_catalog()
     entry = cat["by_id"].get(body.price_id)
     if not entry:
@@ -547,6 +559,11 @@ async def handle_event(event: dict):
         await _set_subscription_status(obj, "canceled", created)
     elif etype == "invoice.payment_failed":
         await _set_subscription_status_by_invoice(obj, "past_due", created)
+        from . import lifecycle
+        try:
+            await lifecycle.on_renewal_failed(obj)
+        except Exception as e:  # an email must never make Stripe retry the event
+            print(f"⚠️  Failed-renewal email failed: {e}")
     elif etype == "invoice.paid":
         await _set_subscription_status_by_invoice(obj, "active", created)
         await _notify_invoice_paid(obj)
@@ -608,6 +625,11 @@ async def _apply_topup(session_obj: dict):
                 select(User.email).where(User.id == user_id)
             )).scalar_one_or_none()
             acquisition = await _acquisition_properties(s, user_id)
+
+    # Free users who buy a top-up pack immediately get watermark-free clips and
+    # normal paid queue priority (Starter priority = 1; never downgrades Pro).
+    asyncio.create_task(_unmark_after_upgrade(user_id))
+    await _reprioritize_waiting_jobs(user_id, "starter")
 
     amount_txt = ""
     total = session_obj.get("amount_total")
@@ -706,7 +728,7 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
         return  # unknown price — ignore
     plan = info["plan"]
     interval = info["interval"]
-    minutes = PLAN_MINUTES[plan]
+    minutes = _period_minutes(plan, interval)
 
     async with database.session() as s:
         async with s.begin():
@@ -816,9 +838,9 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
             "🔻 Subscription canceled",
             f"A {plan} subscriber just canceled in the Stripe portal"
             f"{f' (reason: {feedback})' if feedback else ''}.\n"
-            f"Access continues until {end_dt:%Y-%m-%d}. Google-authed users then "
-            f"drop to the free plan (clips expire after 7 days); others keep their "
-            f"videos {VIDEO_RETENTION_GRACE_DAYS} more days before deletion.",
+            f"Access continues until {end_dt:%Y-%m-%d}, and the library is kept "
+            f"{VIDEO_RETENTION_GRACE_DAYS} more days after that. Accounts that fall "
+            f"back to the free plan then follow its 7-day clip expiry.",
         )
 
 

@@ -253,11 +253,12 @@ const FAQItem = ({ question, answer, isOpen, onClick }) => (
 // are in seo/landing-fallback.js so they exist in the static HTML too.
 const LINK = 'text-ink2 underline underline-offset-2 hover:text-ink transition-colors';
 
+// The hero names where the user's own long video lives. TikTok is a place
+// the clips go to, so its page is linked from PLATFORMS and the footer.
 const WORKS_WITH = [
   ['/platforms/youtube', 'youtube'],
   ['/platforms/twitch', 'twitch'],
   ['/platforms/kick', 'kick'],
-  ['/platforms/tiktok', 'tiktok'],
   ['/podcast-to-shorts', 'podcasts'],
 ];
 
@@ -284,7 +285,7 @@ const PLATFORMS = [
     icon: FileVideo,
     title: 'Podcasts & talks',
     text: 'Both podcast hosts kept in frame, only the sermon clipped out of a service, and a speaker who walks the stage tracked.',
-    links: [['/podcast-to-shorts', 'Podcast clip maker'], ['/use-cases/sermons', 'Sermon clip maker'], ['/auto-reframe', 'Auto reframe']],
+    links: [['/podcast-to-shorts', 'Podcast clip maker'], ['/use-cases/sermons', 'Sermon clip maker'], ['/harry-potter-clips', 'Harry Potter series clips'], ['/auto-reframe', 'Auto reframe']],
   },
 ];
 
@@ -489,7 +490,7 @@ export default function Landing({ onLaunchApp }) {
   const faqs = [
     {
       question: "Is OpenShorts really free?",
-      answer: "Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 60 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month. There is no catch, but there are two different things on offer. (1) Self-hosted is 100% free and open source: you run it with Docker on your own machine, bring your own API keys, and there are no watermarks, no usage limits and no subscription. What it costs you is hardware and time. On a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you need your own Google Gemini key (required, free tier is 1,500 requests/day), plus ElevenLabs for dubbing and fal.ai for AI Shorts if you want those. (2) Hosted at openshorts.app is the same software with the running costs covered: our NVIDIA GPU clips that same 8-minute video in about 50 seconds, the Gemini key is included so there is nothing to create or paste, paid plans post every clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky for you and Autopilot clips each new video on your channel on its own, and your clips are stored and re-openable from any browser. Its free plan clips your first video whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card; paid plans start at $12/mo for 100 minutes without watermark. So: free if you are happy to run it yourself, paid if you would rather it just ran fast. For reference, Opus Clip starts at $15/month and bills a credit per minute of source video."
+      answer: "Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 30 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month. There is no catch, but there are two different things on offer. (1) Self-hosted is 100% free and open source: you run it with Docker on your own machine, bring your own API keys, and there are no watermarks, no usage limits and no subscription. What it costs you is hardware and time. On a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you need your own Google Gemini key (required, free tier is 1,500 requests/day), plus ElevenLabs for dubbing and fal.ai for AI Shorts if you want those. (2) Hosted at openshorts.app is the same software with the running costs covered: our NVIDIA GPU clips that same 8-minute video in about 50 seconds, the Gemini key is included so there is nothing to create or paste, paid plans post every clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky for you and Autopilot clips each new video on your channel on its own, and your clips are stored and re-openable from any browser. Its free plan clips your first video whole up to 30 minutes, then 20 minutes a month, with a watermark and no credit card; paid plans start at $12/mo for 150 minutes without watermark. So: free if you are happy to run it yourself, paid if you would rather it just ran fast. For reference, Opus Clip starts at $15/month and bills a credit per minute of source video."
     },
     {
       question: "Do the clips have a watermark?",
@@ -497,11 +498,11 @@ export default function Landing({ onLaunchApp }) {
     },
     {
       question: "Do I need a credit card to start?",
-      answer: "No. The free plan of OpenShorts Cloud needs no credit card: your first video is clipped free up to 60 minutes, then you get 20 free minutes every month, with a watermark. You only add a card if you choose a paid plan, from $12/month."
+      answer: "No. The free plan of OpenShorts Cloud needs no credit card: your first video is clipped free up to 30 minutes, then you get 20 free minutes every month, with a watermark. You only add a card if you choose a paid plan, from $12/month."
     },
     {
       question: "How many clips do I get from one video?",
-      answer: "Between 3 and 15, each 15 to 60 seconds long. The AI scores every moment of the video and keeps the ones that hold up as standalone clips, so the number depends on the source, not on a fixed quota."
+      answer: "From 3 for a short video to 6 to 12 for half an hour, and more for a longer one: at least one clip for every five minutes, up to 60 per video. Each is 15 to 60 seconds long. The AI scores every moment of the video and keeps the ones that hold up as standalone clips, so the number depends on the source, not on a fixed quota."
     },
     {
       question: "Can I clip someone else's YouTube video?",
@@ -549,7 +550,7 @@ export default function Landing({ onLaunchApp }) {
     },
     {
       question: "Is there a free open source clip generator?",
-      answer: "Yes. OpenShorts is an open source clip generator (also known as open source clipping software or an AI video clipper) under the MIT licence. Self-hosted, it generates unlimited clips with no watermarks, no usage limits and no subscription fees. OpenShorts Cloud, the hosted version, clips your first video free up to 60 minutes, then 20 minutes a month with a watermark, and paid plans start at $12/month without one. It also includes a free AI YouTube thumbnail generator, free AI YouTube title generator, and free AI YouTube description generator — features that other clip generators charge extra for. You self-host it with Docker on your own machine for full privacy and control."
+      answer: "Yes. OpenShorts is an open source clip generator (also known as open source clipping software or an AI video clipper) under the MIT licence. Self-hosted, it generates unlimited clips with no watermarks, no usage limits and no subscription fees. OpenShorts Cloud, the hosted version, clips your first video free up to 30 minutes, then 20 minutes a month with a watermark, and paid plans start at $12/month without one. It also includes a free AI YouTube thumbnail generator, free AI YouTube title generator, and free AI YouTube description generator — features that other clip generators charge extra for. You self-host it with Docker on your own machine for full privacy and control."
     },
     {
       question: "Can I automate OpenShorts from Claude, ChatGPT or n8n?",
@@ -574,12 +575,12 @@ export default function Landing({ onLaunchApp }) {
       <section className="hero-blueprint relative overflow-clip border-b border-rule pt-32 pb-20 px-6">
         <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_auto] gap-14 items-center">
           <div className="min-w-0">
-            <p className="eyebrow mb-6">00 · Free AI Clip Generator · Open Source</p>
+            <p className="eyebrow mb-6">00 · AI Clip Generator · Open Source</p>
 
             <h1 className="hero-h1 mb-6">
-              <span className="block">free ai clip maker:</span>{' '}
-              <span className="block">long video in,</span>{' '}
-              <span className="block"><em>viral shorts</em> out.</span>
+              <span className="block">turn long videos into</span>{' '}
+              <span className="block"><em>viral shorts</em></span>{' '}
+              <span className="block">10× faster.</span>
             </h1>
 
             <p className="hero-description text-muted max-w-2xl mb-8 leading-relaxed lowercase">
@@ -604,7 +605,7 @@ export default function Landing({ onLaunchApp }) {
                   />
                 </div>
                 <button type="submit" className="btn-primary whitespace-nowrap">
-                  get free clips
+                  create clips free
                   <ArrowRight size={16} />
                 </button>
                 <button type="button" onClick={onLaunchApp} className="btn-ghost whitespace-nowrap">
@@ -614,29 +615,30 @@ export default function Landing({ onLaunchApp }) {
               </div>
             </form>
 
-            {/* Trust line right under the CTA: the objection this removes
-                (a card) is the whole point of the free plan. */}
+            {/* Trust line right under the CTA: concise outcome + transparent pricing */}
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 mb-5 text-sm">
               <span className="badge-ok whitespace-nowrap">
-                <Check size={12} /> no credit card required
+                <Check size={12} /> free preview, no credit card
               </span>
-              <span className="text-muted lowercase">first video free (up to 60 min) · then 20 min every month</span>
+              <span className="text-muted lowercase">
+                <a href="#pricing" className="underline underline-offset-2 hover:text-ink">paid plans from $12/mo</a> without watermark
+              </span>
             </div>
 
             <p className="text-sm text-muted lowercase">
-              <a href="#pricing" className="underline underline-offset-2 hover:text-ink">paid plans from $12/mo</a> without watermark. prefer to run it yourself?{' '}
+              prefer to run it on your own machine?{' '}
               <a
                 href="https://github.com/mutonby/openshorts"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-ink2 underline hover:text-ink transition-colors"
               >
-                self-host free on github →
+                self-host on github →
               </a>
             </p>
 
             <p className="mt-4 text-sm text-muted lowercase">
-              works with links from{' '}
+              paste a link to your video on{' '}
               {WORKS_WITH.map(([href, label], i) => (
                 <React.Fragment key={href}>
                   {i > 0 && ' · '}
@@ -679,10 +681,10 @@ export default function Landing({ onLaunchApp }) {
       <section className="border-b border-rule">
         <div className="max-w-6xl mx-auto px-6 py-12 grid grid-cols-2 md:grid-cols-4 gap-y-8 md:divide-x divide-rule text-center">
           {[
-            ['45,000+', 'accounts created'],
-            ['32,900+', 'videos clipped'],
-            ['8,300+', 'hours of video processed'],
-            ['7.5k', 'github stars'],
+            ['238,000+', 'accounts created'],
+            ['86,500+', 'videos clipped'],
+            ['23,900+', 'hours of video processed'],
+            ['9.9k', 'github stars'],
           ].map(([n, label]) => (
             <div key={label} className="px-4">
               <div className="font-display text-4xl md:text-5xl text-ink tabular-nums">{n}</div>
@@ -722,7 +724,7 @@ export default function Landing({ onLaunchApp }) {
       {/* Features Section */}
       <section id="features" className="py-20 px-6 border-t border-rule">
         <div className="max-w-6xl mx-auto">
-          <SectionHeader eyebrow="01 · Features" title="AI clipping that finds the moments worth posting">
+          <SectionHeader eyebrow="01 · Features" title="AI clip generator that finds the moments worth posting">
             Screens from the app and clips it made. Pick a feature, or let it play.
           </SectionHeader>
           <FeatureShowcase />
@@ -825,7 +827,7 @@ export default function Landing({ onLaunchApp }) {
             >
               try it on your own video <ArrowRight size={16} />
             </button>
-            <span className="text-sm text-muted">first video free up to 60 min, no credit card</span>
+            <span className="text-sm text-muted">first video free up to 30 min, no credit card</span>
           </div>
         </div>
       </section>
@@ -858,7 +860,7 @@ export default function Landing({ onLaunchApp }) {
                 <span className="badge-brass">Recommended · Free Plan</span>
               </div>
               <ul className="space-y-1.5 mb-6 flex-1">
-                {['Our NVIDIA GPU: an 8-min video in about 50s', 'Gemini key included, nothing to set up', 'Social publishing built in', 'Connect Claude or ChatGPT directly: paste one URL, no API key', 'First video free up to 60 min, then 20 min/month, no card'].map((f, i) => (
+                {['Our NVIDIA GPU: an 8-min video in about 50s', 'Gemini key included, nothing to set up', 'Social publishing built in', 'Connect Claude or ChatGPT directly: paste one URL, no API key', 'First video free up to 30 min, then 20 min/month, no card'].map((f, i) => (
                   <li key={i} className="flex items-center gap-2 text-sm text-muted"><Check size={14} className="text-ok shrink-0" />{f}</li>
                 ))}
               </ul>
@@ -897,7 +899,8 @@ export default function Landing({ onLaunchApp }) {
         <section id="pricing" className="py-20 px-6 border-t border-rule">
           <div className="max-w-6xl mx-auto">
             <SectionHeader eyebrow="06 · Pricing" title="Free plan vs paid: what you actually get">
-              Your first video is free, up to 60 minutes. Then 20 free minutes a month — no credit card. Cancel anytime.
+              Your first video is free, up to 30 minutes. Then 20 free minutes a month — no credit card. Cancel anytime.
+              {' '}Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.
             </SectionHeader>
             <PricingSection onRequireLogin={() => { window.location.hash = '#/pricing'; }} />
           </div>
@@ -908,7 +911,7 @@ export default function Landing({ onLaunchApp }) {
       <section id="comparison" className="py-20 px-6 border-t border-rule">
         <div className="max-w-4xl mx-auto">
           <SectionHeader eyebrow="07 · Comparison" title="OpenShorts vs Opus Clip, Klap and Vizard">
-            Hosted OpenShorts starts at $12/mo billed monthly, or self-host it free. Opus Clip starts at $15/month, Klap at $14 and Vizard at $14.50 a month on yearly billing, Kapwing at $24/month.
+            Hosted OpenShorts starts at $12/mo billed monthly, or self-host it free. Opus Clip starts at $15/month, Klap at $14.50 and Vizard at $14.50 a month on yearly billing, Kapwing at $24/month.
           </SectionHeader>
           <div className="overflow-x-auto">
             <table className="w-full">
@@ -944,6 +947,9 @@ export default function Landing({ onLaunchApp }) {
           </div>
           <div className="mt-10">
             <h3 className="font-display text-xl lowercase text-ink mb-4">switching from another tool?</h3>
+            <p className="text-muted max-w-2xl leading-relaxed mb-4">
+              Leaving Opus Clip? The <a href="/alternatives/opus-clip" className="underline underline-offset-2 hover:text-ink">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.
+            </p>
             <div className="flex flex-wrap gap-2">
               {SWITCHING.map(([href, label]) => (
                 <a key={href} href={href} className="px-4 py-1.5 rounded-full border border-rule text-sm lowercase text-muted hover:text-ink hover:border-brass transition-colors">
@@ -1149,11 +1155,38 @@ export default function Landing({ onLaunchApp }) {
         </div>
       </section>
 
+      {/* Affiliates. The figures are AFFILIATES in seo/data.js. */}
+      <section id="affiliates" className="py-20 px-6 border-t border-rule">
+        <div className="max-w-5xl mx-auto grid md:grid-cols-2 gap-10 md:gap-16 items-center">
+          <div>
+            <div className="eyebrow mb-3">Affiliate program</div>
+            <h2 className="font-display text-4xl md:text-5xl lowercase text-ink tracking-tight mb-5">earn 30% for as long as they stay.</h2>
+            <p className="text-muted leading-relaxed mb-8">Share your link. When someone subscribes through it, you get 30% of every subscription payment they make, every month, with no end date.</p>
+            <a href="/affiliates" className="btn-primary whitespace-nowrap">
+              become an affiliate
+              <ArrowRight size={16} />
+            </a>
+          </div>
+          <dl className="card divide-y divide-rule">
+            {[
+              ['30%', 'of every subscription payment, for life'],
+              ['60 days', 'to subscribe after they click your link'],
+              ['$20', 'minimum to get paid'],
+            ].map(([figure, label]) => (
+              <div key={figure} className="flex items-baseline gap-5 px-6 py-5">
+                <dt className="font-display text-3xl text-brass w-24 shrink-0">{figure}</dt>
+                <dd className="text-sm text-ink2">{label}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </section>
+
       {/* CTA Section — final statement */}
       <section className="py-24 px-6 border-t border-rule">
         <div className="max-w-3xl mx-auto text-center">
           <h2 className="font-display text-4xl md:text-5xl lowercase text-ink tracking-tight mb-5">start creating viral videos today.</h2>
-          <p className="text-muted mb-10 max-w-xl mx-auto leading-relaxed lowercase">first video free (up to 60 min) · then 20 min/month · no credit card, or self-host it free with docker.</p>
+          <p className="text-muted mb-10 max-w-xl mx-auto leading-relaxed lowercase">first video free (up to 30 min) · then 20 min/month · no credit card, or self-host it free with docker.</p>
           <div className="flex flex-wrap items-center justify-center gap-4">
             {billingEnabled ? (
               <a href="#pricing" className="btn-primary whitespace-nowrap">
@@ -1210,7 +1243,7 @@ export default function Landing({ onLaunchApp }) {
             <a href="/youtube-transcript-generator" className="hover:text-ink transition-colors">youtube transcript generator</a>
             <a href="/youtube-tag-generator" className="hover:text-ink transition-colors">youtube tag generator</a>
             <a href="/video-aspect-ratio-converter" className="hover:text-ink transition-colors">video to 9:16 converter</a>
-            <a href="/auto-clip" className="hover:text-ink transition-colors">auto clip</a>
+            <a href="/platforms/youtube#autopilot" className="hover:text-ink transition-colors">auto clip</a>
             <a href="/youtube-automation" className="hover:text-ink transition-colors">youtube automation</a>
             <a href="/platforms" className="hover:text-ink transition-colors">all platforms</a>
             <a href="/use-cases" className="hover:text-ink transition-colors">use cases</a>
@@ -1225,7 +1258,8 @@ export default function Landing({ onLaunchApp }) {
             <a href="/use-cases/sermons" className="hover:text-ink transition-colors">sermon clip maker</a>
             <a href="/how-to/clip-a-youtube-video" className="hover:text-ink transition-colors">how to clip a youtube video</a>
             <a href="/pricing" className="hover:text-ink transition-colors">pricing</a>
-            <a href="/open-source-video-clipper" className="hover:text-ink transition-colors">open source video clipper</a>
+            <a href="/affiliates" className="hover:text-ink transition-colors">affiliate program</a>
+            <a href="/self-hosted-ai-clip-maker#open-source-video-clipper" className="hover:text-ink transition-colors">open source video clipper</a>
             <a href="/self-hosted-ai-clip-maker" className="hover:text-ink transition-colors">self-hosted ai clip maker</a>
             <a href="/podcast-to-shorts" className="hover:text-ink transition-colors">podcast clips</a>
             <a href="/youtube-to-shorts-converter" className="hover:text-ink transition-colors">youtube to shorts</a>
@@ -1237,11 +1271,10 @@ export default function Landing({ onLaunchApp }) {
             <a href="/opus-clip-pricing" className="hover:text-ink transition-colors">opus clip pricing</a>
             <a href="/opus-ai" className="hover:text-ink transition-colors">opus ai</a>
             <a href="/vizard-ai" className="hover:text-ink transition-colors">vizard ai</a>
-            <a href="/vizard-ai-video-to-text" className="hover:text-ink transition-colors">vizard ai video to text</a>
             <a href="/alternatives/vidyo-ai" className="hover:text-ink transition-colors">vidyo ai (quso)</a>
             <a href="/alternatives/2short" className="hover:text-ink transition-colors">2short ai</a>
             <a href="/alternatives/sendshort" className="hover:text-ink transition-colors">sendshort</a>
-            <a href="/submagic-reviews" className="hover:text-ink transition-colors">submagic review</a>
+            <a href="/alternatives/submagic" className="hover:text-ink transition-colors">submagic review</a>
             <a href="/mcp" className="hover:text-ink transition-colors">mcp server & api</a>
             <a href="/automate-shorts-api" className="hover:text-ink transition-colors">automate shorts</a>
             <a href="/n8n-youtube-shorts-automation" className="hover:text-ink transition-colors">n8n workflow</a>
@@ -1255,6 +1288,7 @@ export default function Landing({ onLaunchApp }) {
               <a href="https://github.com/mutonby/openshorts" target="_blank" rel="noopener noreferrer" className="hover:text-ink transition-colors">GitHub</a>
               <a href="#features" className="hover:text-ink transition-colors">Features</a>
               <a href="#faq" className="hover:text-ink transition-colors">FAQ</a>
+              <a href="/affiliates" className="hover:text-ink transition-colors">Affiliates</a>
               <a href="/terms" className="hover:text-ink transition-colors whitespace-nowrap">Terms</a>
               <a href="/privacy" className="hover:text-ink transition-colors whitespace-nowrap">Privacy</a>
               <a href="/legal-notice" className="hover:text-ink transition-colors whitespace-nowrap">Legal Notice</a>

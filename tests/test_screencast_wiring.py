@@ -113,11 +113,6 @@ class TestRenderAsksForScreens:
 
 
 class TestDetectContentRanges:
-    def test_disabled_module_detects_nothing(self, monkeypatch):
-        monkeypatch.setattr(screencast_layout, "ENABLED", False)
-        assert screencast_layout.detect_content_ranges(
-            "x.mp4", scenes_of((0, 30)), 30.0) == []
-
     def test_no_key_is_a_failure_not_an_empty_answer(self, monkeypatch):
         monkeypatch.setattr(screencast_layout, "ENABLED", True)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)

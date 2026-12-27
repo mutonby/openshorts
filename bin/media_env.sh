@@ -1,0 +1,6 @@
+# Sourced by the wrappers of this directory: what a job process needs and a
+# program that only reads what it is handed (media, a script) does not.
+unset GEMINI_API_KEY LLM_API_KEY XAI_API_KEY XAI_MANAGEMENT_KEY TWITCH_CLIENT_SECRET \
+    WORKER_TOKEN PROXY_URL STATIC_PROXY_URLS YOUTUBE_COOKIES \
+    YOUTUBE_COOKIES_2 YOUTUBE_COOKIES_3 YOUTUBE_COOKIES_4 YOUTUBE_COOKIES_5 \
+    YOUTUBE_COOKIES_6 YOUTUBE_COOKIES_7 YOUTUBE_COOKIES_8 YOUTUBE_COOKIES_9

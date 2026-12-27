@@ -45,8 +45,8 @@ from sqlalchemy import select, func, delete
 from . import config, database, email_policy, metering
 from .models import (
     AccountDeletion, ApiKey, AutopilotRun, AutopilotSettings, CancellationFeedback,
-    CreditTopup, EvidenceEvent, MagicLinkToken, Project, Subscription, UploadPostProfile,
-    UsageLedger, User,
+    CreditTopup, EvidenceEvent, LoginCode, MagicLinkToken, Project, Subscription,
+    UploadPostProfile, UsageLedger, User,
 )
 
 PREFIX = "/api/support-ops/v1"
@@ -338,18 +338,19 @@ async def find_users(request: Request):
             "Pass exactly one of ?email=, ?id= or ?stripe_customer=."))
     key = given[0]
     value = q[key].strip()
-    from .account import email_fingerprint
+    from .account import email_fingerprints
     async with database.session() as session:
         deleted = []
         if key == "email":
-            candidates = {value.lower(), email_policy.normalize_email(value)}
+            candidates = {value.lower(), email_policy.normalize_email(value),
+                          email_policy.mailbox_email(value)}
             users = (await session.execute(
                 select(User).where(User.email.in_(candidates)).limit(MAX_LOOKUP)
             )).scalars().all()
             if not users:
                 deleted = [(r, value) for r in (await session.execute(
                     select(AccountDeletion)
-                    .where(AccountDeletion.email_sha256 == email_fingerprint(value))
+                    .where(AccountDeletion.email_sha256.in_(email_fingerprints(value)))
                     .order_by(AccountDeletion.deleted_at.desc()).limit(MAX_LOOKUP)
                 )).scalars().all()]
         elif key == "id":
@@ -629,11 +630,22 @@ async def _set_email(ctx, new_email: str):
         raise _Conflict("Another account already uses that email.")
     old = ctx.user.email
     ctx.user.email = new_email
+    # The Google account belongs to whoever had the old address. Signing in
+    # with Google at the new one links it again (oauth._google_user). Sessions
+    # opened with the old address end by themselves (auth._session_ended).
+    ctx.user.google_sub = None
     # Unused sign-in links still point at the old address, which no longer
     # names this account: one of them would open a new, empty account there.
     await ctx.session.execute(delete(MagicLinkToken).where(
         MagicLinkToken.email == old, MagicLinkToken.used_at.is_(None)))
+    # Nor does a Google sign-in begun with the old address end in this account.
+    await ctx.session.execute(delete(LoginCode).where(LoginCode.user_id == ctx.user.id))
     await ctx.session.flush()
+
+    async def forget(uid=ctx.user.id):
+        from . import owner_cache
+        owner_cache.forget_user(uid)
+    ctx.after_commit.append(forget)
 
 
 def _ban_snapshot(user) -> dict:
@@ -995,8 +1007,12 @@ ACTIONS = {
     "change_email": _Action(
         {"new_email": "string: the new address (stored normalized, like at sign-up)"},
         "Sign-in email. 409 if another account has it. Magic links go to the new address; "
-        "a linked Google account keeps signing in. Pending links to the old address are "
-        "voided. Stripe's customer email is not touched.",
+        "a linked Google account is unlinked (Google at the new address links again), open "
+        "sessions end and pending links to the old address are voided. Tell the customer to sign "
+        "in with the new address from now on (by link, or with that address's Google): their "
+        "previous Google account no longer opens this account, it would start a new, empty one. "
+        "API keys keep working. "
+        "Stripe's customer email is not touched.",
         _v_change_email, _a_change_email),
     "ban": _Action(
         {"reason": "string: why (kept on the account)"},
@@ -1064,8 +1080,8 @@ async def _delete_account(uid, params, dry_run, ticket, actor):
         user = await session.get(User, uid)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found.")
-        if email_policy.normalize_email(params["confirm_email"]) != \
-                email_policy.normalize_email(user.email):
+        if email_policy.mailbox_email(params["confirm_email"]) != \
+                email_policy.mailbox_email(user.email):
             raise HTTPException(status_code=400, detail=(
                 "'confirm_email' does not match the account's email."))
         sub = (await session.execute(

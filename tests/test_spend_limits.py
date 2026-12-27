@@ -42,6 +42,13 @@ def _req():
     return SimpleNamespace(state=SimpleNamespace(), client=None, headers={})
 
 
+def _fake_normalize(src, dest_stem, limit_seconds=None):
+    """upload_media.normalize for bytes that are not a video: keeps them."""
+    dest = dest_stem + ".mp4"
+    os.replace(src, dest)
+    return {"path": dest, "seconds": 120.0, "video": [(1280, 720)]}
+
+
 @pytest.fixture()
 def dirs(tmp_path, monkeypatch):
     out_root = tmp_path / "output"
@@ -53,6 +60,7 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "pending_uploads", {})
     monkeypatch.setattr(app_module, "job_queue", asyncio.PriorityQueue())
+    monkeypatch.setattr(app_module.upload_media, "normalize", _fake_normalize)
     return SimpleNamespace(out=out_root, up=up_root)
 
 
@@ -200,6 +208,27 @@ class TestThumbnailBilling:
         assert e.value.status_code == 413
 
 
+def test_too_big_thumbnail_upload_swept_mid_write_is_still_a_413(dirs, monkeypatch):
+    """The uploads sweep can delete the partial file while it is being
+    written; refusing the oversize upload must still answer 413, not 500."""
+    monkeypatch.setattr(app_module, "MAX_FILE_SIZE_MB", 1)
+    chunks = [b"x" * (1024 * 1024), b"x" * 10]
+
+    class _Upload:
+        filename = "My Video.mp4"
+
+        async def read(self, n):
+            if len(chunks) == 1:  # the sweep runs between two chunks
+                for name in os.listdir(dirs.up):
+                    os.remove(dirs.up / name)
+            return chunks.pop(0) if chunks else b""
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(app_module._save_thumbnail_upload(_Upload(), "sid"))
+    assert e.value.status_code == 413
+    assert os.listdir(dirs.up) == []
+
+
 @pytest.fixture()
 def thumb_cloud(cloud_user, dirs, monkeypatch):
     """Cloud Thumbnail Studio with a fake ledger, probe and downloader."""
@@ -306,7 +335,9 @@ def titles(monkeypatch):
 
     monkeypatch.setattr(app_module, "refine_titles", _refine)
     monkeypatch.setattr(app_module, "thumbnail_sessions", {
-        "s1": {"user_id": None, "context": "c", "titles": [], "language": "en",
+        # Owned by cloud_user's account: in cloud an ownerless session is
+        # nobody's to use (_assert_job_owner fails closed).
+        "s1": {"user_id": "u1", "context": "c", "titles": [], "language": "en",
                "conversation": []}})
     monkeypatch.setattr(app_module, "_thumbnail_text_times", {})
     return calls
@@ -481,6 +512,13 @@ class TestFreePostsArePaid:
         with pytest.raises(HTTPException):
             asyncio.run(app_module._claim_free_post(_req(), "j"))
 
+    def test_bought_minutes_are_a_paid_plan_here_too(self, cloud_user, ledger):
+        cloud_user.plan = "free"
+        cloud_user.watermark_free = True       # top-up minutes left
+        for _ in range(6):
+            assert asyncio.run(app_module._claim_free_post(_req(), "j")) == (None, None)
+        assert ledger.rows == {}
+
     def test_paid_plans_and_self_host_are_not_counted(self, cloud_user, ledger, monkeypatch):
         cloud_user.plan = "creator"
         assert asyncio.run(app_module._claim_free_post(_req(), "j")) == (None, None)
@@ -554,11 +592,44 @@ def test_oauth_registration_is_rate_limited_per_ip(monkeypatch):
     ({"description": "x", "num_scripts": 500}, "num_scripts"),
     ({"description": "x", "num_scripts": 0}, "num_scripts"),
     ({"description": "x" * (config.SAAS_DESCRIPTION_MAX_CHARS + 1)}, "description"),
+    ({"url": "https://x.example/" + "a" * config.SAAS_URL_MAX_CHARS}, "url"),
+    ({"description": "x", "style": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "style"),
+    ({"description": "x", "language": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "language"),
+    ({"description": "x", "actor_gender": "s" * (config.SAAS_CHOICE_MAX_CHARS + 1)}, "actor_gender"),
 ])
 def test_saasshorts_inputs_are_bounded(body, field):
     r = _call("post", "/api/saasshorts/analyze", json=body, headers={"X-Gemini-Key": "k"})
     assert r.status_code in (400, 413)
     assert field in r.json()["detail"]
+
+
+def test_saasshorts_analysis_has_an_hourly_budget_of_its_own(cloud_user, monkeypatch):
+    calls = []
+
+    async def _owner(request):
+        return cloud_user.id
+
+    async def _reserve(*a, **k):
+        return None
+
+    async def _key(request):
+        return "k"
+
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "_cloud_config", config)
+    monkeypatch.setattr(app_module, "_editor_action_times", {})
+    monkeypatch.setattr(app_module, "_owner_id", _owner)
+    monkeypatch.setattr(app_module, "resolve_gemini", _key)
+    monkeypatch.setattr(app_module, "reserve_managed_action", _reserve)
+    monkeypatch.setattr(app_module, "generate_scripts",
+                        lambda *a, **k: calls.append(a) or [{"title": "t"}])
+    monkeypatch.setattr(config, "EDITOR_ACTIONS_PER_HOUR", 2)
+    body = {"description": "A calendar app", "style": "story", "language": "es", "actor_gender": "male"}
+    codes = [_call("post", "/api/saasshorts/analyze", json=body).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    assert [c[3:] for c in calls] == [("story", "es", "male")] * 2
+    # The editor's own budget is untouched.
+    app_module._check_editor_rate(cloud_user.id)
 
 
 # --------------------------------------------------------------------------- #
@@ -587,3 +658,40 @@ def test_free_ai_edit_allowance_is_read_from_the_ledger(monkeypatch):
         assert asyncio.run(app_module._ai_edit_minutes(None, "j")) == 0
     monkeypatch.setattr(app_module, "_ai_edit_counts", {})  # a restart
     assert asyncio.run(app_module._ai_edit_minutes(None, "j")) == config.MANAGED_ANALYSIS_MINUTES
+
+
+def test_free_ai_edits_sent_together_take_only_the_allowance(monkeypatch):
+    """Ten edits at once used to all read the same count before any of them
+    recorded its row, and each got a free one."""
+    rows = []
+
+    class _M:
+        @staticmethod
+        async def free_actions_today(uid, job_type):
+            n = sum(1 for r in rows if r == (uid, job_type))
+            await asyncio.sleep(0.01)          # the database round trip
+            return n
+
+        @staticmethod
+        async def record_free_action(uid, job_id, job_type):
+            await asyncio.sleep(0.01)
+            rows.append((uid, job_type))
+
+    async def _owner(request):
+        return "u1"
+
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+    monkeypatch.setattr(app_module, "_cloud_config", config)
+    monkeypatch.setattr(app_module, "_metering", _M)
+    monkeypatch.setattr(app_module, "_owner_id", _owner)
+    monkeypatch.setattr(app_module, "_ai_edit_counts", {})
+    monkeypatch.setattr(app_module, "_ai_edit_locks", {})
+
+    async def burst():
+        return await asyncio.gather(*[app_module._ai_edit_minutes(None, "j") for _ in range(10)])
+
+    minutes = asyncio.run(burst())
+    free = config.AI_EDITS_FREE_PER_DAY
+    assert len(rows) == free
+    assert sorted(minutes) == sorted([config.EDITOR_ACTION_MINUTES] * free
+                                     + [config.MANAGED_ANALYSIS_MINUTES] * (10 - free))

@@ -124,6 +124,7 @@ class _Sink:
                 now = self.clock()
                 stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                 fh = self._open(self.chunk_start(now))
+                lines = scrub(lines)
                 fh.write("".join(f"{stamp} {line}\n" for line in lines.split("\n")))
                 # One flush a second at most, not one per line: the API logs
                 # every request. A crash loses under a second of the spool.
@@ -192,6 +193,24 @@ class _Sink:
         self.dropping = total > self.max_bytes
         if dropped:
             _complain(f"local spool over cap: dropped {dropped} chunk(s)")
+
+
+# Query-string values that are a key by themselves: a media signature or
+# owner token, an OAuth or sign-in code, an unsubscribe token (which never
+# expires), a caller's own webhook token. The access log prints every
+# request with its query string and this archive is kept for a month, far
+# longer than most of them live; the name stays, so a request can still be
+# told from another.
+_SECRET_PARAMS = re.compile(
+    r"([?&](?:sig|mt|t|code|token|access_token|refresh_token|id_token|ml|key|api_key|"
+    r"secret|password|twitch_code)=)[^&\s\"'#]+", re.IGNORECASE)
+
+
+def scrub(text: str) -> str:
+    """``text`` with the values of secret-bearing query parameters removed."""
+    if "=" not in text:
+        return text
+    return _SECRET_PARAMS.sub(r"\1-", text)
 
 
 class _Tee:

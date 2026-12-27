@@ -29,11 +29,23 @@ ARG VITE_OPENPANEL_API_URL=""
 ENV VITE_OPENPANEL_API_URL=$VITE_OPENPANEL_API_URL
 ARG VITE_OPENPANEL_CLIENT_ID=""
 ENV VITE_OPENPANEL_CLIENT_ID=$VITE_OPENPANEL_CLIENT_ID
+# Affiliate portal of the hosted edition. Empty = `?ref=` links do nothing.
+ARG VITE_AFFILIATE_PORTAL_URL=""
+ENV VITE_AFFILIATE_PORTAL_URL=$VITE_AFFILIATE_PORTAL_URL
+# File that says which A/B tests are on (src/lib/experiments.js). Empty = none.
+ARG VITE_AB_FLAGS_URL=""
+ENV VITE_AB_FLAGS_URL=$VITE_AB_FLAGS_URL
 RUN npm run build
 
 # ---- static serving (nginx) ----
 FROM nginx:alpine@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11 AS prod
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+# IndexNow: tell Bing and the other IndexNow engines which pages changed, once
+# per container start (= once per deploy). nginx:alpine runs
+# /docker-entrypoint.d/*.sh before starting (the pinned image ships curl);
+# INDEXNOW=off disables it.
+COPY docker/indexnow.sh /docker-entrypoint.d/90-indexnow.sh
+RUN chmod +x /docker-entrypoint.d/90-indexnow.sh
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]

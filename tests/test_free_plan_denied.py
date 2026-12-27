@@ -77,8 +77,9 @@ class TestSignupAfterDeletion:
         assert asyncio.run(account.free_plan_denial_for_signup(s, "Foo.Bar@gmail.com")) \
             == "recreated_after_deletion"
         params = s.statements[0].compile().params
-        # Same fingerprint the erasure stored (normalised address)...
-        assert account.email_fingerprint("foobar@gmail.com") in params.values()
+        # Same fingerprint the erasure stored (the mailbox's)...
+        looked_up = [v for v in params.values() if isinstance(v, list)][0]
+        assert account.email_fingerprint("foobar@gmail.com") in looked_up
         # ...and only erasures inside the window count.
         cutoffs = [v for v in params.values() if isinstance(v, datetime)]
         assert cutoffs

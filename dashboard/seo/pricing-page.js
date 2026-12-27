@@ -30,9 +30,9 @@ if (PAID[0].monthly.price !== CLOUD.lowPrice || PAID[2].monthly.price !== CLOUD.
   throw new Error('[pricing-page] PRICE_MODELS.openshorts and EDITIONS.cloud disagree on the plan prices')
 }
 // app.FIRST_VIDEO_MAX_MINUTES, stated inside EDITIONS.cloud.summary.
-const FIRST_VIDEO_MINUTES = 60
+const FIRST_VIDEO_MINUTES = 30
 if (!CLOUD.summary.includes(`up to ${FIRST_VIDEO_MINUTES} minutes`)) {
-  throw new Error('[pricing-page] EDITIONS.cloud.summary no longer says the first video is free up to 60 minutes')
+  throw new Error('[pricing-page] EDITIONS.cloud.summary no longer says the first video is free up to 30 minutes')
 }
 // cloud/config.py TOPUP_LOOKUP_KEYS (topup_60, topup_200), priced in Stripe.
 const TOPUPS = [
@@ -202,7 +202,7 @@ send every clip straight to all of them, or schedule it, without downloading a
 file. Posting runs on Upload-Post and is already set up.</li>
 <li><strong>Autopilot.</strong> Connect your YouTube channel and every new video
 is clipped on its own; the best clips are scheduled to your socials, one a day,
-at the hour you choose. <a href="/auto-clip">How Autopilot works</a>.</li>
+at the hour you choose. <a href="/platforms/youtube#autopilot">How Autopilot works</a>.</li>
 </ul>
 <p>The free plan is download only. Self-hosted, you can post with your own
 Upload-Post account; Autopilot is Cloud only.</p>

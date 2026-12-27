@@ -35,6 +35,9 @@ question is an H2 followed by a 40-60 word answer in bold, then the detail, and
 the same question/answer pairs feed the FAQPage node (`qaSections` / `qaFaq` in
 `seo/pages.js`). Console, recorder and publisher-policy facts on them carry the
 vendor page and the date it was checked; re-check those before editing.
+`/harry-potter-clips` has the same shape for a TV series: it is about clipping
+your own reaction or review, never the episodes, and its schedule comes from
+HBO's release. Update it when the season ends (7 February 2027).
 
 ## Site navigation (`seo/nav.js`)
 
@@ -52,11 +55,21 @@ Topic clusters: `seo/hub-pages.js` builds the hubs `/platforms`, `/use-cases`
 and `/how-to`. Pages created inside a cluster live under its path
 (`/platforms/youtube`, `/use-cases/sermons`, `/how-to/clip-a-youtube-video`);
 pages that already ranked on a flat URL (`/podcast-to-shorts`, `/gta-5-clips`,
-`/auto-clip`, `/how-openshorts-works`, ...) keep it and only point their
+`/how-openshorts-works`, ...) keep it and only point their
 breadcrumb at the hub. Never move an established URL; a moved page gets a 301
 in `nginx.conf` for the clean path, `.html` and the trailing slash. Hub cards,
 footer entries marked `optional` and llms.txt key pages render only when the
 page is built, so they can name a page another module adds.
+
+Blog: `seo/blog-pages.js` builds `/blog` (an index, newest first) and its posts
+under `/blog/<slug>`. A post is a normal page object with a `blog` field (`name`,
+`blurb`) that the index lists. Posts are dated write-ups of a test: every figure
+is transcribed from the run's logs into one object at the top of the post, which
+the table, the chart and the prose all read from, so repeating a test means
+replacing that object. The footer links `/blog`; the `/how-to` hub and the page a
+post belongs to link the post. A post's images live in `public/screens/` like every
+other screenshot, and a page object can set `image` (a path under `public/`,
+1200x630) to get its own social preview in place of the site's `og-image.png`.
 
 Pricing has its own static page, `/pricing` (`seo/pricing-page.js`, every number
 from `data.js`); every "pricing" link on the site points there, and the homepage
@@ -65,6 +78,11 @@ keeps its plan table at `#pricing`. nginx serves `pricing.html` for `/pricing`
 at `/#/pricing?<query>`, so the deep links in emails, API/MCP errors and the
 page's own plan buttons keep opening checkout. `/pricing/` and `/pricing.html`
 301 to `/pricing`.
+
+The affiliate programme has its own page, `/affiliates` (`seo/affiliates-page.js`),
+linked from the footers. The commission, the cookie length and the sign-up portal
+come from `AFFILIATES` in `data.js`, and the calculator's prices from
+`PRICE_MODELS`; keep both equal to the terms published on the portal.
 
 Comparison pages open on OpenShorts' name and price (`brandLede` in
 `seo/pages.js`), every `/alternatives/*` page carries a ranked "Best X
@@ -82,10 +100,12 @@ jump, and every logo on the site must reach the landing.
 
 - The router is always mounted. `GET /api/tools/youtube-transcript` reads the
   captions a video **already has** on YouTube via yt-dlp (never the GPU, never
-  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then the cookies),
-  direct when there are none; **never** the per-GB `PROXY_URL`. A static route
-  that answers with zero formats and zero captions is a degraded route, not a
-  "no captions" verdict.
+  media). Routes: the `STATIC_PROXY_URLS` only (anonymous, then one of the
+  accounts through `yt_account.Session`, from its own exit), direct when there
+  are none; **never** the per-GB `PROXY_URL`. A static route that answers with zero formats and zero captions is a degraded route, not a
+  "no captions" verdict. With `ignore_no_formats_error` yt-dlp reports an
+  account limit as a warning, not an error: `_LimitWatch` reads it, and an
+  account counts as working only when formats or captions came back.
 - `GET /api/tools/tiktok-transcript` reads the WebVTT captions TikTok's own
   player already serves (yt-dlp with `writesubtitles`, nothing downloaded),
   only through TikTok's extractors (`allowed_extractors`) and inside
@@ -99,7 +119,8 @@ jump, and every logo on the site must reach the landing.
 - Pages: `seo/tools.js` (hub, 3 tools and `/tools/tiktok-transcript-generator`,
   which mounts the transcript widget with `data-platform="tiktok"`; the widget
   picks the endpoint from the pasted link) and `seo/autopilot-pages.js`
-  (`/auto-clip`, `/youtube-automation`). A tool page carries `tool: {entry, html}`:
+  (`/youtube-automation`; `/auto-clip` 301s to the Autopilot section of
+  `/platforms/youtube`). A tool page carries `tool: {entry, html}`:
   the form is in the static HTML, the behaviour is a Vite entry in
   `dashboard/tools/*.js` (`vite.config.js` rollupOptions.input) that
   `vite-plugin-seo.js` looks up by name in the bundle. The 9:16 converter runs

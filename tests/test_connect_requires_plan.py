@@ -24,6 +24,17 @@ def test_paid_accounts_may_connect(plan, entitled):
     social.require_paid_plan_to_connect(_user(plan, entitled))
 
 
+def test_bought_minutes_count_as_paid_on_an_account_that_is_also_free():
+    # A Google account that bought minutes keeps plan="free" (it is eligible
+    # for the free allowance too); the minutes it holds make it a paying one.
+    user = _user("free")
+    user.watermark_free = True
+    social.require_paid_plan_to_connect(user)
+    user.watermark_free = False
+    with pytest.raises(HTTPException):
+        social.require_paid_plan_to_connect(user)
+
+
 @pytest.mark.parametrize("plan,entitled", [("free", True), (None, False)])
 def test_free_accounts_get_the_plans_wall(plan, entitled):
     with pytest.raises(HTTPException) as e:

@@ -139,7 +139,10 @@ def test_handover_still_requires_attestation(dirs, session):
 
 def test_url_wins_over_session_id(dirs, session, monkeypatch):
     """A request carrying both keeps the historical URL behavior untouched."""
+    import security_utils
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
     monkeypatch.setattr(app_module, "QUALITY_GATE_MIN_HEIGHT", 0)
+    monkeypatch.setattr(app_module, "MIN_SOURCE_SECONDS", 0)
     resp = _post_process({
         "thumbnail_session_id": "sess1",
         "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -149,3 +152,22 @@ def test_url_wins_over_session_id(dirs, session, monkeypatch):
     assert "-u" in job["cmd"]
     assert "--transcript" not in job["cmd"]
     assert job["attestation"]["source"] == "url"
+
+
+def _post_raw(content):
+    async def _do():
+        transport = httpx.ASGITransport(app=app_module.app)
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://testserver") as client:
+            return await client.post(
+                "/api/process", content=content,
+                headers={"X-Gemini-Key": "test-key",
+                         "Content-Type": "application/json"},
+            )
+    return asyncio.run(_do())
+
+
+@pytest.mark.parametrize("raw", [b"{'url': 'x'}", b"not json", b"\xff\xfe", b"[1, 2]", b"null"])
+def test_malformed_json_body_is_400_not_500(dirs, raw):
+    r = _post_raw(raw)
+    assert r.status_code == 400

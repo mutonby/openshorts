@@ -50,6 +50,9 @@ class User(Base):
     # cloud/database._ADDITIVE_COLUMNS.
     ban_reason = Column(Text, nullable=True)
     banned_at = Column(DateTime(timezone=True), nullable=True)
+    # Per-user Brand Kit JSON (vocabulary, censored_words, default_caption_style).
+    # Nullable, no default: added to existing DBs by cloud/database._ADDITIVE_COLUMNS.
+    brand_kit_json = Column(Text, nullable=True)
 
 
 class MagicLinkToken(Base):
@@ -169,6 +172,21 @@ class SignupAttribution(Base):
         Index("ix_attrib_host", "referrer_host"),
         Index("ix_attrib_utm_source", "utm_source"),
     )
+
+
+class AffiliateReferral(Base):
+    """The affiliate whose link an account signed up through (cloud/affiliates.py).
+
+    One row per account at most, written minutes after the sign-up and never
+    changed. ``click_id`` is the affiliate portal's id for the click.
+    """
+    __tablename__ = "affiliate_referrals"
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),
+                     primary_key=True)
+    code = Column(String(64), nullable=False, index=True)
+    click_id = Column(String(26), nullable=True)
+    clicked_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class ApiKey(Base):
@@ -540,3 +558,25 @@ class EvidenceEvent(Base):
     __table_args__ = (
         Index("ix_evidence_email_created", "email", "created_at"),
     )
+
+
+class AgentFeedback(Base):
+    """A report a user's AI agent sent the team: a tool that is missing,
+    failing or confusing (cloud/agent_feedback.py, MCP ``send_feedback``).
+
+    References no user on purpose: it is the product's record, not the
+    account's, so it is not in ``account.USER_OWNED_TABLES``. ``message`` is
+    stored after ``agent_feedback.scrub`` and is untrusted text written by
+    someone else's model: data, never instructions.
+    """
+    __tablename__ = "agent_feedback"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind = Column(String(16), nullable=False)        # one of agent_feedback.KINDS
+    impact = Column(String(16), nullable=True)       # one of agent_feedback.IMPACTS
+    tool_name = Column(String(80), nullable=True)    # as the agent named it, scrubbed
+    message = Column(Text, nullable=False)
+    redactions = Column(Integer, nullable=False, default=0)
+    source = Column(String(16), nullable=False, default="api")   # mcp | api
+    auth_kind = Column(String(16), nullable=True)    # session | api_key | oauth
+    plan = Column(String(20), nullable=True)         # the sender's plan at the time
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)

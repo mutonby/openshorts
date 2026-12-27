@@ -83,6 +83,19 @@ engine drains exactly as before (finishes its jobs, `/health/ready` answers
 engine has exited the fronts are stopped. If either side dies on its own the
 other is stopped and the container exits, so the platform restarts it whole.
 
+## Connections to the engine
+
+A front keeps one pool of connections to the engine's socket
+(`front_proxy.ENGINE_LIMITS`, 1000). A streamed response holds its connection
+until the client has read it or left, and a player that buffers a long video
+reads slowly on purpose, so the pool has to be far larger than the number of
+requests per second suggests. The limits are set on the transport: httpx
+ignores the ones given to a client that is handed a transport and falls back
+to 100, which one viewer seeking through a long source used up, and from then
+on that front answered every proxied request, the health check included, with
+a 503 after its 10 s pool wait. In the log that is
+`Front: engine unreachable (PoolTimeout)`, on one front and not the others.
+
 ## Database connections
 
 A front keeps `FRONT_DB_POOL_SIZE` (3) connections and opens up to
@@ -99,6 +112,17 @@ takes the table's exclusive lock, which during a deploy queued every read of
 the live container behind it and deadlocked some: a step whose column or index
 already exists is now skipped after a catalog look, and a needed one waits at
 most `ADDITIVE_LOCK_TIMEOUT` for its lock.
+
+## Request size
+
+`body_limit.BodyLimit` (in `app.py`, so in the engine, in a front's own routes
+and in the single-process mode) counts a request's body as it arrives and
+answers 413 past `REQUEST_BODY_MAX_MB` (4), as a JSON route holds its whole
+body in memory. A multipart body on a route that takes a file has the upload
+limit instead, with at most `MAX_FORM_FILES` files and `MAX_FORM_FIELDS` other
+fields in it (400 past them: raise them there if a form outgrows them), and the
+routes that stream a raw body (`PUT /api/uploads/{id}`,
+the remote worker's files) count it themselves.
 
 ## Event loop and HTTP parser
 

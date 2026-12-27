@@ -20,6 +20,15 @@ function goTo(url) {
   window.location.replace(u.toString());
 }
 
+// Where this request sends the access, read the way the browser will when it
+// navigates there. Null when it is not a web address.
+function requestHost(uri) {
+  try {
+    const u = new URL(uri);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.hostname : null;
+  } catch { return null; }
+}
+
 function readParams() {
   const hash = window.location.hash || '';
   const q = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '';
@@ -36,11 +45,12 @@ export default function OAuthConsent() {
 
   useEffect(() => {
     if (!params.client_id) { setError('This link is missing the client id.'); return; }
+    if (!requestHost(params.redirect_uri)) { setError('This link is missing where to connect. Start again from the app you are connecting.'); return; }
     fetch(getApiUrl(`/api/oauth/client/${encodeURIComponent(params.client_id)}`))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error('Unknown client'))))
       .then(setClient)
       .catch(() => setError('This connection request comes from an unknown app. Start again from the app you are connecting.'));
-  }, [params.client_id]);
+  }, [params.client_id, params.redirect_uri]);
 
   useEffect(() => {
     if (!loading && !isSignedIn) setShowLogin(true);
@@ -83,7 +93,7 @@ export default function OAuthConsent() {
   };
 
   const name = client?.client_name || 'an app';
-  const hosts = client?.redirect_hosts || [];
+  const host = client ? requestHost(params.redirect_uri) : null;
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background px-4">
@@ -102,9 +112,9 @@ export default function OAuthConsent() {
               It will use your plan&apos;s minutes and you can disconnect it any time from
               Account → API keys.
             </p>
-            {hosts.length > 0 && (
+            {host && (
               <p className="text-xs text-ink2 mb-4">
-                Access goes to <b className="text-ink break-all">{hosts.join(', ')}</b>.
+                Access goes to <b className="text-ink break-all">{host}</b>.
                 Only allow it if that is the app you started from.
               </p>
             )}

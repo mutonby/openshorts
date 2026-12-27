@@ -26,6 +26,7 @@ import random
 import time
 import subprocess
 
+import ssrf_guard
 import yt_account
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
@@ -63,13 +64,15 @@ def _D(x) -> Decimal:
 # Duration probing
 # --------------------------------------------------------------------------- #
 def probe_file_minutes(path: str) -> float:
-    """Return the media duration in minutes via ffprobe. Raises on failure."""
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", path],
-        stderr=subprocess.STDOUT,
-    )
-    seconds = float(out.decode().strip())
+    """Return the media duration of a local file in minutes. Raises on failure.
+
+    The longer of the container's declared duration and the length of its
+    packets (``upload_media.media_seconds``): a header can claim a minute for
+    an hour of video, and was billed that minute."""
+    import upload_media
+    seconds = upload_media.media_seconds(path)
+    if seconds <= 0:
+        raise ValueError("no duration")
     return seconds / 60.0
 
 
@@ -232,12 +235,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     strategies = ([(hd_args, True)] if hd_args else []) + [
         (fallback_extractor_args(bgutil_http, bgutil_script), not hd_args)]
 
-    # Rotated per probe to spread load across the pool, like the download does.
     statics = [p.strip() for p in
                os.environ.get("STATIC_PROXY_URLS", "").split(",") if p.strip()]
-    if statics:
-        k = random.randrange(len(statics))
-        statics = statics[k:] + statics[:k]
     paid = os.environ.get("PROXY_URL", "").strip()
     if not allow_paid:
         paid = ""  # daily budget hit (cloud/proxy_ledger.budget_exceeded)
@@ -246,11 +245,6 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     # Rumble, product pages and drive links were all reaching it here.
     if not is_youtube_url(url):
         paid = ""
-    proxies = plan_probe_proxies(
-        os.environ.get("DIRECT_FIRST", "").strip() == "1",
-        statics,
-        paid,
-    )
     static_errors: dict = {}
 
     # Same cookies + PO token the download uses: an anonymous probe gets
@@ -260,6 +254,15 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     # One of the configured accounts (yt_account.Session), as a private file.
     session = yt_account.Session()
     try:
+        # The account's own exit first (yt_account.home_exit), like the
+        # download: an account leaves through the same address every time.
+        # With no account, any of them, to spread the load.
+        if statics:
+            k = (yt_account.home_exit(session.account, len(statics)) if session.path
+                 else random.randrange(len(statics)))
+            statics = statics[k:] + statics[:k]
+        proxies = plan_probe_proxies(
+            os.environ.get("DIRECT_FIRST", "").strip() == "1", statics, paid)
         minutes = _probe_with_proxies(url, proxies, strategies, static_errors,
                                       paid, session.path)
     finally:
@@ -289,12 +292,13 @@ _probe_pool = None
 
 def _probe_in_child(url, allow_paid):
     """Runs in a pool process: the probe and what it left in this module."""
-    from yt_clients import NotASingleVideo
-    out = {"minutes": None, "error": None, "single": False}
+    from yt_clients import LiveStreamOnAir, NotASingleVideo
+    out = {"minutes": None, "error": None, "single": False, "live": False}
     try:
         out["minutes"] = probe_url_minutes(url, allow_paid=allow_paid)
     except NotASingleVideo as e:
         out["error"], out["single"] = str(e), True
+        out["live"] = isinstance(e, LiveStreamOnAir)
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"[:500]
     out["facts"] = _probe_facts.get(url)
@@ -313,6 +317,9 @@ def _merge_child_probe(url, out):
         _static_bot_verdicts.add(url)
     _paid_probe_events.extend(out.get("events") or [])
     if out.get("error") is not None:
+        if out.get("live"):
+            from yt_clients import LiveStreamOnAir
+            raise LiveStreamOnAir(out["error"])
         if out.get("single"):
             from yt_clients import NotASingleVideo
             raise NotASingleVideo(out["error"])
@@ -361,6 +368,34 @@ _PROBE_FACTS_TTL = 600
 _probe_facts: dict = {}
 
 
+def _keep_extraction(url, info, proxy, authed, extractor_args):
+    """Leave what YouTube just answered for the download that follows this
+    probe (``source_cache.info_put``): it then asks nothing of the account.
+    Best effort, and never from the per-GB proxy: its exit address changes
+    between requests, and media links only work from the one that asked."""
+    try:
+        import source_cache
+        import yt_dlp
+        if not source_cache.info_enabled() or not is_youtube_url(url):
+            return
+        clean = yt_dlp.YoutubeDL.sanitize_info(info, remove_private_keys=True)
+        # The sanitizer drops every "__" key, and one of them is how yt-dlp
+        # knows a format has to be tested before it is picked (the HLS
+        # formats of a recent upload): without it the download would take
+        # such a format untested where a fresh extraction rejects it.
+        untested = {f.get("format_id") for f in (info.get("formats") or [])
+                    if isinstance(f, dict) and f.get("__needs_testing")}
+        for f in clean.get("formats") or []:
+            if f.get("format_id") in untested:
+                f["__needs_testing"] = True
+        # Most of the result's size, and nothing a download reads.
+        for key in ("automatic_captions", "subtitles", "thumbnails", "heatmap"):
+            clean.pop(key, None)
+        source_cache.info_put(url, clean, proxy, authed, extractor_args)
+    except Exception:
+        pass
+
+
 def _remember_probe(url, info):
     try:
         heights = [f.get("height") or 0 for f in (info.get("formats") or [])
@@ -398,6 +433,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
     strategy would just flood the API log, hence the quiet logger. The reason
     still reaches the caller through ``last_err``.
     """
+    import source_cache
     import yt_dlp
 
     class _QuietLogger:
@@ -455,12 +491,19 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                 # the previous request (yt_account), like the download.
                 with (session.request() if authed else contextlib.nullcontext()):
                     with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=False)
+                        info = ydl.extract_info(source_cache.canonical_url(url), download=False)
                 if authed:
+                    session.signed_out()    # sets a signed-out account aside
                     session.ok()
+                from yt_clients import LiveStreamOnAir, live_not_ready
+                if live_not_ready(info):
+                    # Same answer on every route: stop here, bill nothing.
+                    raise LiveStreamOnAir()
                 duration = info.get("duration")
                 if duration:
                     _remember_probe(url, info)
+                    if not is_paid:
+                        _keep_extraction(url, info, proxy, authed, extractor_args)
                     if is_paid:
                         _paid_probe_events.append({
                             "url": url, "static_errors": dict(static_errors),
@@ -475,12 +518,19 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     # container header over HTTP instead.
                     break
             except Exception as e:
+                from yt_clients import LiveStreamOnAir
+                if isinstance(e, LiveStreamOnAir):
+                    raise
                 last_err = e
                 route_errors.append(str(e)[:300])
-                if authed and yt_account.is_rate_limit(str(e)):
+                if authed and session.signed_out():
+                    session.move_on()   # its requests were anonymous: another account
+                elif authed and yt_account.is_rate_limit(str(e)):
                     session.limited()   # moves to another account if one is awake
                 elif authed and yt_account.is_age_gate(str(e)):
                     session.age_gated()  # an age-verified account may open it
+                elif authed and yt_account.is_drm(str(e)):
+                    session.drm_refused()  # an account served protected formats only
         else:
             if not is_paid:
                 static_errors[_route_name(proxy, proxies)] = (
@@ -515,14 +565,33 @@ def _route_name(proxy, proxies) -> str:
         return "proxy"
 
 
+# What a "direct file" link may turn out to be. No playlist format (hls, dash,
+# concat): those make ffprobe fetch further URLs of the file's own choosing.
+_PROBE_FORMATS = ssrf_guard.PLAIN_MEDIA_FORMATS
+
+
 def _ffprobe_url_seconds(url: str, timeout: int = 30) -> float:
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
-         "-user_agent", "Mozilla/5.0 (OpenShorts probe)",
-         "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", url],
-        stderr=subprocess.STDOUT, timeout=timeout + 5,
-    )
+    """Duration of a direct media link, read by ffprobe over range requests.
+
+    ffprobe resolves names and follows redirects itself, out of reach of
+    ssrf_guard: a public link that redirects to an address inside the network,
+    a playlist that lists one, or a name that answers public to the check and
+    private to ffprobe's own lookup made this host fetch it. So the redirects
+    are followed here first (every hop checked), and ffprobe reads the final
+    address through a loopback relay (``ssrf_guard.local_relay``) that makes
+    each of its requests here, resolved under the guard; redirects off, and
+    only single-file containers are read.
+    """
+    url = ssrf_guard.final_public_url(url, timeout=min(timeout, 10))
+    with ssrf_guard.local_relay(url, timeout=min(timeout, 10)) as relayed:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
+             "-protocol_whitelist", "http,tcp",
+             "-max_redirects", "0", "-format_whitelist", _PROBE_FORMATS,
+             "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", relayed],
+            stderr=subprocess.STDOUT, timeout=timeout + 5,
+        )
     return float(out.decode().strip() or 0)
 
 
@@ -649,12 +718,51 @@ def free_period_end(now: datetime | None = None) -> datetime:
     return datetime(now.year, now.month + 1, 1, tzinfo=timezone.utc)
 
 
+# A checkout whose first charge never went through: there was no paid plan.
+_NEVER_PAID = ("incomplete", "incomplete_expired")
+
+
+def plan_ended_at(row, now: datetime | None = None) -> datetime | None:
+    """When this subscription row stopped granting its plan, or None: it still
+    does, it is on hold, or it never did (a first charge that failed).
+
+    A canceled or unpaid row ended at the webhook that said so
+    (``last_event_at``), never later than the period it had paid for; a row
+    still marked live whose period is over (a webhook that never came) ended
+    with that period.
+    """
+    if row is None or row.status in _NEVER_PAID or row.status == config.ON_HOLD:
+        return None
+    period_end = row.current_period_end
+    if row.status in ("active", "trialing"):
+        return period_end if period_end and period_end <= (now or _now()) else None
+    ended = row.last_event_at or period_end
+    if ended and period_end and period_end < ended:
+        ended = period_end
+    return ended
+
+
+async def in_paid_grace(session, user_id, days: int, now: datetime | None = None) -> bool:
+    """True while a plan that ended is within ``days`` of its end.
+
+    The Terms keep a paid library "while your subscription is active" and
+    delete it "7 days after it ends". Without this the account read as a plain
+    free one the moment the plan ended, and the free sweep deleted every clip
+    older than a week on its next pass: hours after the end, not 7 days.
+    """
+    now = now or _now()
+    ended = plan_ended_at(await _subscription_row(session, user_id), now)
+    return bool(ended and ended + timedelta(days=days) > now)
+
+
 async def is_free_user(session, user_id) -> bool:
     """User currently on the free tier (no active/trialing sub).
 
-    Used by the retention sweeps: an account whose free minutes were withdrawn
-    (``free_plan_denied``) still keeps its library on the free 7-day expiry,
-    not forever.
+    Used by the retention sweeps only. Without a live plan a library is on the
+    free 7-day expiry whether or not the account may have free minutes: an
+    account that may not (``free_plan_denied``, an address on a disposable
+    domain, an existing account whose domain joined that list later) used to
+    read as "not free" here and kept its clips forever.
     """
     if await _active_subscription(session, user_id):
         return False
@@ -663,10 +771,9 @@ async def is_free_user(session, user_id) -> bool:
     row = await _subscription_row(session, user_id)
     if row is not None and row.status == config.ON_HOLD:
         return False
-    user = await session.get(User, user_id)
-    if user is not None and getattr(user, "free_plan_denied", None):
-        return True
-    return free_plan_eligible(user)
+    # A deployment without a free plan has no free libraries: an account
+    # without a plan there is a lapsed one (purge_expired).
+    return config.FREE_PLAN_MINUTES > 0
 
 
 async def _plan_used_this_period(session, user_id, period_end) -> Decimal:
@@ -678,6 +785,77 @@ async def _plan_used_this_period(session, user_id, period_end) -> Decimal:
         ))
     )).scalar_one()
     return _D(total)
+
+
+async def _previous_period_rollover(session, user_id, sub) -> Decimal:
+    """Unused minutes carried over from the immediately preceding monthly period.
+
+    Applies only to active monthly subscriptions past their first billing cycle.
+    Capped at ``(ROLLOVER_MAX_MULTIPLIER - 1) * sub.minutes_per_period`` so the
+    total monthly allowance never exceeds ``ROLLOVER_MAX_MULTIPLIER`` (2x).
+    Yearly plans already grant 12 months upfront, so rollover is 0 for them.
+    """
+    if (sub is None or getattr(sub, "status", None) != "active"
+            or getattr(sub, "interval", None) != "month"):
+        return _D(0)
+    max_mult = max(1, int(config.ROLLOVER_MAX_MULTIPLIER))
+    if max_mult <= 1:
+        return _D(0)
+    period_start = getattr(sub, "current_period_start", None)
+    period_end = getattr(sub, "current_period_end", None)
+    if not period_start or not period_end:
+        return _D(0)
+
+    created_at = getattr(sub, "created_at", None)
+    had_earlier_by_age = bool(
+        created_at is not None and created_at < period_start - timedelta(hours=12)
+    )
+
+    window_start = period_start - timedelta(days=35)
+    window_end = period_start + timedelta(hours=1)
+    conds = [
+        UsageLedger.user_id == user_id,
+        UsageLedger.status.in_(("reserved", "committed")),
+        UsageLedger.period_end.is_not(None),
+        UsageLedger.period_end >= window_start,
+        UsageLedger.period_end <= window_end,
+        UsageLedger.period_end < period_end,
+    ]
+    if created_at is not None:
+        conds.append(UsageLedger.created_at >= created_at)
+    prev_period_end = (await session.execute(
+        select(func.max(UsageLedger.period_end)).where(and_(*conds))
+    )).scalar_one_or_none()
+
+    if not had_earlier_by_age:
+        # First period unless a prior period ended right at current_period_start
+        # (handles rows where created_at is absent or recreated at renewal).
+        if (prev_period_end is None
+                or abs((prev_period_end - period_start).total_seconds()) > 3600):
+            return _D(0)
+
+    prev_used = _D(0)
+    if prev_period_end is not None:
+        prev_used = await _plan_used_this_period(session, user_id, prev_period_end)
+
+    monthly = _D(sub.minutes_per_period)
+    max_rollover = monthly * _D(max_mult - 1)
+    return max(_D(0), min(max_rollover, monthly - prev_used))
+
+
+async def job_used_topup(job_id: str) -> bool:
+    """True when ``job_id`` reserved or committed any top-up minutes."""
+    if not job_id:
+        return False
+    async with database.session() as session:
+        row = (await session.execute(
+            select(UsageLedger.id).where(and_(
+                UsageLedger.job_id == str(job_id),
+                UsageLedger.minutes_from_topup > 0,
+                UsageLedger.status.in_(("reserved", "committed")),
+            )).limit(1)
+        )).first()
+    return row is not None
 
 
 async def has_processed_before(user_id) -> bool:
@@ -753,9 +931,11 @@ async def _balance(session, user_id, user=None):
     """
     sub_row = await _subscription_row(session, user_id)
     sub = sub_row if _entitles(sub_row) else None
+    rollover = _D(0)
     if sub:
         plan_name = sub.plan
-        plan_allowance = _D(sub.minutes_per_period)
+        rollover = await _previous_period_rollover(session, user_id, sub)
+        plan_allowance = _D(sub.minutes_per_period) + rollover
         # During the trial, cap the allowance so a cancel-before-charge account
         # can't burn a whole plan's worth of managed minutes. Kept for
         # grandfathered 'trialing' subscriptions.
@@ -780,14 +960,18 @@ async def _balance(session, user_id, user=None):
 
     topups = await _topups_fifo(session, user_id)
     topup_remaining = sum((_D(t.minutes_total) - _D(t.minutes_consumed) for t in topups), _D(0))
+    watermark_free = bool(sub is not None or topup_remaining > 0)
 
     return {
         "plan": plan_name,
         "plan_allowance": float(plan_allowance),
         "plan_used": float(plan_used),
         "plan_remaining": float(plan_remaining),
+        "rollover_minutes": float(rollover),
         "topup_remaining": float(topup_remaining),
         "remaining": float(plan_remaining + topup_remaining),
+        "watermark_free": watermark_free,
+        "free_download_limit": config.FREE_DOWNLOAD_LIMIT_PER_JOB,
         "period_end": period_end,
         "_sub": sub,
         "_sub_row": sub_row,
@@ -935,6 +1119,53 @@ async def commit_reservation(ledger_id: str):
             row = await session.get(UsageLedger, ledger_id)
             if row and row.status == "reserved":
                 row.status = "committed"
+
+
+async def reservation_minutes(ledger_id: str):
+    """Minutes held by a still-``reserved`` row, or None."""
+    async with database.session() as session:
+        row = await session.get(UsageLedger, ledger_id)
+        if not row or row.status != "reserved":
+            return None
+        return float(row.minutes)
+
+
+async def trim_reservation(ledger_id: str, minutes) -> float:
+    """Lower a still-``reserved`` row to ``minutes`` and give the rest back.
+
+    For a job whose source turned out shorter than what was reserved for it
+    (a download that got less than the probe announced). Only ever lowers.
+    The bought minutes go back first, then the plan's. Returns the minutes
+    given back (0 when nothing changed).
+    """
+    new = _D(minutes)
+    async with database.session() as session:
+        async with session.begin():
+            row = await session.get(UsageLedger, ledger_id)
+            if not row or row.status != "reserved" or new < 0 or new >= _D(row.minutes):
+                return 0.0
+            await session.execute(
+                select(User.id).where(User.id == row.user_id).with_for_update()
+            )
+            refund = _D(row.minutes) - new
+            from_topup = min(refund, _D(row.minutes_from_topup))
+            need = from_topup
+            allocations = [dict(a) for a in (row.topup_allocations or [])]
+            # Newest allocation first: the reverse of the FIFO reserve.
+            for alloc in reversed(allocations):
+                if need <= 0:
+                    break
+                give = min(_D(alloc["minutes"]), need)
+                t = await session.get(CreditTopup, alloc["topup_id"])
+                if t is not None:
+                    t.minutes_consumed = max(_D(0), _D(t.minutes_consumed) - give)
+                alloc["minutes"] = float(_D(alloc["minutes"]) - give)
+                need -= give
+            row.topup_allocations = [a for a in allocations if a["minutes"] > 0] or None
+            row.minutes_from_topup = _D(row.minutes_from_topup) - from_topup
+            row.minutes_from_plan = _D(row.minutes_from_plan) - (refund - from_topup)
+            row.minutes = new
+            return float(refund)
 
 
 async def release_reservation(ledger_id: str):

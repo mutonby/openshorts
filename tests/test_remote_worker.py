@@ -101,6 +101,25 @@ def test_claim_lifecycle(tmp_path):
     assert sorted(os.listdir(d)) == ["V.mp4"]          # only the job's own file is left
 
 
+def test_a_worker_with_its_own_card_is_given_the_source_alone(tmp_path):
+    d = str(tmp_path)
+    claim = rw.begin(d, "w1")
+    assert not rw.source_only(d)                        # the default: this host prepares
+    claim = rw.begin(d, "gpu", source_only=True)
+    assert rw.source_only(d)
+    src = tmp_path / "V.mp4"
+    src.write_bytes(b"12345")
+    assert rw.set_ready(d, str(src), [], {})
+    assert rw.source_only(d) and rw.valid(d, claim)     # still known once the source is ready
+    assert not rw.source_only(str(tmp_path / "no-such-job"))
+    # Nothing is transcribed and no scene pass runs on this host; what the
+    # download cache holds for the source still travels.
+    assert rw.source_only_env({"PREPARE_TRANSCRIPT": "1", "PREPARE_SCENES": "1"}) == {
+        "PREPARE_TRANSCRIPT": "cache", "PREPARE_SCENES": ""}
+    assert rw.source_only_env({"PREPARE_TRANSCRIPT": "cache"})["PREPARE_TRANSCRIPT"] == "cache"
+    assert rw.source_only_env({}) == {"PREPARE_TRANSCRIPT": "", "PREPARE_SCENES": ""}
+
+
 def test_a_new_claim_voids_the_old_one(tmp_path):
     d = str(tmp_path)
     old = rw.begin(d, "w1")
@@ -343,6 +362,15 @@ def test_worker_env_never_takes_code_paths_or_credentials(monkeypatch):
     assert "LD_PRELOAD" not in env and "PROXY_URL" not in env and "WORKER_TOKEN" not in env
 
 
+def test_the_worker_asks_for_the_source_alone_only_when_told_to(monkeypatch):
+    worker = pytest.importorskip("worker")
+    monkeypatch.setattr(worker, "NAME", "w1")
+    monkeypatch.setattr(worker, "SOURCE_ONLY", False)
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True}
+    monkeypatch.setattr(worker, "SOURCE_ONLY", True)
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True}
+
+
 # --- inside the API -----------------------------------------------------------
 
 app_module = pytest.importorskip("app")
@@ -423,6 +451,33 @@ def test_claim_takes_the_first_free_job_and_no_gpu_slot(api, monkeypatch):
     assert not api._remote_jobs and not api._running_jobs
 
 
+def test_a_worker_in_reserve_waits_for_the_queue_to_back_up(api, monkeypatch):
+    api._admitting.add("someone-waiting")
+    monkeypatch.setattr(api, "REMOTE_STANDBY_WORKERS", frozenset({"w1"}))
+    monkeypatch.setattr(api, "REMOTE_STANDBY_AFTER_SECONDS", 1800)
+    job_id, _ = _queued(api)
+    api.jobs[job_id]["submitted_at"] = time.time() - 60
+    assert _claim(api, monkeypatch)[0] is None            # the others keep up
+    assert api.job_queue.qsize() == 1
+    assert not api._remote_standby_idle("another")        # not in reserve: it claims as ever
+    api.jobs[job_id]["submitted_at"] = time.time() - 3600
+    (claimed, _), _ = _claim(api, monkeypatch)
+    assert claimed == job_id
+
+
+def test_a_job_just_handed_back_or_kept_here_does_not_wake_the_reserve(api, monkeypatch):
+    monkeypatch.setattr(api, "REMOTE_STANDBY_WORKERS", frozenset({"w1"}))
+    monkeypatch.setattr(api, "REMOTE_STANDBY_AFTER_SECONDS", 1800)
+    old = time.time() - 3600
+    back, _ = _queued(api)
+    api.jobs[back].update(submitted_at=old, last_run=time.time() - 30)    # cut a moment ago
+    paid, _ = _queued(api, priority=1)
+    api.jobs[paid]["submitted_at"] = old                  # a paid job never leaves this host
+    assert api._remote_standby_idle("w1")
+    assert not api._remote_standby_idle("w1", now=time.time() + 1800)     # it has waited by then
+    assert not api._remote_standby_idle(None) and not api._remote_standby_idle("w2")
+
+
 @pytest.mark.parametrize("why", ["paid", "own_key", "retried", "transcript", "twitch",
                                  "draining", "off", "full", "short_token", "breaker"])
 def test_jobs_that_stay_on_this_host(api, monkeypatch, why):
@@ -455,6 +510,45 @@ def test_jobs_that_stay_on_this_host(api, monkeypatch, why):
         api._remote_outcome(False)
     assert _claim(api, monkeypatch)[0] is None
     assert api.job_queue.qsize() == 1
+
+
+@pytest.mark.parametrize("source_only", [False, True])
+def test_this_host_prepares_nothing_for_a_worker_that_asked_for_the_source_alone(
+        api, monkeypatch, source_only):
+    m = api
+    job_id, d = _queued(m, enqueue=False)
+    m.jobs[job_id]["env"].update(PREPARE_TRANSCRIPT="1", PREPARE_SCENES="1")
+    m._running_jobs.add(job_id)
+    m._remote_jobs.add(job_id)
+    rw.begin(d, "w1", source_only=source_only)
+    seen = {}
+
+    async def run_main(job_id, cmd, env, tick=None):
+        seen.update(env)
+        return 1                                          # the download failed: enough here
+    monkeypatch.setattr(m, "_run_main", run_main)
+    asyncio.run(m._run_job_remote(job_id, m.jobs[job_id]))
+    assert (seen["PREPARE_TRANSCRIPT"], seen["PREPARE_SCENES"]) == (
+        ("cache", "") if source_only else ("1", "1"))
+    # The job's own settings are untouched: the retry on this host prepares as usual.
+    assert m.jobs[job_id]["env"]["PREPARE_SCENES"] == "1"
+
+
+def test_the_claim_endpoint_records_a_source_only_worker(api, client, monkeypatch):
+    api._admitting.add("someone-waiting")
+    monkeypatch.setattr(api, "run_job_wrapper", lambda jid: None)
+    monkeypatch.setattr(api.asyncio, "create_task", lambda coro: None)
+    _, plain = _queued(api)
+    _, own_card = _queued(api)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    first = client.post("/internal/worker/claim", headers=headers, json={"worker": "w1"}).json()
+    # Anything but a JSON true is the default: this host prepares.
+    second = client.post("/internal/worker/claim", headers=headers,
+                         json={"worker": "gpu", "source_only": True}).json()
+    dirs = {first["job_id"]: False, second["job_id"]: True}
+    assert set(dirs) == {os.path.basename(plain), os.path.basename(own_card)}
+    for job_id, expected in dirs.items():
+        assert rw.source_only(os.path.join("output", job_id)) is expected
 
 
 def _fake_prepare(m, monkeypatch, d, returncode=0, source_name="V.mp4"):
@@ -661,6 +755,38 @@ def test_a_restarting_worker_can_hand_back_a_job_that_is_still_preparing(api, cl
     assert client.post(url, headers=h,
                        json={"returncode": -15, "stopping": True}).status_code == 200
     assert rw.read_done(d) == -15 and rw.read_stopping(d)
+
+
+@pytest.mark.parametrize("announced,switch,light", [
+    (False, "", False), (True, "", True), (True, "0", False), (False, "1", False)])
+def test_a_light_job_goes_light_only_to_a_worker_that_asks_for_windows(
+        api, monkeypatch, announced, switch, light):
+    """A worker build older than light_source.py drops the option and would
+    render the light copy: it gets the whole source. REMOTE_LIGHT_SOURCE=0
+    sends every worker the whole source."""
+    m = api
+    monkeypatch.setenv("REMOTE_LIGHT_SOURCE", switch)
+    job_id, d = _queued(m, enqueue=False)
+    m.jobs[job_id]["env"]["LIGHT_SOURCE"] = "1"
+    m._running_jobs.add(job_id)
+    m._remote_jobs.add(job_id)
+    rw.begin(d, "w1", light_windows=announced)
+    seen = {}
+
+    async def run_main(job_id, cmd, env, tick=None):
+        seen.update(env)
+        return 1
+    monkeypatch.setattr(m, "_run_main", run_main)
+    asyncio.run(m._run_job_remote(job_id, m.jobs[job_id]))
+    assert (seen.get("LIGHT_SOURCE") == "1") is light
+    assert m.jobs[job_id]["env"]["LIGHT_SOURCE"] == "1"     # a retry here still runs light
+
+
+def test_the_claim_carries_what_the_worker_said(tmp_path):
+    rw.begin(str(tmp_path), "w1", light_windows=True)
+    assert rw.light_windows(str(tmp_path))
+    rw.begin(str(tmp_path), "w1")
+    assert not rw.light_windows(str(tmp_path))
 
 
 def test_a_job_handed_back_while_preparing_does_not_trip_the_breaker(api, monkeypatch):
@@ -927,7 +1053,7 @@ json.dump({"shorts": [{"title": "a"}, {"title": "b"}]},
           open(os.path.join(out, "V_metadata.json"), "w"))
 open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
 print("CLIP_READY 0 V_clip_1.mp4", flush=True)
-time.sleep(1)
+time.sleep(0.1)
 open(os.path.join(out, "V_clip_2.mp4"), "wb").write(b"2" * 10)
 open(os.path.join(out, ".marked"), "w").write("1")
 print("CLIP_READY 1 V_clip_2.mp4", flush=True)
@@ -972,7 +1098,8 @@ def test_end_to_end_with_the_real_worker(api, monkeypatch, tmp_path):
     (host / "main.py").write_text(STUB_MAIN)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
-               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.2",
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
                GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
     worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
                               cwd=str(host), env=env, stdout=subprocess.PIPE,
@@ -981,7 +1108,7 @@ def test_end_to_end_with_the_real_worker(api, monkeypatch, tmp_path):
         deadline = time.time() + 40
         job = m.jobs[job_id]
         while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
-            time.sleep(0.2)
+            time.sleep(0.02)
     finally:
         worker.terminate()
         out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
@@ -1013,3 +1140,696 @@ def test_worker_lines_cannot_set_this_hosts_markers(api):
     assert "remote_source" not in job and "proxy_bytes" not in job and "proxy_route" not in job
     assert job["ready_files"] == {2: "V_clip_3.mp4"}
     assert job["logs"] == []
+
+
+# --- a worker that fetches the link itself -----------------------------------
+#
+# A worker with video-site accounts of its own says so in its claim and is
+# given the link instead of the source: this host then neither downloads nor
+# sends it. No credential crosses for it (the accounts are the ones its
+# operator set on that machine), and a link it cannot fetch comes back here
+# without counting against the worker.
+
+LINK = "https://www.youtube.com/watch?v=abcdefghijk"
+URL_CMD = ["python", "-u", "main.py", "-u", LINK, "--keep-original", "-o", "output/x"]
+
+
+# --- what crosses the wire --------------------------------------------------
+
+@pytest.mark.parametrize("url", [
+    LINK, "https://youtu.be/abcdefghijk", "https://m.youtube.com/watch?v=abcdefghijk&t=3"])
+def test_links_a_worker_may_fetch(url):
+    assert rw.safe_link(url) == url
+
+
+@pytest.mark.parametrize("url", [
+    "http://www.youtube.com/watch?v=x",                  # not https
+    "https://www.twitch.tv/videos/1",                    # not on the closed list
+    "https://youtube.com.evil.example/watch?v=x",
+    "https://evil.example/?u=youtube.com",
+    "https://user:pw@www.youtube.com/watch?v=x",
+    "https://www.youtube.com:8443/watch?v=x",
+    "https://www.youtube.com/watch?v=x y",
+    "https://www.youtube.com/watch?v=x\n--exec",
+    "file:///etc/passwd", "", None, 7, "https://www.youtube.com/" + "a" * 2100])
+def test_links_a_worker_is_never_sent(url):
+    assert rw.safe_link(url) is None
+
+
+def test_only_a_link_job_has_a_link():
+    assert rw.link_of(URL_CMD) == LINK
+    assert rw.link_of(["python", "-u", "main.py", "-i", "uploads/v.mp4", "-o", "output/x"]) is None
+    assert rw.link_of(["python", "-u", "main.py", "-u", "https://www.twitch.tv/videos/1",
+                       "-o", "output/x"]) is None
+    # A command the worker cannot repeat has no link either.
+    assert rw.link_of(URL_CMD + ["--skip-analysis"]) is None
+
+
+def test_where_the_stretch_starts_travels_only_with_a_link():
+    env = {"SOURCE_START_SECONDS": "120", "MAX_SOURCE_MINUTES": "20", "PROXY_URL": "p",
+           "YOUTUBE_COOKIES": "c", "STATIC_PROXY_URLS": "s"}
+    assert rw.job_options(env, {}) == {"MAX_SOURCE_MINUTES": "20"}
+    assert rw.job_options(env, {}, link=True) == {
+        "MAX_SOURCE_MINUTES": "20", "SOURCE_START_SECONDS": "120"}
+    assert not rw.allowed_option("SOURCE_START_SECONDS", "120")
+    assert rw.allowed_option("SOURCE_START_SECONDS", "120", link=True)
+    assert not rw.allowed_option("YOUTUBE_COOKIES", "c", link=True)
+
+
+def test_the_claim_keeps_that_the_worker_downloads(tmp_path):
+    d = str(tmp_path)
+    rw.begin(d, "w1")
+    assert rw.downloads(d) is False
+    rw.begin(d, "gpu", source_only=True, downloads=True)
+    assert rw.downloads(d) is True and rw.source_only(d) is True
+    assert rw.set_ready_link(d, "https://evil.example/v", [], {}) is False
+    assert rw.read(d)["state"] == rw.PREPARING
+    assert rw.set_ready_link(d, LINK, ["--format", "vertical"], {"WATERMARK": "1"})
+    data = rw.read(d)
+    assert (data["state"], data["link"], data["source"], data["source_size"]) == (
+        rw.READY, LINK, "", 0)
+    assert data["args"] == ["--format", "vertical"] and data["env"] == {"WATERMARK": "1"}
+
+
+def test_a_link_that_could_not_be_fetched_is_no_failure_of_the_worker(tmp_path):
+    d = str(tmp_path)
+    rw.begin(d, "w1", downloads=True)
+    rw.mark_done(d, 1)
+    assert rw.read_stopping(d) is False
+    rw.mark_done(d, 1, no_source=True)
+    assert rw.read_done(d) == 1 and rw.read_stopping(d) is True
+
+
+# --- the worker ---------------------------------------------------------------
+
+def test_the_worker_says_it_downloads_only_when_told_to(monkeypatch):
+    worker = pytest.importorskip("worker")
+    monkeypatch.setattr(worker, "NAME", "w1")
+    monkeypatch.setattr(worker, "SOURCE_ONLY", True)
+    monkeypatch.setattr(worker, "DOWNLOADS", False)
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True}
+    monkeypatch.setattr(worker, "DOWNLOADS", True)
+    assert worker.claim_body() == {"worker": "w1", "hook_recipes": True, "light_windows": True, "source_only": True,
+                                   "downloads": True}
+
+
+@pytest.fixture
+def links(monkeypatch, tmp_path):
+    """A worker told to fetch links, with its counters empty."""
+    from collections import deque
+    worker = pytest.importorskip("worker")
+    monkeypatch.setenv("YT_ACCOUNT_STATE_DIR", str(tmp_path))
+    for name in ["YOUTUBE_COOKIES"] + [f"YOUTUBE_COOKIES_{n}" for n in range(2, 10)]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker, "NAME", "w1")
+    monkeypatch.setattr(worker, "SOURCE_ONLY", False)
+    monkeypatch.setattr(worker, "DOWNLOADS", True)
+    monkeypatch.setattr(worker, "DOWNLOAD_SLOTS", 2)
+    monkeypatch.setattr(worker, "DOWNLOAD_STRIKES", 2)
+    monkeypatch.setattr(worker, "DOWNLOAD_PAUSE", 900.0)
+    monkeypatch.setattr(worker, "_fetching", set())
+    monkeypatch.setattr(worker, "_links", {"recent": deque(maxlen=4), "until": 0.0})
+    monkeypatch.setattr(worker, "log", lambda msg: None)
+    return worker
+
+
+def test_the_worker_fetches_only_so_many_links_at_once(links):
+    worker = links
+    asks = lambda: "downloads" in worker.claim_body()
+    assert asks()
+    worker.link_claimed("a")
+    assert asks()
+    worker.link_claimed("b")
+    assert not asks()                           # two fetching: the next job is sent its source
+    worker.link_settled("a", True)              # a's source is on disk, it renders now
+    assert asks()
+    worker.link_claimed("c")
+    assert not asks()
+    worker.link_settled("b")                    # never a link: the API host had the source
+    assert asks()
+    worker.link_settled("b")                    # settling twice changes nothing
+    worker.link_settled("c", True)
+    worker.link_settled("c")
+    assert worker._fetching == set() and list(worker._links["recent"]) == [True, True]
+
+
+def test_a_job_the_api_host_prepares_holds_no_fetch(links, monkeypatch):
+    """The worker offered to fetch, but the API host sends the source after
+    all (it had a copy): the offer is free again while that job waits."""
+    worker = links
+    job_id = "0b0e6d4c-4f6e-4d51-9a55-0d3a2f6b7c11"
+    monkeypatch.setattr(worker, "LINK_GRACE", 0.0)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    seen = []
+
+    class _Reply:
+        status_code = 200
+
+        def json(self):
+            return {"state": "preparing"}
+
+    def call(method, path, claim=None, **kw):
+        seen.append(job_id in worker._fetching)
+        if len(seen) == 3:
+            raise worker.Gone()
+        return _Reply()
+    monkeypatch.setattr(worker, "_call", call)
+    worker.link_claimed(job_id)
+    worker.link_claimed("another")
+    assert "downloads" not in worker.claim_body()
+    worker.run_job(job_id, "claim")
+    assert seen == [True, False, False]         # free after the first answer that is not "ready"
+    assert "downloads" in worker.claim_body()
+    assert list(worker._links["recent"]) == []  # and it says nothing about its links
+
+
+def test_links_that_keep_failing_pause_the_asking(links):
+    worker = links
+    asks = lambda now: worker.asks_for_a_link(now=now)
+    worker.link_settled("a", False, now=1000.0)
+    worker.link_settled("b", True, now=1000.0)
+    worker.link_settled("c", True, now=1000.0)
+    assert asks(1000.0)                         # one in three: carries on
+    worker.link_settled("d", False, now=1000.0)
+    assert not asks(1000.0) and not asks(1899.0)    # two of the last four: it stops asking
+    assert asks(1900.0)                         # and starts again with a clean count
+    assert list(worker._links["recent"]) == []
+    worker.link_settled("e", False, now=2000.0)
+    worker.link_settled("f", None, now=2000.0)  # a job that was sent its source says nothing
+    assert asks(2000.0)
+
+
+def test_no_link_is_asked_for_while_every_account_rests(links, monkeypatch):
+    import yt_account
+    worker = links
+    monkeypatch.setenv("YOUTUBE_COOKIES", "one")
+    monkeypatch.setenv("YOUTUBE_COOKIES_2", "two")
+    monkeypatch.setattr(yt_account, "REST_STRIKES", 1)
+    monkeypatch.setattr(yt_account, "REST_SECONDS", 900.0)
+    assert worker.asks_for_a_link()
+    yt_account.note_account_limited(0)
+    assert worker.asks_for_a_link()             # the other one is awake
+    yt_account.note_account_limited(1)
+    assert not worker.asks_for_a_link()
+    # A state it cannot read never stops the worker.
+    monkeypatch.setattr(yt_account, "all_resting", lambda: 1 / 0)
+    assert worker.asks_for_a_link()
+
+
+def test_the_workers_own_accounts_stay_its_own(monkeypatch):
+    """The cookies main.py uses on the worker are the operator's: nothing the
+    API sends can set or replace them."""
+    worker = pytest.importorskip("worker")
+    monkeypatch.setenv("YOUTUBE_COOKIES", "operator")
+    env = worker.job_env({"YOUTUBE_COOKIES": "theirs", "YOUTUBE_COOKIES_2": "theirs",
+                          "PROXY_URL": "p", "STATIC_PROXY_URLS": "s",
+                          "SOURCE_START_SECONDS": "90"}, link=True)
+    assert env["YOUTUBE_COOKIES"] == "operator" and "YOUTUBE_COOKIES_2" not in env
+    assert "PROXY_URL" not in env and "STATIC_PROXY_URLS" not in env
+    assert env["SOURCE_START_SECONDS"] == "90"
+    assert "SOURCE_START_SECONDS" not in worker.job_env({"SOURCE_START_SECONDS": "90"})
+
+
+# --- inside the API -----------------------------------------------------------
+
+def _link_job(m, **env):
+    job_id, d = _queued(m, enqueue=False, cmd=[
+        "python", "-u", "main.py", "-u", LINK, "--keep-original", "-o", "output/x"])
+    m.jobs[job_id]["env"].update(env)
+    m._running_jobs.add(job_id)
+    m._remote_jobs.add(job_id)
+    return job_id, d
+
+
+def test_when_the_worker_is_given_the_link(api, monkeypatch):
+    m = api
+    job_id, d = _link_job(m)
+    env = m.jobs[job_id]["env"]
+    cmd = m.jobs[job_id]["cmd"]
+    monkeypatch.setattr(m.source_cache, "has", lambda url: False)
+    rw.begin(d, "w1", source_only=True)
+    assert m._worker_link(d, cmd, env) is None               # it did not ask to download
+    rw.begin(d, "gpu", source_only=True, downloads=True)
+    assert m._worker_link(d, cmd, env) == LINK
+    # A whole copy this host already keeps is sent as before: no account's request.
+    monkeypatch.setattr(m.source_cache, "has", lambda url: True)
+    assert m._worker_link(d, cmd, env) is None
+    # ...but a cut is never served from the cache, so the worker fetches it.
+    assert m._worker_link(d, cmd, dict(env, MAX_SOURCE_MINUTES="20")) == LINK
+    upload = ["python", "-u", "main.py", "-i", "uploads/v.mp4", "-o", "output/x"]
+    assert m._worker_link(d, upload, env) is None
+    # A job that already ran here (resumed after a deploy) keeps its video: the
+    # worker could not send its own copy back over it, so it is sent this one.
+    monkeypatch.setattr(m.source_cache, "has", lambda url: False)
+    open(os.path.join(d, ".notes.mp4"), "wb").write(b"x")
+    open(os.path.join(d, "V_metadata.json"), "w").write("{}")
+    assert m._worker_link(d, cmd, env) == LINK                # neither is a video of the job
+    open(os.path.join(d, "V.MP4"), "wb").write(b"x")
+    assert m._worker_link(d, cmd, env) is None
+
+
+def _run_link_job(m, monkeypatch, job_id, d, worker_does):
+    claim = rw.begin(d, "gpu", source_only=True, downloads=True)
+    monkeypatch.setattr(m.source_cache, "has", lambda url: False)
+    prepared = []
+
+    async def run_main(job_id, cmd, env, tick=None):
+        prepared.append(cmd)
+        return 1
+    monkeypatch.setattr(m, "_run_main", run_main)
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_):
+        await real_sleep(0)
+    monkeypatch.setattr(m.asyncio, "sleep", fast_sleep)
+    seen = {}
+
+    async def scenario():
+        task = asyncio.ensure_future(m._run_job_remote(job_id, m.jobs[job_id]))
+        for _ in range(200):
+            await real_sleep(0)
+            if (rw.read(d) or {}).get("state") == rw.READY:
+                break
+        seen.update(rw.read(d) or {})
+        worker_does(claim)
+        await task
+    asyncio.run(scenario())
+    return prepared, seen
+
+
+def test_this_host_downloads_nothing_for_a_worker_that_fetches_the_link(api, monkeypatch):
+    m = api
+    job_id, d = _link_job(m, SOURCE_START_SECONDS="60", MAX_SOURCE_MINUTES="20")
+    prepared, seen = _run_link_job(m, monkeypatch, job_id, d,
+                                   lambda claim: rw.mark_done(d, 1, no_source=True))
+    assert prepared == []                                    # no --prepare-only run here
+    assert seen["state"] == rw.READY and seen["link"] == LINK and seen["source"] == ""
+    # The cut travels, the credentials and this host's routes do not.
+    assert seen["env"]["SOURCE_START_SECONDS"] == "60" and seen["env"]["MAX_SOURCE_MINUTES"] == "20"
+    assert seen["env"]["HOOK_LAZY"] == "0" and "PROXY_URL" not in seen["env"]
+    # Free plan: marked before the worker can send anything, link or not.
+    assert os.path.exists(os.path.join(d, ".marked"))
+
+
+def test_a_link_the_worker_cannot_fetch_runs_here_and_does_not_trip_the_breaker(api, monkeypatch):
+    m = api
+    monkeypatch.setattr(m, "REMOTE_BREAKER_FAILURES", 4)
+    m._remote_breaker.update(recent=[], until=0.0)
+    for _ in range(4):
+        job_id, d = _link_job(m)
+        _run_link_job(m, monkeypatch, job_id, d,
+                      lambda claim, d=d: rw.mark_done(d, 1, no_source=True))
+        job = m.jobs[job_id]
+        # Failed as a remote run: the auto-retry runs it on this host.
+        assert job["status"] == "failed" and job["remote_failed"]
+    assert m._remote_breaker["until"] == 0.0 and m._remote_breaker["recent"] == []
+    # A render that fails after the source was fetched still counts.
+    for _ in range(4):
+        job_id, d = _link_job(m)
+        _run_link_job(m, monkeypatch, job_id, d, lambda claim, d=d: rw.mark_done(d, 1))
+    assert m._remote_breaker["until"] > time.time()
+
+
+def test_the_endpoints_carry_the_link_and_the_reason(api, client, monkeypatch):
+    m = api
+    m._admitting.add("someone-waiting")
+    monkeypatch.setattr(m, "run_job_wrapper", lambda jid: None)
+    monkeypatch.setattr(m.asyncio, "create_task", lambda coro: None)
+    job_id, d = _queued(m, cmd=["python", "-u", "main.py", "-u", LINK, "--keep-original",
+                                "-o", "output/x"])
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    got = client.post("/internal/worker/claim", headers=headers,
+                      json={"worker": "gpu", "source_only": True, "downloads": True}).json()
+    assert got["job_id"] == job_id and rw.downloads(d) is True
+    headers["X-Worker-Claim"] = got["claim"]
+    assert rw.set_ready_link(d, LINK, [], {"WATERMARK": "1"})
+    info = client.get(f"/internal/worker/jobs/{job_id}", headers=headers).json()
+    assert info["state"] == rw.READY and info["link"] == LINK and not info["source"]
+    r = client.post(f"/internal/worker/jobs/{job_id}/done", headers=headers,
+                    json={"returncode": 1, "no_source": True})
+    assert r.status_code == 200 and rw.read_stopping(d) is True
+
+
+STUB_MAIN_LINK = r'''
+import json, os, sys, time
+a = sys.argv
+link, out = a[a.index("-u") + 1], a[a.index("-o") + 1]
+assert "-i" not in a and "--keep-original" in a and "--format" in a
+os.makedirs(out, exist_ok=True)
+print("SEEN link=%s cookies=%s start=%s proxy=%s" % (
+    link, os.environ.get("YOUTUBE_COOKIES"), os.environ.get("SOURCE_START_SECONDS"),
+    os.environ.get("PROXY_URL")), flush=True)
+if os.environ.get("STUB_CANNOT_FETCH"):
+    print("FATAL ERROR: YOUTUBE DOWNLOAD FAILED (all strategies)", flush=True)
+    sys.exit(1)
+open(os.path.join(out, "V.mp4"), "wb").write(b"fetched-by-the-worker")
+print('PROXY_ROUTE={"winner": "HD", "paid_bytes": 0, "attempts": []}', flush=True)
+json.dump({"shorts": [{"title": "a"}], "source_video": "V.mp4"},
+          open(os.path.join(out, "V_metadata.json"), "w"))
+open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
+print("CLIP_READY 0 V_clip_1.mp4", flush=True)
+'''
+
+
+@pytest.mark.parametrize("fetches", [True, False])
+def test_end_to_end_with_a_worker_that_fetches_the_link(api, monkeypatch, tmp_path, fetches):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("requests")
+    import socket
+    import subprocess
+    import sys
+    import threading
+    m = api
+    m._admitting.add("someone-waiting-for-the-gpu")
+    monkeypatch.setattr(m.source_cache, "has", lambda url: False)
+    job_id, d = _queued(m, cmd=["python", "-u", "main.py", "-u", LINK, "--keep-original",
+                                "-o", "output/x", "--format", "square"])
+    m.jobs[job_id]["env"]["SOURCE_START_SECONDS"] = "45"
+    prepared = []
+
+    async def prepare(jid, cmd, env, tick=None):
+        prepared.append(cmd)                # the retry on this host, if it comes to that
+        return 1
+    monkeypatch.setattr(m, "_run_main", prepare)
+    retried = []
+    monkeypatch.setattr(m, "_schedule_auto_retry", lambda jid, job: retried.append(jid))
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(m.app, host="127.0.0.1", port=port,
+                                           lifespan="off", log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    host = tmp_path / "workerhost"
+    host.mkdir()
+    (host / "main.py").write_text(STUB_MAIN_LINK)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
+               WORKER_SOURCE_ONLY="1", WORKER_DOWNLOADS="1", JOB_NICE="0",
+               GEMINI_API_KEY="the-workers-own-key", YOUTUBE_COOKIES="the-operators-own")
+    if not fetches:
+        env["STUB_CANNOT_FETCH"] = "1"
+    worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
+                              cwd=str(host), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 40
+        job = m.jobs[job_id]
+        while time.time() < deadline and (job["status"] not in ("completed", "failed")
+                                          or job_id in m._running_jobs):
+            time.sleep(0.02)
+    finally:
+        worker.terminate()
+        out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
+        server.should_exit = True
+    told = out + "\n" + "\n".join(map(str, job["logs"]))
+    assert prepared == [], told                               # this host fetched nothing
+    assert not rw.is_remote(d) and not m._remote_jobs
+    assert os.listdir(str(host / "output")) == []            # the worker kept nothing
+    if fetches:
+        assert job["status"] == "completed", told
+        # The worker's own account, the stretch's start, and none of this host's routes.
+        assert f"SEEN link={LINK} cookies=the-operators-own start=45 proxy=None" in job["logs"]
+        # What it fetched is here for the editor, next to the clip.
+        assert open(os.path.join(d, "V.mp4"), "rb").read() == b"fetched-by-the-worker"
+        assert open(os.path.join(d, "V_clip_1.mp4"), "rb").read() == b"1" * 70000
+        assert m._remote_breaker["recent"] == [True]
+    else:
+        # Handed back: it runs here next, and says nothing about the worker.
+        assert job["status"] == "failed" and job["remote_failed"], told
+        assert "the source could not be fetched here" in out
+        assert not os.path.exists(os.path.join(d, "V.mp4"))
+        assert m._remote_breaker["recent"] == [] and m._remote_breaker["until"] == 0.0
+
+
+# --- hook recipes instead of the hooked-only picture ---------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"rest of the image"
+HOOKED = "hooked_17_V_clip_1.mp4"
+
+
+def _recipe(d, data, png=PNG, name=HOOKED):
+    raw = json.dumps(data).encode()
+    _put(d, f"hookrecipe_{name}.png", 0, png, size=len(png))
+    _put(d, f"hookrecipe_{name}.json", 0, raw, size=len(raw))
+
+
+def test_a_recipe_from_a_worker_that_sends_them_is_adopted_as_data(tmp_path):
+    import hooks
+    d = str(tmp_path)
+    rw.begin(d, "w", hook_recipes=True)
+    _recipe(d, {"source": "V_clip_1.mp4", "x": 69, "y": 1085.0, "duration": 5, "extra": "$(rm)"})
+    json_path, png_path = hooks.recipe_paths(d, HOOKED)
+    assert json.load(open(json_path)) == {"source": "V_clip_1.mp4", "x": 69, "y": 1085,
+                                          "duration": 5.0}
+    assert open(png_path, "rb").read() == PNG
+    assert not [n for n in os.listdir(d) if n.startswith(rw.RECIPE_UPLOAD_PREFIX)]
+    assert hooks.has_recipe(d, HOOKED)
+
+
+@pytest.mark.parametrize("data", [
+    {"source": "../V_clip_1.mp4", "x": 1, "y": 1, "duration": 5},
+    {"source": ".owner", "x": 1, "y": 1, "duration": 5},
+    {"source": "V_clip_1.mp4", "x": "1;drawtext", "y": 1, "duration": 5},
+    {"source": "V_clip_1.mp4", "x": True, "y": 1, "duration": 5},
+    {"source": "V_clip_1.mp4", "x": 1.5, "y": 1, "duration": 5},
+    {"source": "V_clip_1.mp4", "x": 1, "y": 99999, "duration": 5},
+    {"source": "V_clip_1.mp4", "x": 1, "y": 1, "duration": "5"},
+    {"source": "V_clip_1.mp4", "x": 1, "y": 1, "duration": -1},
+    [1, 2],
+])
+def test_a_recipe_that_does_not_check_out_is_dropped(tmp_path, data):
+    import hooks
+    d = str(tmp_path)
+    rw.begin(d, "w", hook_recipes=True)
+    _recipe(d, data)
+    assert not os.path.exists(hooks.recipe_paths(d, HOOKED)[0])
+    assert not [n for n in os.listdir(d) if n.startswith(rw.RECIPE_UPLOAD_PREFIX)]
+
+
+def test_no_recipe_for_another_file_or_from_a_worker_that_did_not_say(tmp_path):
+    import hooks
+    d = str(tmp_path)
+    rw.begin(d, "w", hook_recipes=True)
+    _recipe(d, {"source": "V_clip_1.mp4", "x": 1, "y": 1, "duration": 5}, name="V_metadata.json.mp4")
+    _recipe(d, {"source": "V_clip_1.mp4", "x": 1, "y": 1, "duration": 5}, png=b"GIF89a")
+    assert not os.path.exists(hooks.recipe_paths(d, HOOKED)[1])
+    e = str(tmp_path / "old")
+    os.makedirs(e)
+    rw.begin(e, "w")
+    _recipe(e, {"source": "V_clip_1.mp4", "x": 1, "y": 1, "duration": 5})
+    assert os.listdir(e) and not any(n.startswith((".hookrecipe_", rw.RECIPE_UPLOAD_PREFIX))
+                                     for n in os.listdir(e))
+
+
+def test_the_worker_sends_its_recipes_under_plain_names(tmp_path, monkeypatch):
+    import worker
+    d = str(tmp_path)
+    sent = []
+    monkeypatch.setattr(worker, "upload_file", lambda job, claim, out, rel: sent.append(rel) or True)
+    for name, data in ((f".hookrecipe_{HOOKED}.png", PNG), (f".hookrecipe_{HOOKED}.json", b"{}"),
+                       (".hookrecipe_hooked_2_V_clip_2.mp4.png", PNG),   # its JSON is not there yet
+                       ("V_clip_1.mp4", b"v")):
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(data)
+    up = worker.Uploader("job", "claim", d, skip=[])
+    up.publish_recipes()
+    assert sent == [f"hookrecipe_{HOOKED}.png", f"hookrecipe_{HOOKED}.json"]
+    assert os.path.exists(os.path.join(d, ".hookrecipe_hooked_2_V_clip_2.mp4.png"))
+    assert worker.claim_body()["hook_recipes"] is True
+
+
+# --- light-source jobs (light_source.py) ------------------------------------------
+
+def test_the_light_option_travels_and_the_url_is_read_back():
+    assert rw.allowed_option("LIGHT_SOURCE", "1")
+    assert rw.source_url(["python", "-u", "main.py", "-u", "https://youtu.be/x", "-o", "d"]) \
+        == "https://youtu.be/x"
+    assert rw.source_url(["python", "-u", "main.py", "-i", "a.mp4"]) is None
+
+
+def _light_ready(m, d):
+    import light_source
+    src = os.path.join(d, "V.mp4")
+    open(src, "wb").write(b"light-copy")
+    open(os.path.join(d, light_source.HANDLE_FILE), "w").write("{}")
+    rw.set_ready(d, src, [], {"WATERMARK": "1", "LIGHT_SOURCE": "1"})
+    return src
+
+
+def test_windows_are_asked_for_fetched_here_and_served(api, client, monkeypatch):
+    import light_source
+    job_id, d = _queued(api, enqueue=False)
+    claim = rw.begin(d, "w1")
+    h = dict(AUTH, **{"X-Worker-Claim": claim})
+    url = f"/internal/worker/jobs/{job_id}/windows"
+    assert client.post(url, headers=h, json={"spans": [[1, 2]]}).status_code == 404  # not ready
+    _light_ready(api, d)
+    for bad in ([], [[5, 1]], [["a", 2]], [[0, 1]] * 61, "x", [[True, 2]]):
+        assert client.post(url, headers=h, json={"spans": bad}).status_code == 400
+    started = []
+
+    async def fake_fetch(jid, job_dir):
+        started.append(jid)
+        win = os.path.join(job_dir, light_source.WINDOW_PREFIX + "0.mp4")
+        open(win, "wb").write(b"window-bytes")
+        light_source.write_plan(job_dir, os.path.join(job_dir, "V.mp4"),
+                                [{"file": win, "start": 10.0, "end": 40.0}])
+        api._set_window_fetch_state(job_dir, "ready")
+    monkeypatch.setattr(api, "_fetch_windows_for_worker", fake_fetch)
+    assert client.post(url, headers=h, json={"spans": [[12, 38]]}).json() == {"state": "running"}
+    assert light_source.read_want(d) == [(12.0, 38.0)]
+    assert started == [job_id]
+    body = client.get(url, headers=h).json()
+    assert body["state"] == "ready" and body["source"] == "V.mp4"
+    assert body["windows"] == [{"file": light_source.WINDOW_PREFIX + "0.mp4", "start": 10.0,
+                                "end": 40.0, "size": len(b"window-bytes")}]
+    got = client.get(f"{url}/{light_source.WINDOW_PREFIX}0.mp4", headers=h)
+    assert got.status_code == 200 and got.content == b"window-bytes"
+    # Asked again: fetched once.
+    assert client.post(url, headers=h, json={"spans": [[12, 38]]}).json() == {"state": "ready"}
+    assert started == [job_id]
+    # Nothing but the plan's windows is served from the job directory.
+    for name in ("V.mp4", light_source.HANDLE_FILE, light_source.PLAN_FILE, "..%2F..%2Fx"):
+        assert client.get(f"{url}/{name}", headers=h).status_code == 404
+
+
+def test_a_link_job_or_one_without_a_light_copy_asks_for_nothing(api, client):
+    job_id, d = _queued(api, enqueue=False)
+    claim = rw.begin(d, "w1")
+    h = dict(AUTH, **{"X-Worker-Claim": claim})
+    rw.set_ready(d, os.path.join(d, "V.mp4") if open(os.path.join(d, "V.mp4"), "wb").write(b"x")
+                 else None, [], {})
+    url = f"/internal/worker/jobs/{job_id}/windows"
+    assert client.post(url, headers=h, json={"spans": [[1, 2]]}).status_code == 404
+    assert client.get(url, headers=h).json() == {"state": "none"}
+
+
+def test_the_worker_brings_the_windows_in_or_says_it_could_not(tmp_path, monkeypatch):
+    import light_source
+    worker = pytest.importorskip("worker")
+    calls = []
+
+    class R:
+        def __init__(self, code, body=None, content=b""):
+            self.status_code, self._body, self._content = code, body, content
+
+        def json(self):
+            return self._body
+
+        def iter_content(self, n):
+            yield self._content
+
+    def fake_call(method, path, claim=None, tries=5, **kw):
+        calls.append((method, path))
+        if method == "POST":
+            return R(200, {"state": "running"})
+        if path.endswith("/windows"):
+            return R(200, {"state": "ready", "source": "V.mp4", "windows": [
+                {"file": light_source.WINDOW_PREFIX + "0.mp4", "start": 10.0, "end": 40.0,
+                 "size": 5}]})
+        return R(200, content=b"12345")
+    monkeypatch.setattr(worker, "_call", fake_call)
+    worker.fetch_windows("j", "c", str(tmp_path), [[12.0, 38.0]])
+    plan = light_source.read_plan(str(tmp_path))
+    assert plan and plan["windows"].locate(12, 38)[1] == 10.0
+    assert (tmp_path / (light_source.WINDOW_PREFIX + "0.mp4")).read_bytes() == b"12345"
+    assert not (tmp_path / light_source.FAILED_FILE).exists()
+
+    other = tmp_path / "other"
+    other.mkdir()
+
+    def bad_name(method, path, claim=None, tries=5, **kw):
+        if method == "POST":
+            return R(200, {"state": "running"})
+        return R(200, {"state": "ready", "windows": [{"file": "../escape.mp4", "start": 0,
+                                                       "end": 1, "size": 5}]})
+    monkeypatch.setattr(worker, "_call", bad_name)
+    worker.fetch_windows("j", "c", str(other), [[0.0, 1.0]])
+    assert (other / light_source.FAILED_FILE).exists() and light_source.read_plan(str(other)) is None
+    assert not (tmp_path / "escape.mp4").exists()
+
+
+STUB_LIGHT_MAIN = r'''
+import json, os, sys, time
+a = sys.argv
+src, out = a[a.index("-i") + 1], a[a.index("-o") + 1]
+assert open(src, "rb").read() == b"light-copy", "light copy not fetched whole"
+assert os.environ.get("LIGHT_SOURCE") == "1", "not told it is a light job"
+os.makedirs(out, exist_ok=True)
+print("LIGHT_WINDOWS_WANTED [[12.0, 38.0]]", flush=True)
+plan = os.path.join(out, ".light.json")
+deadline = time.time() + 20
+while not os.path.exists(plan) and time.time() < deadline:
+    time.sleep(0.02)
+w = json.load(open(plan))["windows"][0]
+print("WINDOW %s %s %s" % (w["start"], w["end"],
+                           open(os.path.join(out, w["file"]), "rb").read().decode()), flush=True)
+json.dump({"shorts": [{"title": "a"}]}, open(os.path.join(out, "V_metadata.json"), "w"))
+open(os.path.join(out, "V_clip_1.mp4"), "wb").write(b"1" * 70000)
+print("CLIP_READY 0 V_clip_1.mp4", flush=True)
+'''
+
+
+def test_end_to_end_a_light_job_on_the_real_worker(api, monkeypatch, tmp_path):
+    uvicorn = pytest.importorskip("uvicorn")
+    pytest.importorskip("requests")
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import light_source
+    m = api
+    m._admitting.add("someone-waiting-for-the-gpu")
+    job_id, d = _queued(m)
+    fetched = []
+
+    async def fake_main(jid, cmd, env, tick=None):
+        if "--fetch-windows" in cmd:
+            fetched.append((rw.source_url(cmd), light_source.read_want(d)))
+            win = os.path.join(d, light_source.WINDOW_PREFIX + "0.mp4")
+            open(win, "wb").write(b"window-bytes")
+            light_source.write_plan(d, os.path.join(d, "V.mp4"),
+                                    [{"file": win, "start": 10.0, "end": 40.0}])
+            return 0
+        open(os.path.join(d, "V.mp4"), "wb").write(b"light-copy")
+        open(os.path.join(d, light_source.HANDLE_FILE), "w").write("{}")
+        m._handle_job_line(jid, f"SOURCE_READY {os.path.join(d, 'V.mp4')}")
+        return 0
+    monkeypatch.setattr(m, "_run_main", fake_main)
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(m.app, host="127.0.0.1", port=port,
+                                           lifespan="off", log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    host = tmp_path / "workerhost"
+    host.mkdir()
+    (host / "main.py").write_text(STUB_LIGHT_MAIN)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, WORKER_API_URL=f"http://127.0.0.1:{port}", WORKER_TOKEN=TOKEN,
+               WORKER_ALLOW_HTTP="1", WORKER_SLOTS="1", WORKER_POLL_SECONDS="0.05",
+               WORKER_READY_POLL_SECONDS="0.05", WORKER_WINDOW_POLL_SECONDS="0.05",
+               GEMINI_API_KEY="the-workers-own-key", JOB_NICE="0")
+    worker = subprocess.Popen([sys.executable, os.path.join(repo, "worker.py")],
+                              cwd=str(host), env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 40
+        job = m.jobs[job_id]
+        while time.time() < deadline and (job["status"] != "completed" or job_id in m._running_jobs):
+            time.sleep(0.02)
+    finally:
+        worker.terminate()
+        out = worker.communicate(timeout=30)[0].decode("utf-8", "replace")
+        server.should_exit = True
+    assert job["status"] == "completed", out + "\n" + "\n".join(map(str, job["logs"]))
+    # The worker asked for the clip's window; this host fetched it once, for
+    # the job's own link, and the worker cut from the very bytes it was sent.
+    assert fetched == [("https://youtu.be/x", [(12.0, 38.0)])]
+    assert "WINDOW 10.0 40.0 window-bytes" in job["logs"]
+    assert open(os.path.join(d, "V_clip_1.mp4"), "rb").read() == b"1" * 70000
+    assert os.listdir(str(host / "output")) == []          # the worker kept nothing

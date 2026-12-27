@@ -41,6 +41,18 @@ def test_every_filter_the_edit_builder_emits_is_allowed():
     assert not editor.VideoEditor._touches_files(built + ",setsar=1")
 
 
+@pytest.mark.parametrize("good", [
+    "eq=contrast=1.15:saturation=1.30:enable='between(t,1.00,2.50)'",
+    "zoompan=z='1+0.1*between(on,30,75)':x='iw/2-(iw/zoom)/2':y='ih*0.4-(ih/zoom)/2':d=1:fps=30:s=1080x1920",
+    "vignette=angle=PI/4.5:enable='between(t,1,2)'", "hue=s=0:enable='gte(t,3)'",
+    "scale=1080:1920,setsar=1,format=yuv420p", "fps=30,null", "eq=brightness=0.35:enable='t>=3'",
+    "scale=w=1080:h=-2"])
+def test_plain_option_values_are_still_run(good):
+    """The checks do not reject what the builder and the self-repair write."""
+    editor = pytest.importorskip("editor")
+    assert not editor.VideoEditor._touches_files(good)
+
+
 @pytest.mark.parametrize("bad", [
     "eq=contrast=1,drawtext=textfile=x:fontcolor=white", "movie=a.mp4[m];[in][m]overlay",
     "amovie=a.wav", "subtitles=x.ass", "eq=contrast=1,metadata=mode=print:file=out",
@@ -52,7 +64,16 @@ def test_every_filter_the_edit_builder_emits_is_allowed():
     "deshake=-1:-1:-1:-1:16:16:0:8:125:0:/path", "ssim@x=/path", "lut3d@x=/path",
     "nnedi=weights=/path", "sendcmd@x=c='0 eq contrast 2'", "eq@a=contrast=1",
     "anullsrc,ladspa@x=/app/output/j/x.png:p,anullsink", "frei0r@x=../../..",
-    "eq=contrast=1;movie=x", "eq=contrast=1\n,movie=x", "gblur=sigma=2", ""])
+    "eq=contrast=1;movie=x", "eq=contrast=1\n,movie=x", "gblur=sigma=2", "",
+    # "/option=file": an allowed filter told to read its option from a file.
+    "eq=/contrast=/etc/hostname", "eq=contrast=1:/brightness=/app/.env",
+    "scale=1080:1920,eq= /contrast=x", "hue='/h'=/tmp/x", "eq=contrast=1,/eq=x",
+    # The same option behind quotes ffmpeg drops, or with a relative path.
+    "eq=contrast=1:''/brightness=x", "eq=contrast=1:''/brightness=../../.env",
+    "eq=contrast=1:' '/brightness=x", "eq='contrast'=1:'/brightness'=x",
+    "eq=contrast=1:'/'brightness=x", "eq=Contrast=1", "eq=contrast-1=1",
+    "eq=contrast=../x", "eq=contrast=\"x\"", "eq=contrast='1", "scale=1080:'../x'",
+    "eq=contrast=$HOME", "fps=fps=30:round=`id`"])
 def test_a_filter_string_that_is_not_a_plain_chain_of_our_filters_is_refused(bad):
     editor = pytest.importorskip("editor")
     assert editor.VideoEditor._touches_files(bad)

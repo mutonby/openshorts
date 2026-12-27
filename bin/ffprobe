@@ -1,0 +1,4 @@
+#!/bin/sh
+# Every ffprobe the app starts, like bin/ffmpeg: see bin/confined.
+. "${0%/*}/media_env.sh"
+exec "${0%/*}/confined" "${FFPROBE_REAL_BIN:-/usr/bin/ffprobe}" "$@"

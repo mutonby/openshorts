@@ -32,6 +32,8 @@ _ADDITIVE_COLUMNS = (
     # Month on hold from the cancel flow (cloud/cancellation, config.ON_HOLD).
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS hold_from TIMESTAMPTZ",
     "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS hold_until TIMESTAMPTZ",
+    # Per-user Brand Kit JSON (cloud/account.py).
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS brand_kit_json TEXT",
 )
 
 

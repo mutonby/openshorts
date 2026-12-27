@@ -43,6 +43,7 @@ by hand wins: this only ever ADDS, so an explicit choice is never overridden.
 """
 import json
 import os
+import threading
 
 # AUTO_LAYOUT=1 decides and applies. AUTO_LAYOUT=shadow decides, logs, and
 # applies NOTHING: the render is byte-for-byte what it would have been.
@@ -165,12 +166,87 @@ def _ffmpeg_frames(video_path, n):
     return frames
 
 
+_sampled = {"key": None, "frames": None}
+_sampled_lock = threading.Lock()
+
+
+def _sample_key(video_path, n, width):
+    try:
+        st = os.stat(video_path)
+    except OSError:
+        return None
+    return (os.path.realpath(video_path), st.st_size, st.st_mtime_ns, n, width)
+
+
 def sample_frames(video_path, n=None, width=None):
-    """JPEG bytes for ``n`` frames spread evenly across the video."""
+    """JPEG bytes for ``n`` frames spread evenly across the video.
+
+    The last answer is kept: the layout choice and the burned-subtitle check
+    ask for the same frames of the same source one after the other, and each
+    is a seek into a long-GOP file (12 samples of a 1080p60 source: 15 CPU-s).
+    """
     import cv2
 
     n = n or SAMPLE_FRAMES
     width = width or SAMPLE_WIDTH
+    key = _sample_key(video_path, n, width)
+    with _sampled_lock:
+        if key is not None and _sampled["key"] == key:
+            return list(_sampled["frames"])
+    out = _sample_frames(video_path, n, width, cv2)
+    if key is not None and out:
+        with _sampled_lock:
+            _sampled["key"], _sampled["frames"] = key, list(out)
+    return out
+
+
+def sample_frames_apart(video_path, n, width):
+    """``sample_frames`` for code inside the API: another process opens the
+    video (``frame_sampler.read_apart``, or the ffmpeg CLI if OpenCV cannot)."""
+    from frame_sampler import read_apart
+
+    with read_apart(video_path, n) as (_total, _fps, frames):
+        out = [_encode_frame(frame, width) for _index, frame in frames]
+    out = out or [_encode_frame(frame, width) for frame in _ffmpeg_frames(video_path, n)]
+    return [jpg for jpg in out if jpg]
+
+
+def sample_frames_across(paths, n=None, width=None):
+    """``n`` frames spread evenly over several files taken as one timeline
+    (a light-source job's full-quality windows, light_source.py): each file
+    gets its share by length, at the same width as ``sample_frames``."""
+    import cv2
+
+    n = n or SAMPLE_FRAMES
+    width = width or SAMPLE_WIDTH
+    lengths = []
+    for path in paths:
+        cap = cv2.VideoCapture(path)
+        lengths.append(max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))))
+        cap.release()
+    total = sum(lengths)
+    if total <= 0:
+        return []
+    out = []
+    for i in range(n):
+        pos = int((i + 0.5) * total / n)
+        for path, frames in zip(paths, lengths):
+            if pos < frames:
+                cap = cv2.VideoCapture(path)
+                try:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
+                    ok, frame = cap.read()
+                finally:
+                    cap.release()
+                jpg = _encode_frame(frame, width) if ok else None
+                if jpg:
+                    out.append(jpg)
+                break
+            pos -= frames
+    return out
+
+
+def _sample_frames(video_path, n, width, cv2):
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     out = []
@@ -191,7 +267,7 @@ def sample_frames(video_path, n=None, width=None):
     return out
 
 
-def pick(video_path, video_duration):
+def pick(video_path, video_duration, frames=None):
     """The layout Gemini picks for this video, or "none" on any failure.
 
     Never raises: a missing answer has to degrade to today's routing rather
@@ -212,7 +288,7 @@ def pick(video_path, video_duration):
         from google.genai import types as genai_types
         import gemini_worker
 
-        frames = sample_frames(video_path)
+        frames = frames if frames is not None else sample_frames(video_path)
         if not frames:
             print("   ⚠️ No readable frames — keeping the default layout.")
             return "none"
@@ -244,9 +320,10 @@ def pick(video_path, video_duration):
     return decision
 
 
-def pick_and_apply(video_path, video_duration):
-    """Decide, switch on (unless shadowing), report what changed."""
-    decision = pick(video_path, video_duration)
+def pick_and_apply(video_path, video_duration, frames=None):
+    """Decide, switch on (unless shadowing), report what changed. ``frames``:
+    already sampled (a light-source job samples its full-quality windows)."""
+    decision = pick(video_path, video_duration, frames=frames)
 
     if SHADOW:
         # One greppable line per job. Deliberately not routed through the

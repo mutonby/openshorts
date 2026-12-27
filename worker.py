@@ -21,20 +21,50 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 
 import requests
 
+import light_source
 import remote_worker
+import yt_account
+from confine import confined
 
 API = os.environ.get("WORKER_API_URL", "").rstrip("/")
 TOKEN = os.environ.get("WORKER_TOKEN", "").strip()
 SLOTS = max(1, int(os.environ.get("WORKER_SLOTS", "2") or 2))
 NAME = os.environ.get("WORKER_NAME") or socket.gethostname()
 POLL_SECONDS = float(os.environ.get("WORKER_POLL_SECONDS", "5") or 5)
+READY_POLL_SECONDS = float(os.environ.get("WORKER_READY_POLL_SECONDS", "3") or 3)
+WINDOW_POLL_SECONDS = float(os.environ.get("WORKER_WINDOW_POLL_SECONDS", "2") or 2)
+HEARTBEAT_SECONDS = float(os.environ.get("WORKER_HEARTBEAT_SECONDS", "3") or 3)
 READY_TIMEOUT = float(os.environ.get("WORKER_READY_TIMEOUT", "1800") or 1800)
 CHUNK = 32 * 1024 * 1024
 NICE = max(0, min(19, int(os.environ.get("JOB_NICE", "10") or 10)))
 MAX_SOURCE_BYTES = int(float(os.environ.get("WORKER_MAX_SOURCE_GB", "20") or 20) * 1024 ** 3)
+# A worker with a GPU of its own asks the API host for the source alone: it
+# transcribes and finds the scenes itself sooner than that host, busy with its
+# own jobs, can prepare them for it.
+SOURCE_ONLY = os.environ.get("WORKER_SOURCE_ONLY", "").strip() == "1"
+# A worker whose operator gave it video-site accounts of its own
+# (``YOUTUBE_COOKIES``.. in its environment) fetches a job's link itself: the
+# API host then neither downloads the source nor sends it over. What it
+# fetches goes back with the clips, for the editor on that host.
+DOWNLOADS = os.environ.get("WORKER_DOWNLOADS", "").strip() == "1"
+# How many of its jobs fetch a link at the same moment. A signed-in session
+# that opens a download per slot from one address is refused the media, and
+# every refused link is a job handed back late. Past this number the worker
+# asks for the source the usual way, so its other slots never wait on its
+# accounts.
+DOWNLOAD_SLOTS = max(1, int(os.environ.get("WORKER_DOWNLOAD_SLOTS", "2") or 2))
+# ...and it stops asking for links for a while once this many of its last
+# fetches (twice as many are remembered) could not get the source.
+DOWNLOAD_STRIKES = max(1, int(os.environ.get("WORKER_DOWNLOAD_STRIKES", "4") or 4))
+DOWNLOAD_PAUSE = max(0.0, float(os.environ.get("WORKER_DOWNLOAD_PAUSE_SECONDS", "900") or 900))
+# A job given as a link is ready at once. One still not ready after this long
+# is being prepared on the API host (it had the source, or a copy in its
+# cache) and holds none of the fetches while it waits.
+LINK_GRACE = 15.0
 
 _stop = threading.Event()
 
@@ -103,13 +133,74 @@ def safe_job_path(job_id, path):
     return None
 
 
-def job_env(options):
+_links_lock = threading.Lock()
+_fetching = set()                # jobs claimed as a link whose source is not here yet
+_links = {"recent": deque(maxlen=2 * DOWNLOAD_STRIKES), "until": 0.0}
+
+
+def asks_for_a_link(now=None):
+    """Whether the next claim offers to fetch the link itself: told to, with
+    a fetch to spare, not after a run of links it could not fetch, and not
+    while every account of its own rests."""
+    if not DOWNLOADS:
+        return False
+    now = time.time() if now is None else now
+    with _links_lock:
+        if len(_fetching) >= DOWNLOAD_SLOTS or now < _links["until"]:
+            return False
+    try:
+        return yt_account.all_resting() <= 0
+    except Exception:
+        return True
+
+
+def link_claimed(job_id):
+    """A job was claimed while offering to fetch: it holds one of the fetches
+    until ``link_settled``."""
+    with _links_lock:
+        _fetching.add(job_id)
+
+
+def link_settled(job_id, fetched=None, now=None):
+    """``job_id`` no longer fetches. ``fetched``: True when its source is on
+    disk, False when it could not be fetched, None when it was never a link
+    (the API host sent the source) or the job ended some other way."""
+    paused = False
+    with _links_lock:
+        _fetching.discard(job_id)
+        if fetched is None:
+            return
+        recent = _links["recent"]
+        recent.append(bool(fetched))
+        if not fetched and DOWNLOAD_PAUSE and list(recent).count(False) >= DOWNLOAD_STRIKES:
+            recent.clear()
+            _links["until"] = (time.time() if now is None else now) + DOWNLOAD_PAUSE
+            paused = True
+    if paused:
+        log(f"links keep failing here: none asked for during {DOWNLOAD_PAUSE:.0f}s")
+
+
+def claim_body():
+    """What this worker says of itself when it asks for a job. It always
+    sends hook recipes (``Uploader.publish_recipes``), so the API may let it
+    skip encoding the hooked-only picture (HOOK_LAZY), and it asks for a
+    light job's windows (``fetch_windows``), so it may be sent a light copy."""
+    body = {"worker": NAME, "hook_recipes": True, "light_windows": True}
+    if SOURCE_ONLY:
+        body["source_only"] = True
+    if asks_for_a_link():
+        body["downloads"] = True
+    return body
+
+
+def job_env(options, link=False):
     """This worker's environment plus the job's settings, from the same
     closed list of names the API sends (``remote_worker.allowed_option``):
-    never a path, an endpoint or a credential."""
+    never a path, an endpoint or a credential. ``link``: this worker fetches
+    the source, so the settings of the fetch are taken too."""
     env = dict(os.environ)
     for name, value in (options or {}).items():
-        if remote_worker.allowed_option(name, value):
+        if remote_worker.allowed_option(name, value, link=link):
             env[name] = str(value)
     for name in ("WORKER_TOKEN", "WORKER_API_URL"):
         env.pop(name, None)       # main.py has no use for them
@@ -133,6 +224,71 @@ def fetch_source(job_id, claim, target, size):
             f.write(chunk)
     if size is not None and got != int(size):
         raise RuntimeError(f"source: {got} bytes, expected {size}")
+
+
+WINDOWS_TIMEOUT = float(os.environ.get("WORKER_WINDOWS_TIMEOUT", "900") or 900)
+
+
+def fetch_windows(job_id, claim, out_dir, spans):
+    """A light job's main.py asked for full-quality windows (light_source.py):
+    the API host fetches them with its own routes and this worker downloads
+    them into ``out_dir``. The plan file goes last, it is what main.py waits
+    for; anything that goes wrong leaves FAILED_FILE instead, and main.py
+    hands the job back."""
+    try:
+        spans = light_source.valid_spans(spans)
+        if spans is None:
+            raise RuntimeError("windows refused")
+        r = _call("POST", f"/internal/worker/jobs/{job_id}/windows", claim,
+                  json={"spans": [[a, b] for a, b in spans]})
+        if r.status_code != 200:
+            raise RuntimeError(f"windows: HTTP {r.status_code}")
+        deadline = time.time() + WINDOWS_TIMEOUT
+        body = {}
+        while True:
+            if _stop.is_set():
+                raise Stopping("worker stopping")
+            r = _call("GET", f"/internal/worker/jobs/{job_id}/windows", claim)
+            body = r.json() if r.status_code == 200 else {}
+            if body.get("state") == "ready":
+                break
+            if body.get("state") != "running" or time.time() > deadline:
+                raise RuntimeError(f"windows: {body.get('state') or r.status_code}")
+            time.sleep(WINDOW_POLL_SECONDS)
+        got = []
+        for w in body.get("windows") or []:
+            name = w.get("file") if isinstance(w, dict) else None
+            if (not isinstance(name, str) or not name.startswith(light_source.WINDOW_PREFIX)
+                    or os.path.basename(name) != name or "/" in name):
+                raise RuntimeError("window name refused")
+            size = int(w.get("size") or 0)
+            if not 0 < size <= MAX_SOURCE_BYTES:
+                raise RuntimeError("window size refused")
+            target = os.path.join(out_dir, name)
+            r = _call("GET", f"/internal/worker/jobs/{job_id}/windows/{name}", claim,
+                      stream=True, timeout=120)
+            if r.status_code != 200:
+                raise RuntimeError(f"window: HTTP {r.status_code}")
+            n = 0
+            with open(target, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    n += len(chunk)
+                    if n > size:
+                        raise RuntimeError("window: larger than announced")
+                    f.write(chunk)
+            if n != size:
+                raise RuntimeError(f"window: {n} bytes, expected {size}")
+            got.append({"file": target, "start": float(w["start"]), "end": float(w["end"])})
+        if not got:
+            raise RuntimeError("no windows")
+        light_source.write_plan(out_dir, body.get("source") or "source.mp4", got)
+        log(f"{job_id}: {len(got)} full-quality window(s) in")
+    except Exception as e:
+        log(f"{job_id}: windows not fetched ({type(e).__name__}: {e})")
+        try:
+            open(os.path.join(out_dir, light_source.FAILED_FILE), "w").close()
+        except OSError:
+            pass
 
 
 def fetch_transcript(job_id, claim, out_dir):
@@ -247,7 +403,30 @@ class Uploader:
             if upload_file(self.job_id, self.claim, self.out_dir, rel):
                 self.sent[rel] = stamp
 
+    def publish_recipes(self):
+        """Send the hook recipes main.py finished (HOOK_LAZY=1): hooks.py
+        keeps them as dotfiles, which the API never takes, so each goes under
+        its plain name (remote_worker.recipe_upload_name). The image first:
+        the JSON is written last and atomically, so a recipe whose JSON is
+        there is whole."""
+        for name in sorted(os.listdir(self.out_dir)):
+            if not name.endswith(".json"):
+                continue
+            plain_json = remote_worker.recipe_upload_name(name)
+            png = name[:-len(".json")] + ".png"
+            plain_png = remote_worker.recipe_upload_name(png)
+            if not plain_json or not plain_png:
+                continue
+            try:
+                os.replace(os.path.join(self.out_dir, png), os.path.join(self.out_dir, plain_png))
+                os.replace(os.path.join(self.out_dir, name), os.path.join(self.out_dir, plain_json))
+            except OSError:
+                continue
+            self.send(plain_png)
+            self.send(plain_json)
+
     def send_all(self):
+        self.publish_recipes()
         for name in sorted(os.listdir(self.out_dir)):
             self.send(name)
 
@@ -259,50 +438,86 @@ def run_job(job_id, claim):
     source = None
     proc = None
     try:
-        deadline = time.time() + READY_TIMEOUT
+        claimed = time.time()
+        deadline = claimed + READY_TIMEOUT
         while True:
             r = _call("GET", f"/internal/worker/jobs/{job_id}", claim)
             info = r.json() if r.status_code == 200 else {}
             if info.get("state") == "ready":
                 break
+            if time.time() - claimed >= LINK_GRACE:
+                link_settled(job_id)     # the API host prepares it: no fetch here
             if _stop.is_set():
                 raise Stopping("worker stopping")
             if time.time() > deadline:
                 raise RuntimeError("the source never became ready")
-            time.sleep(3)
+            time.sleep(READY_POLL_SECONDS)
 
-        source = safe_job_path(job_id, info.get("source"))
-        if source is None:
-            raise RuntimeError("source path refused")
-        os.makedirs(out_dir, exist_ok=True)
-        if int(info.get("source_size") or 0) > MAX_SOURCE_BYTES:
-            raise RuntimeError("source too large for this worker")
         args = remote_worker.safe_args(info.get("args"))
         if args is None:
             raise RuntimeError("arguments refused")
-        fetch_source(job_id, claim, source, info.get("source_size"))
-        prepared = bool(info.get("transcript_size")) and fetch_transcript(job_id, claim, out_dir)
-        scenes = bool(info.get("scenes_size")) and fetch_scenes(job_id, claim, out_dir)
-        cmd = [sys.executable, "-u", "main.py", "-i", source, "-o", out_dir] + args
-        log(f"{job_id}: rendering ({os.path.getsize(source) >> 20} MB source"
-            f"{', transcript prepared' if prepared else ''}"
-            f"{', scenes prepared' if scenes else ''})")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=job_env(info.get("env")), cwd=os.getcwd(),
+        link = None
+        if not info.get("link"):
+            link_settled(job_id)     # the API host had the source: no fetch here
+        if info.get("link"):
+            # Only a worker that asked to download is ever sent a link, and
+            # only one of the closed list of sites.
+            link = remote_worker.safe_link(info.get("link")) if DOWNLOADS else None
+            if link is None:
+                raise RuntimeError("link refused")
+            link_claimed(job_id)     # it fetches, however late the link came
+            os.makedirs(out_dir, exist_ok=True)
+            # The source stays next to the clips and is sent back with them.
+            cmd = [sys.executable, "-u", "main.py", "-u", link, "-o", out_dir,
+                   "--keep-original"] + args
+            log(f"{job_id}: fetching the source and rendering")
+        else:
+            source = safe_job_path(job_id, info.get("source"))
+            if source is None:
+                raise RuntimeError("source path refused")
+            os.makedirs(out_dir, exist_ok=True)
+            if int(info.get("source_size") or 0) > MAX_SOURCE_BYTES:
+                raise RuntimeError("source too large for this worker")
+            fetch_source(job_id, claim, source, info.get("source_size"))
+            prepared = bool(info.get("transcript_size")) and fetch_transcript(job_id, claim, out_dir)
+            scenes = bool(info.get("scenes_size")) and fetch_scenes(job_id, claim, out_dir)
+            cmd = [sys.executable, "-u", "main.py", "-i", source, "-o", out_dir] + args
+            log(f"{job_id}: rendering ({os.path.getsize(source) >> 20} MB source"
+                f"{', transcript prepared' if prepared else ''}"
+                f"{', scenes prepared' if scenes else ''})")
+        proc = subprocess.Popen(confined(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=job_env(info.get("env"), link=link is not None),
+                                cwd=os.getcwd(),
                                 preexec_fn=(lambda: os.nice(NICE)) if NICE else None)
-        uploader = Uploader(job_id, claim, out_dir, skip=[source])
+        uploader = Uploader(job_id, claim, out_dir, skip=[source] if source else [])
         pending, lock = [], threading.Lock()
+        fetched = threading.Event()      # main.py has the source on disk
+        light_lost = threading.Event()   # its light windows could not be had
 
         def reader():
             for raw in iter(proc.stdout.readline, b""):
                 line = raw.decode("utf-8", "replace").rstrip()
                 if not line:
                     continue
+                if line.startswith("PROXY_ROUTE=") and not fetched.is_set():
+                    fetched.set()        # printed once the download is over
+                    if link:
+                        link_settled(job_id, True)
+                if line.startswith("LIGHT_WINDOWS_WANTED "):
+                    try:
+                        spans = json.loads(line.split(" ", 1)[1])
+                    except ValueError:
+                        spans = None
+                    threading.Thread(target=fetch_windows,
+                                     args=(job_id, claim, out_dir, spans), daemon=True).start()
+                if line.startswith("LIGHT_WINDOWS_UNAVAILABLE"):
+                    light_lost.set()
                 if line.startswith("CLIP_READY "):
                     # The API serves a clip as soon as it hears this line: the
                     # file and the metadata that lists it go first.
                     try:
                         uploader.send(line.split(" ", 2)[2])
+                        uploader.publish_recipes()
                         for name in os.listdir(out_dir):
                             if name.endswith("_metadata.json"):
                                 uploader.send(name)
@@ -336,13 +551,29 @@ def run_job(job_id, claim):
             if _stop.is_set():
                 raise Stopping("worker stopping")
             flush()                          # also the heartbeat
-            time.sleep(3)
+            try:
+                proc.wait(timeout=HEARTBEAT_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
         t.join(30)
-        uploader.send_all()
+        # A link this worker could not fetch (its accounts are limited, the
+        # video needs another route) is no failure of the worker: the API
+        # host is told so and runs the job with its own routes.
+        no_source = bool(link) and proc.returncode != 0 and not fetched.is_set()
+        # A light job whose windows could not be had goes back the same way:
+        # the API host runs it with the whole source.
+        no_source = no_source or (proc.returncode != 0 and light_lost.is_set())
+        if no_source and link:
+            link_settled(job_id, False)
+        if not no_source:
+            uploader.send_all()
         flush()
         _call("POST", f"/internal/worker/jobs/{job_id}/done", claim,
-              json={"returncode": int(proc.returncode)})
-        log(f"{job_id}: done (exit {proc.returncode})")
+              json={"returncode": int(proc.returncode), "no_source": no_source})
+        log(f"{job_id}: " + (("the light windows could not be had, handed back"
+                              if light_lost.is_set() and not link else
+                              "the source could not be fetched here, handed back")
+                             if no_source else f"done (exit {proc.returncode})"))
     except Gone:
         log(f"{job_id}: no longer ours, dropped")
     except Exception as e:
@@ -360,6 +591,7 @@ def run_job(job_id, claim):
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
+        link_settled(job_id)
         shutil.rmtree(out_dir, ignore_errors=True)
         if source and os.path.exists(source):
             try:
@@ -375,18 +607,23 @@ def main():
         sys.exit("WORKER_API_URL must be https")
     signal.signal(signal.SIGTERM, lambda *_: _stop.set())
     signal.signal(signal.SIGINT, lambda *_: _stop.set())
-    log(f"{NAME}: {SLOTS} slot(s), API {API}")
+    log(f"{NAME}: {SLOTS} slot(s){', source only' if SOURCE_ONLY else ''}"
+        f"{f', fetches links itself ({DOWNLOAD_SLOTS} at a time)' if DOWNLOADS else ''}"
+        f", API {API}")
     running = []
     while not _stop.is_set():
         running = [t for t in running if t.is_alive()]
         claimed = False
         if len(running) < SLOTS:
             try:
-                r = _call("POST", "/internal/worker/claim", tries=1, json={"worker": NAME})
+                asked = claim_body()
+                r = _call("POST", "/internal/worker/claim", tries=1, json=asked)
                 body = r.json() if r.status_code == 200 else {}
                 if body.get("job_id") and not valid_job_id(body["job_id"]):
                     log("claim: job id refused")
                 elif body.get("job_id") and body.get("claim"):
+                    if asked.get("downloads"):
+                        link_claimed(body["job_id"])
                     t = threading.Thread(target=run_job, args=(body["job_id"], body["claim"]),
                                          daemon=True)
                     t.start()

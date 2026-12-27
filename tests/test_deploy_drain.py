@@ -155,13 +155,14 @@ class TestDrain:
         # next one. (_resume_scan checks the flag; the worker drops dispatches.)
         assert app_module._draining
 
-    def test_exit_waits_for_running_jobs_then_hands_the_signal_on(self, out):
+    def test_exit_waits_for_running_jobs_then_hands_the_signal_on(self, out, monkeypatch):
+        monkeypatch.setattr(app_module, "_DRAIN_POLL_SECONDS", 0.02)
         calls = []
         app_module._running_jobs.add("j1")
 
         async def scenario():
             async def finish_soon():
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.08)
                 app_module._running_jobs.discard("j1")
             asyncio.create_task(finish_soon())
             t = time.time()
@@ -169,13 +170,14 @@ class TestDrain:
                                               timeout=5, proxy_grace=0, hard_exit_after=0)
             return time.time() - t
         waited = asyncio.run(scenario())
-        assert calls and waited >= 0.2
+        assert calls and waited >= 0.08
 
-    def test_exit_gives_up_at_the_timeout(self, out):
+    def test_exit_gives_up_at_the_timeout(self, out, monkeypatch):
+        monkeypatch.setattr(app_module, "_DRAIN_POLL_SECONDS", 0.02)
         calls = []
         app_module._running_jobs.add("stuck")
         asyncio.run(app_module._drain_then_exit(lambda sig, frame: calls.append(sig),
-                                                timeout=0.3, proxy_grace=0, hard_exit_after=0))
+                                                timeout=0.1, proxy_grace=0, hard_exit_after=0))
         assert calls, "must still exit so the deploy can finish"
 
     def test_keeps_serving_for_the_proxy_grace_after_draining(self, out):

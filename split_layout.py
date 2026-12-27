@@ -212,7 +212,7 @@ MIN_SAMPLES = 8
 MAX_SAMPLES = 24
 
 
-def detect_split_scenes(video_path, scenes, strategies, samples=None):
+def detect_split_scenes(video_path, scenes, strategies, samples=None, analysis=None):
     """Upgrade qualifying scenes to SPLIT.
 
     Returns ``{scene_index: (left_centre, right_centre)}``. Only scenes the
@@ -225,6 +225,37 @@ def detect_split_scenes(video_path, scenes, strategies, samples=None):
 
     if not ENABLED:
         return {}
+
+    if analysis is not None:
+        fps = analysis.fps or 30.0
+        frame_w = analysis.orig_w
+        total_frames = analysis.n_frames
+        found = {}
+        for i, (start, end) in enumerate(scenes):
+            if i < len(strategies) and strategies[i] != 'GENERAL':
+                continue
+            s_f, e_f = start.get_frames(), end.get_frames()
+            duration = (e_f - s_f) / fps
+            if duration < MIN_SCENE_SECONDS:
+                continue
+            n = samples or int(min(max(duration / SECONDS_PER_SAMPLE,
+                                       MIN_SAMPLES), MAX_SAMPLES))
+            last_f = min(e_f - 1, total_frames - 1) if total_frames else (e_f - 1)
+            if last_f < s_f:
+                continue
+            idxs = [int(round(f)) for f in np.linspace(s_f, last_f, n)]
+            sampled = []
+            for f_idx in idxs:
+                frame = analysis.frame_at(f_idx)
+                if frame is None or frame.mean() < 16:
+                    continue
+                sampled.append(analysis.faces_at(f_idx, orig_coords=True))
+            if len(sampled) < max(4, n // 2):
+                continue
+            pair = analyze_scene(sampled, frame_w)
+            if pair:
+                found[i] = pair
+        return found
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():

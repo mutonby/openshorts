@@ -430,7 +430,8 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     return output_image_path, canvas_w, canvas_h
 
 def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, style, font,
-                video_width, video_height, duration, ranges, has_captions, first_dims):
+                video_width, video_height, duration, ranges, has_captions, first_dims,
+                precomputed_faces=None):
     """position='auto': pick the height (and, only if every height covers a
     face, a smaller text) with hook_placement. Returns {"image": (path, w, h),
     "y_px", "y", "scale"}, or None to fall back to the legacy top spot (no
@@ -439,14 +440,15 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
     import layout_ranges as _layouts
 
     window_end = float(duration) if duration else hook_placement.DEFAULT_WINDOW
-    if ranges is None:
+    if ranges is None and video_path:
         ranges = _layouts.read(video_path)
     ranges = _layouts.normalise(ranges)
     bands = hook_placement.caption_bands(ranges, 0.0, window_end, has_captions)
     # A WIDE picture floats in blur: keep the hook in the blur when it fits,
     # and only fall back to the caption-only rule when it does not.
     pictures = hook_placement.content_bands(ranges, 0.0, window_end)
-    frames = hook_placement.detect_faces(video_path, 0.0, window_end)
+    frames = (precomputed_faces if precomputed_faces is not None
+              else hook_placement.detect_faces(video_path, 0.0, window_end))
     if frames is None:
         print("   ℹ️ Hook placement: no frames read, keeping the top spot.")
         return None
@@ -482,9 +484,52 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
             "y": round(y, 3), "scale": rel}
 
 
+def plan_hook_overlay(text, video_width, video_height, stem="clip", position="auto",
+                      font_scale=1.0, duration=5.0, style="pill", font=None,
+                      layout_ranges=None, has_captions=True, precomputed_faces=None):
+    """Build the hook PNG and compute `(x, y)` without touching an encoded clip.
+
+    Used by the fused GPU render+burn path so hook placement uses already-known
+    projected face boxes instead of decoding the reframed clip again. Caller
+    removes the returned `img_path` when done.
+    """
+    target_box_width = int(video_width * 0.9)
+    hook_filename = os.path.join(
+        tempfile.gettempdir(),
+        f"temp_hook_{uuid.uuid4().hex[:8]}_{_truncate_bytes(stem, 80)}.png")
+    img_path, box_w, box_h = create_hook_image(
+        text, target_box_width, hook_filename, font_scale=font_scale, style=style, font=font)
+    placed = None
+    if position == "auto":
+        placed = _auto_place(None, text, target_box_width, hook_filename, font_scale,
+                             style, font, video_width, video_height, duration,
+                             layout_ranges, has_captions, (box_w, box_h),
+                             precomputed_faces=precomputed_faces)
+        if placed:
+            img_path, box_w, box_h = placed["image"]
+    overlay_x = (video_width - box_w) // 2
+    if placed:
+        overlay_y = placed["y_px"]
+    elif position == "center":
+        overlay_y = (video_height - box_h) // 2
+    elif position == "bottom":
+        overlay_y = int(video_height * 0.70)
+    else:
+        overlay_y = int(video_height * 0.20)
+    print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")
+    return {
+        "img_path": img_path,
+        "x": overlay_x,
+        "y": overlay_y,
+        "y_frac": placed["y"] if placed else None,
+        "scale": placed["scale"] if placed else 1.0,
+        "height": round(box_h / video_height, 3),
+    }
+
+
 def add_hook_to_video(video_path, text, output_path, position="top", font_scale=1.0, duration=None, style="pill",
                       also=None, font=None, layout_ranges=None, has_captions=True,
-                      mark=None):
+                      mark=None, clean=True):
     """
     Overlays text hook onto video.
     position: 'top', 'center', 'bottom', or 'auto' (hook_placement: off the
@@ -506,6 +551,9 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
       write ``path`` = the captioned picture with the free-plan mark, from the
       same decode (the served ``wm_`` copy, see main.mark_delivery).
       ``make_filter(vw, vh, video=, logo=, out=)`` is main.watermark_filter.
+    clean: with ``mark``, False writes only the marked copy and keeps a
+      recipe for the clean captioned file instead (clean_twin.py, ``also[2]``
+      = the caption file it is made from).
     """
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"Video {video_path} not found")
@@ -572,13 +620,16 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
         tail = _encode_tail()
         lazy = also is not None and LAZY
         hooked_out = [] if lazy else ['-map', '[h]', '-map', '0:a?', *tail, output_path]
+        clean = clean or not (also and mark)
         if also and mark:
-            extra_vf, extra_path = also
+            extra_vf, extra_path = also[:2]
             logo_path, make_filter, mark_path = mark
             marked = make_filter(video_width, video_height, video="[sm]",
                                  logo="[2:v]", out="[m]")
-            graph = (f"{overlay},{extra_vf},split=2[s][sm];{marked}" if lazy else
-                     f"{overlay},split=2[h][c];[c]{extra_vf},split=2[s][sm];{marked}")
+            captioned = f"{extra_vf},split=2[s][sm]" if clean else f"{extra_vf}[sm]"
+            graph = (f"{overlay},{captioned};{marked}" if lazy else
+                     f"{overlay},split=2[h][c];[c]{captioned};{marked}")
+            clean_out = ['-map', '[s]', '-map', '0:a?', *tail, extra_path] if clean else []
             ffmpeg_cmd = [
                 'ffmpeg', '-y',
                 '-i', video_path,
@@ -586,11 +637,11 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
                 '-i', logo_path,
                 '-filter_complex', graph,
                 *hooked_out,
-                '-map', '[s]', '-map', '0:a?', *tail, extra_path,
+                *clean_out,
                 '-map', '[m]', '-map', '0:a?', *tail, mark_path,
             ]
         elif also:
-            extra_vf, extra_path = also
+            extra_vf, extra_path = also[:2]
             graph = (f"{overlay},{extra_vf}[s]" if lazy else
                      f"{overlay},split=2[h][c];[c]{extra_vf}[s]")
             ffmpeg_cmd = [
@@ -605,14 +656,24 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
             ffmpeg_cmd = _overlay_cmd(video_path, img_path, overlay, output_path)
 
         outputs = [] if lazy else [output_path]
+        stages = [] if lazy else [("hook", output_path)]
         if also:
-            outputs.append(also[1])
+            if clean:
+                outputs.append(also[1])
+                stages.append(("ass", also[1]))
             if mark:
                 outputs.append(mark[2])
-        result = _run_encode(ffmpeg_cmd, video_path, outputs)
-        if result.returncode != 0 and not finished_before_crash(result, outputs):
-            raise subprocess.CalledProcessError(result.returncode, ffmpeg_cmd,
-                                                result.stdout, result.stderr)
+                stages.append(("mark", mark[2]))
+        import gpu_burn
+        # The same pictures from the card when it can (gpu_burn.py), else ffmpeg.
+        if not gpu_burn.burn(video_path, stages, hook=(img_path, overlay_x, overlay_y, duration),
+                             ass_vf=also[0] if also else None,
+                             mark=(mark[0], mark[1]) if also and mark else None,
+                             video_size=(video_width, video_height)):
+            result = _run_encode(ffmpeg_cmd, video_path, outputs)
+            if result.returncode != 0 and not finished_before_crash(result, outputs):
+                raise subprocess.CalledProcessError(result.returncode, ffmpeg_cmd,
+                                                    result.stdout, result.stderr)
         if lazy:
             try:
                 _write_recipe(output_path, video_path, img_path, overlay_x, overlay_y, duration)
@@ -627,6 +688,11 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
                                                         done.stdout, done.stderr)
         else:
             print(f"✅ Hook added to {output_path}")
+        if not clean:
+            # Only the marked copy was encoded: keep how to make the clean one
+            # (clean_twin.py). A failure here fails the pass like an encode.
+            import clean_twin
+            clean_twin.write_recipe(also[1], output_path, also[2])
         if placed:
             return {"position": "auto", "y": placed["y"], "scale": placed["scale"],
                     "height": round(box_h / video_height, 3)}
@@ -695,9 +761,13 @@ def _write_recipe(output_path, video_path, img_path, x, y, duration):
         raise ValueError("the hook's source must be next to its output")
     json_path, png_path = recipe_paths(output_dir, os.path.basename(output_path))
     shutil.copyfile(img_path, png_path)
-    with open(json_path, "w") as f:
+    # The JSON last and atomically: a recipe whose JSON exists is whole (a
+    # remote worker sends recipes while the job is still running).
+    tmp = f"{json_path}.{uuid.uuid4().hex[:8]}.part"
+    with open(tmp, "w") as f:
         json.dump({"source": os.path.basename(video_path), "x": x, "y": y,
                    "duration": duration}, f)
+    os.replace(tmp, json_path)
 
 
 def materialize(output_dir, hooked_name):
@@ -730,6 +800,10 @@ def materialize(output_dir, hooked_name):
     tmp = os.path.join(output_dir, f".part_{uuid.uuid4().hex[:8]}_{hooked_name}")
     cmd = _overlay_cmd(source, png_path, _overlay_graph(x, y, duration), tmp)
     try:
+        import gpu_burn
+        if gpu_burn.burn(source, [("hook", tmp)], hook=(png_path, x, y, duration)):
+            os.replace(tmp, path)
+            return True
         result = _run_encode(cmd, source, [tmp])
         if result.returncode != 0 and not finished_before_crash(result, [tmp]):
             print(f"⚠️ Could not encode {hooked_name} from its recipe")

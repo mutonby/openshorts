@@ -1,0 +1,21 @@
+# yt-dlp and what only it needs, installed last (Dockerfile) with
+# --no-deps --require-hashes. The rest of yt-dlp[default] (certifi, requests,
+# urllib3, websockets) is in requirements-*.lock.
+#
+# To raise yt-dlp: the new version here with its sum (`pip hash`, or the
+# project's page on PyPI), and yt-dlp-ejs at the version its metadata asks for.
+yt-dlp==2026.12.22.232701.dev0 \
+    --hash=sha256:dedf6d52b3476a791e648bbe037a75bb6a783c1ebf97c288013d7315bcf425ae
+yt-dlp-ejs==0.9.0 \
+    --hash=sha256:26645e3c6ef8cf9fe1ecd99fbbc56c4e2571ee00d0e405bf042b8ceeed55659b
+bgutil-ytdlp-pot-provider==2.0.2 \
+    --hash=sha256:4f488008d25a715837df79472aad06ea052d20e14ad3a02609bbb0fbd746b8be
+mutagen==1.48.1 \
+    --hash=sha256:4f077fe87d3fc7fba259aa63d8c026b18382ca6a42ef37c61e16f1b1b5b82fe7
+# x86_64, then aarch64
+brotli==1.2.1 \
+    --hash=sha256:6b3c3d5794212a54434b4856f808f7bdf7ad48eacadaadb5b2346fc9a639365a \
+    --hash=sha256:b0faa0b9af9367748388345d5b12f6add2a9cf896481e72910e88fbfe14ecd54
+pycryptodomex==3.24.1 \
+    --hash=sha256:9b94a8c647c1f80b4c82c7ac9642dda94a71abbb4efa29ad652c410ad7a39879 \
+    --hash=sha256:9a732b9f5603b153dcdc071d6b342f192981907519827f2c1e4aeac41e2b34c2

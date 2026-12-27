@@ -16,9 +16,10 @@
 //   necessary  — always on, never asked about: the session JWT, the media
 //                token, the UI preferences. All first-party, all localStorage.
 //   analytics  — OpenPanel (self-hosted script + TONVI's own instance).
-//   marketing  — nothing uses it today. It exists so that adding a pixel is a
-//                decision someone has to make here, in the open, rather than a
-//                <script> tag someone drops into index.html.
+//   marketing  — the affiliate link a visitor came through (lib/affiliate.js),
+//                and nothing else. Adding a pixel is a decision someone has to
+//                make here, in the open, rather than a <script> tag someone
+//                drops into index.html.
 
 const STORAGE_KEY = 'openshorts_consent';
 const VERSION = 1;
@@ -52,12 +53,12 @@ export function isEEAVisitor() {
 
 export function refineGeo() {
   if (typeof window === "undefined" || typeof window.fetch !== "function") return;
-  try { if (window.localStorage.getItem(GEO_KEY)) return; } catch (e) {}
+  try { if (window.localStorage.getItem(GEO_KEY)) return; } catch (e) { /* storage blocked: fetch again */ }
   fetch("/cdn-cgi/trace", { cache: "no-store" })
     .then((r) => (r.ok ? r.text() : ""))
     .then((t) => {
       const m = /^loc=([A-Z]{2})$/m.exec(t || "");
-      if (m) { try { window.localStorage.setItem(GEO_KEY, m[1]); } catch (e) {} }
+      if (m) { try { window.localStorage.setItem(GEO_KEY, m[1]); } catch (e) { /* storage blocked */ } }
     })
     .catch(() => {});
 }
@@ -111,7 +112,6 @@ export function onConsentChange(fn) {
  * document that never loads it.
  */
 export function setConsent(choice) {
-  const before = getConsent();
   const next = {
     v: VERSION,
     ts: new Date().toISOString(),

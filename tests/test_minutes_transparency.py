@@ -63,8 +63,11 @@ class TestEstimateOutcome:
         assert app_module.estimate_outcome("free", 20.7, 20, True)["outcome"] == "whole"
 
     def test_free_first_video_is_clipped_whole(self):
-        out = app_module.estimate_outcome("free", 45.5, 20, False)
+        out = app_module.estimate_outcome("free", 25.5, 20, False)
         assert out["outcome"] == "first_video_free" and out["cost_minutes"] == 20
+        # Past FIRST_VIDEO_MAX_MINUTES (30) clips to the balance instead.
+        over = app_module.estimate_outcome("free", 45.5, 20, False)
+        assert over["outcome"] == "first_part" and over["processed_minutes"] == 20
 
     def test_free_later_video_is_clipped_to_the_balance(self):
         out = app_module.estimate_outcome("free", 50, 20, True)

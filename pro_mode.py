@@ -38,6 +38,8 @@ import wave
 
 import numpy as np
 
+from confine import confined
+
 SAMPLE_RATE = 48000
 
 # --- cuts ---------------------------------------------------------------------
@@ -537,17 +539,25 @@ def _ask_model(prompt, api_key):
     import llm_backend
     if llm_backend.active():
         return llm_backend.generate_json(prompt, Titles)[0]
-    from google import genai
-    from google.genai import types as genai_types
-    # Keep the client in a name: one built inline is closed before its call
-    # is sent ("client has been closed").
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite",
-        contents=[prompt],
-        config=genai_types.GenerateContentConfig(
-            response_mime_type="application/json", response_schema=Titles))
-    return json.loads(response.text) or {}
+
+    def gemini():
+        from google import genai
+        from google.genai import types as genai_types
+        # Keep the client in a name: one built inline is closed before its call
+        # is sent ("client has been closed").
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite",
+            contents=[prompt],
+            config=genai_types.GenerateContentConfig(
+                response_mime_type="application/json", response_schema=Titles))
+        return json.loads(response.text) or {}
+
+    # LLM_ROUTE_TITLES=xai: xAI first, this Gemini call as the fallback. This
+    # runs in an API thread: the spending guard reads the cached balance only.
+    import llm_route
+    return llm_route.run("titles", prompt, Titles, lambda: (gemini(), None),
+                         refresh=False)[0]
 
 
 def _plain(text):
@@ -963,7 +973,7 @@ def run(clip_path, out_path, words=(), ranges=(), wait=0.0, titles=(), hook_seco
     with slot(wait):
         try:
             result = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), clip_path, out_path],
+                confined([sys.executable, os.path.abspath(__file__), clip_path, out_path]),
                 input=json.dumps({"words": list(words), "ranges": list(ranges or []),
                                   "titles": list(titles or []),
                                   "hook_seconds": float(hook_seconds or 0)}).encode(),

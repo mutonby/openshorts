@@ -31,7 +31,7 @@ import { firstTouchProps } from './attribution';
 //   - CheckoutCanceled   — back from Stripe unpaid (`back_to`: app | pricing)
 //   - PartialClipChosen  — the wall's "clip the first N min" taken instead of a
 //                          plan (`required` / `partial` minutes)
-//   - FirstVideoGrant    — free account's first video (<= 60 min) clipped whole
+//   - FirstVideoGrant    — free account's first video (<= 30 min) clipped whole
 //                          past its balance, no wall shown
 //   - AutoPartial        — free source past the balance clipped to the first N
 //                          minutes by the server, no wall shown

@@ -19,7 +19,7 @@ import pytest
 
 app_module = pytest.importorskip("app")
 
-JOB_ID = "source-access-test-job"
+JOB_ID = "5a0c7e55-0000-4000-8000-00000000a11e"  # job ids are uuid4: /api/source refuses anything else
 
 
 def _get(path):
@@ -95,6 +95,14 @@ class TestSelfHostStaysOpen:
         monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
         monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
         assert _get("/api/source/nobody-home").status_code == 404
+
+
+    def test_source_swept_between_lookup_and_send_is_a_404(self, job, monkeypatch):
+        # _locate_source found it, then the retention sweep removed it: Starlette
+        # would raise RuntimeError("File at path ... does not exist") -> 500.
+        gone = str(job / "swept.mp4")
+        monkeypatch.setattr(app_module, "_locate_source", lambda _jid: gone)
+        assert _get(f"/api/source/{JOB_ID}").status_code == 404
 
 
 class TestSignature:
@@ -205,11 +213,30 @@ class TestSourceUrlNeverMintsBlind:
         assert _get("/api/source-url/nobody-home").status_code == 404
 
     def test_cloud_still_serves_the_owner(self, job, monkeypatch):
-        # The job fixture stamps user_id None (self-host style), which
-        # _assert_job_owner treats as "nothing to check", so this proves the
-        # refusal above is about the missing record and not a blanket block.
+        # The owner gets the link, so the refusal above is about the missing
+        # record and not a blanket block.
         monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
         monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
+        app_module.jobs[JOB_ID]["user_id"] = "owner-1"
+
+        async def _caller(request):
+            return "owner-1"
+        monkeypatch.setattr(app_module, "_owner_id_from_request", _caller)
         r = _get(f"/api/source-url/{JOB_ID}")
         assert r.status_code == 200
         assert r.json()["url"] == f"/signed/{JOB_ID}"
+
+    def test_cloud_refuses_an_ownerless_job(self, job, monkeypatch):
+        # A cloud record with no owner (a folder recovered without .owner and
+        # no Project row) is nobody's to use, not everybody's.
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
+
+        async def _no_project(segment):
+            return None, None
+        monkeypatch.setattr(app_module, "_media_project", _no_project)
+
+        async def _caller(request):
+            return "someone"
+        monkeypatch.setattr(app_module, "_owner_id_from_request", _caller)
+        assert _get(f"/api/source-url/{JOB_ID}").status_code == 404

@@ -26,7 +26,8 @@ model render the text itself. Every output is cover-cropped to 1280x720 and
 saved under YouTube's 2 MB limit.
 
 `GET /api/thumbnail/frames/{session}` scores sampled frames by face area and
-sharpness (MediaPipe + Laplacian), keeps them spread across the runtime, and the
+sharpness (MediaPipe + Laplacian; decoded by another process,
+`frame_sampler.read_apart`), keeps them spread across the runtime, and the
 dashboard offers them as the person reference so the thumbnail shows the creator;
 an uploaded face photo still wins.
 

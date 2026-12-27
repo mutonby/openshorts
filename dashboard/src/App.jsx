@@ -2,11 +2,11 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
+import DemoSamplesShowcase from './components/DemoSamplesShowcase';
 import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
 import ProcessingAnimation from './components/ProcessingAnimation';
 import { clipProgress, FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from './lib/clipProgress';
-// import Gallery from './components/Gallery';
 import ThumbnailStudio from './components/ThumbnailStudio';
 import SaaShortsTab from './components/SaaShortsTab';
 import UGCGallery from './components/UGCGallery';
@@ -15,6 +15,8 @@ import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
+import BillingNotice from './components/BillingNotice';
+import SignedInNotice from './components/SignedInNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import StarBanner from './components/StarBanner';
@@ -287,7 +289,8 @@ const pollJob = async (jobId) => {
 
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
-  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const { billingEnabled, isManaged, isSignedIn, me, plan, balance, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const isWatermarkFree = Boolean(balance?.watermark_free ?? (plan && plan !== 'free'));
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -526,7 +529,7 @@ function App() {
   // want the mark off. A beat after the grid renders, so the first thing they
   // see is their clips and not a modal over them.
   useEffect(() => {
-    if (status !== 'complete' || plan !== 'free' || !isManaged || !jobId) return;
+    if (status !== 'complete' || isWatermarkFree || !isManaged || !jobId) return;
     if (!(results?.clips?.length > 0)) return;
     // Not on top of the tutorial's celebrate step: it shows once that closes.
     if (tutorialPhase === 'coach' || tutorialPhase === 'celebrate') return;
@@ -534,19 +537,18 @@ function App() {
     wmNoticedJobRef.current = jobId;
     const t = setTimeout(() => { if (jobIdRef.current === jobId) setShowWmNotice(true); }, 2500);
     return () => clearTimeout(t);
-  }, [status, plan, isManaged, jobId, results?.clips?.length, tutorialPhase]);
+  }, [status, isWatermarkFree, isManaged, jobId, results?.clips?.length, tutorialPhase]);
 
-  // Paying re-points the clips already on screen at their clean twins (the API
-  // does it from the Stripe webhook, a few seconds after the plan flips). Chase
-  // the job result until no served file carries the wm_ prefix, then refresh
-  // the durable map so the players switch to the clean R2 copies too.
+  // Paying (subscription or watermark-free top-up) re-points the clips already
+  // on screen at their clean twins. Chase the job result until no served file
+  // carries the wm_ prefix, then refresh the durable map so players switch too.
   useEffect(() => {
-    if (!isManaged || !jobId || !plan || plan === 'free') return;
+    if (!isManaged || !jobId || !isWatermarkFree) return;
     const isMarked = (c) => /\/wm_[^/]*$/.test(c?.video_url || '');
     if (!(results?.clips || []).some(isMarked)) return;
     let cancelled = false;
     (async () => {
-      for (const delay of [1500, 3000, 6000, 12000, 20000]) {
+      for (const delay of [1500, 3000, 6000, 12000, 20000, 30000, 45000]) {
         await new Promise((r) => setTimeout(r, delay));
         if (cancelled || jobIdRef.current !== jobId) return;
         let data;
@@ -561,7 +563,7 @@ function App() {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plan, isManaged, jobId]);
+  }, [isWatermarkFree, isManaged, jobId]);
 
   const chaseDurableFile = async (index, expectedFile) => {
     const forJob = jobId;
@@ -1069,14 +1071,13 @@ function App() {
 
   const tutorialLock = tutorialPhase === 'intro' || tutorialPhase === 'coach' || tutorialPhase === 'celebrate';
 
-  // Sign-up survey (cloud/onboarding.py): before the tutorial intro, never
-  // during the coach phase or the celebration. It may open while a job runs or
-  // once it is done: a link pasted on the landing resumes straight into
-  // processing after sign-in, and gating on 'idle' left ~half of all sign-ups
-  // (the landing-paste flow, 98% of whom never come back) unasked.
+  // Sign-up survey: deferred until after the user submits their first video
+  // (rendered inline & non-blocking during processing) so nothing gets between
+  // sign-in and pasting the first link.
   const [surveyDone, setSurveyDone] = useState(false);
-  const showSurvey = billingEnabled && !!me?.onboarding_survey_pending && !surveyDone
-    && (tutorialPhase === null || tutorialPhase === 'intro') && status !== 'error';
+  const showInlineSurvey = billingEnabled && !!me?.onboarding_survey_pending && !surveyDone
+    && (status === 'processing' || status === 'complete')
+    && tutorialPhase !== 'coach' && tutorialPhase !== 'celebrate';
 
   useEffect(() => {
     if (tutorialLock && activeTab !== 'dashboard') setActiveTab('dashboard');
@@ -1756,6 +1757,12 @@ function App() {
           </div>
         </header>
 
+        {/* Signed in by a link this browser did not ask for: whose account it is. */}
+        {billingEnabled && isSignedIn && <SignedInNotice />}
+
+        {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
+        {billingEnabled && isSignedIn && <BillingNotice />}
+
         {/* Persistent Missing Keys Banner — visible on every screen */}
         {keysMissing && activeTab !== 'settings' && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">
@@ -2254,10 +2261,6 @@ function App() {
             />
           )}
 
-          {/* View: Gallery */}
-          {/* {activeTab === 'gallery' && (
-            <Gallery />
-          )} */}
 
           {/* View: Dashboard (Idle) */}
           {activeTab === 'dashboard' && status === 'idle' && (
@@ -2292,6 +2295,16 @@ function App() {
                 </div>
 
                 <MediaInput onProcess={handleProcess} isProcessing={status === 'processing'} />
+
+                <DemoSamplesShowcase
+                  onFocusInput={() => {
+                    const input = document.querySelector('input[type="url"]');
+                    if (input) {
+                      input.focus();
+                      input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                  }}
+                />
 
                 <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-8 text-muted text-xs sm:text-sm">
                   <span className="flex items-center gap-2"><Youtube size={16} /> YouTube</span>
@@ -2385,7 +2398,17 @@ function App() {
                     syncedTime={syncedTime}
                     isSyncedPlaying={isSyncedPlaying}
                     syncTrigger={syncTrigger}
+                    logs={logs}
+                    progress={progress}
+                    sourceMinutes={partialJob?.processed_minutes || null}
                   />
+                )}
+
+                {/* Non-blocking onboarding survey shown while processing or beside results */}
+                {showInlineSurvey && (
+                  <div className="mb-4">
+                    <OnboardingSurvey inline onDone={() => setSurveyDone(true)} />
+                  </div>
                 )}
 
                 {/* Phones only. The scan box drops its invented telemetry at
@@ -2551,14 +2574,14 @@ function App() {
                       </button>
                     )}
                     {showAutopilotNudge && (
-                      <div className="w-full flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 px-3 py-2.5 rounded-input bg-paper3 border border-rule text-sm">
+                      <div className="w-full flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 px-3 py-2.5 rounded-input bg-paper3 border border-brass/35 text-sm">
                         <div className="flex items-start gap-3 flex-1 min-w-0">
                           <Rocket size={16} className="text-brass shrink-0 mt-0.5" />
                           <div className="min-w-0 leading-relaxed">
-                            <span className="text-ink">Want this for every new video, without coming back?</span>{' '}
+                            <span className="text-ink font-medium">Want Shorts automatically whenever you upload?</span>{' '}
                             <span className="text-muted">
-                              Autopilot watches your YouTube channel and clips each new upload on its own
-                              {plan === 'free' ? ', included in every paid plan.' : '.'}
+                              Connect your YouTube channel (official OAuth) to enable Autopilot
+                              {plan === 'free' ? ' — included in every paid plan.' : '.'}
                             </span>
                           </div>
                           <button
@@ -2571,9 +2594,9 @@ function App() {
                         </div>
                         <button
                           onClick={() => { dismissAutopilotNudge('AutopilotNudgeClicked'); setActiveTab('autopilot'); }}
-                          className="btn-quiet shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
+                          className="btn-primary shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
                         >
-                          set up autopilot →
+                          connect youtube (oauth) →
                         </button>
                         <button
                           onClick={() => dismissAutopilotNudge('AutopilotNudgeDismissed')}
@@ -2641,16 +2664,18 @@ function App() {
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
-                      {rankedClips.map(({ clip, index: i }) => (
+                      {rankedClips.map(({ clip, index: i }, rankIdx) => (
                         <ResultCard
                           key={`${jobId}-${i}-${clip.video_url || ''}`}
                           clip={clip}
                           index={i}
+                          rank={rankIdx}
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
                           onModeChanged={status === 'processing' ? null : handleClipRerendered}
                           onUpgrade={isManaged ? openUpsell : null}
+                          onScheduleWeek={results.clips.length > 1 ? () => setShowScheduleWeek(true) : null}
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
                           onStateChange={handleClipStateChange}
                           durable={durableClips[i]}
@@ -2801,6 +2826,7 @@ function App() {
         uploadPostKey={uploadPostKey}
         uploadUserId={uploadUserId}
         isManaged={isManaged}
+        onOpenCalendar={handleOpenCalendar}
       />
 
       {/* Pre-flight quality gate */}
@@ -2849,8 +2875,7 @@ function App() {
         />
       )}
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} queued={typeof peekPendingJob()?.data?.payload === 'string'} />}
-      {showSurvey && <OnboardingSurvey onDone={() => setSurveyDone(true)} />}
-      {tutorialPhase && !showSurvey && (
+      {tutorialPhase && (
         <ClipTutorial
           phase={tutorialPhase}
           jobStatus={status}

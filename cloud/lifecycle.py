@@ -21,6 +21,10 @@ each at most once per account:
 * ``comeback``          — 3+ days after a subscription ended: the free monthly
                           minutes are still theirs. No discount, on purpose.
 
+One more is not commercial: ``rf_<invoice id>``, when the charge for a renewal
+fails (billing webhook), with Stripe's page to pay that invoice. Once per
+invoice, not once per account.
+
 The two paid ones exist because most first-month cancels come from plans
 that never processed a minute after paying.
 
@@ -269,6 +273,39 @@ async def on_checkout_expired(session_obj: dict) -> bool:
         return False
     return await emails.send_checkout_recovery_email(
         user.id, user.email, url, cart_label(session_obj))
+
+
+async def _customer_account(customer_id):
+    async with database.session() as s:
+        return (await s.execute(select(User).where(
+            User.stripe_customer_id == customer_id))).scalar_one_or_none()
+
+
+async def on_renewal_failed(invoice_obj: dict) -> bool:
+    """``invoice.payment_failed`` on a renewal: tell the customer, once per invoice.
+
+    Only the first attempt: Stripe retries the same invoice for days and each
+    retry is another event. Not a commercial email (it is about the plan they
+    already have), so it does not depend on the marketing opt-out.
+    """
+    if disabled():
+        return False
+    if (invoice_obj.get("billing_reason") != "subscription_cycle"
+            or invoice_obj.get("attempt_count") != 1):
+        return False
+    url = invoice_obj.get("hosted_invoice_url")
+    customer_id = invoice_obj.get("customer")
+    if not url or not customer_id:
+        return False
+    user = await _customer_account(customer_id)
+    if user is None:
+        return False
+    if not await claim(user.id, f"rf_{invoice_obj['id']}"[:32]):
+        return False
+    amount = amount_label({"amount_total": invoice_obj.get("amount_due"),
+                           "currency": invoice_obj.get("currency")})
+    await emails.send_renewal_failed_email(user.email, url, amount)
+    return True
 
 
 async def _loop():

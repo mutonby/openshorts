@@ -174,3 +174,22 @@ def test_a_chunk_another_process_took_is_not_a_failed_upload(tmp_path):
         return paths
     sink.ready_files = ready_then_gone
     assert up.upload_ready() == 0 and up.failing is False
+
+
+def test_tokens_in_request_lines_do_not_reach_the_archive():
+    line = ('INFO:     203.0.113.9:0 - "GET /videos/j/wm_clip_1.mp4?exp=1797602343&sig=65763763f2fd9058'
+            '&mt=abc.123.def HTTP/1.1" 206')
+    out = la.scrub(line)
+    assert "65763763f2fd9058" not in out and "abc.123.def" not in out
+    # The request is still the same request: path, parameter names, expiry, status.
+    assert out == ('INFO:     203.0.113.9:0 - "GET /videos/j/wm_clip_1.mp4?exp=1797602343&sig=-'
+                   '&mt=- HTTP/1.1" 206')
+    for secret, text in [
+        ("4/0AUn6Hd-GhRW", '"GET /api/auth/google/callback?state=abc&code=4/0AUn6Hd-GhRW&scope=email HTTP/1.1" 307'),
+        ("unsubtoken", '"GET /unsubscribe?u=11111111-1111-4111-8111-111111111111&t=unsubtoken HTTP/1.1" 200'),
+        ("hookkey", "🪝 Webhook delivered to https://hooks.example/a?token=hookkey (attempt 1)"),
+        ("srcsig", '"GET /api/source/x?exp=1&sig=srcsig HTTP/1.1" 200'),
+    ]:
+        assert secret not in la.scrub(text), text
+    assert la.scrub("no query here, just a = sign") == "no query here, just a = sign"
+    assert la.scrub("plain line") == "plain line"

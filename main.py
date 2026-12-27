@@ -1,6 +1,14 @@
+import os
+# OpenCV sizes its video decoder to every core, and a seek + read then decodes
+# as many frames past the one asked as it has threads, on top of the pool's own
+# overhead: the layout checks' samples cost twice the CPU for the same frames
+# (benched 23-nov-2026: 55 CPU-s against 27 at four threads, 7 s against 8 on
+# the clock). Read when cv2 opens a file, so it is set before the import.
+os.environ.setdefault("OPENCV_FFMPEG_THREADS", "4")
 import time
 import cv2
 import subprocess
+import signal
 import shutil
 import argparse
 import re
@@ -24,16 +32,19 @@ import mediapipe as mp
 from google import genai
 from google.genai import types as genai_types
 
+import clean_twin
 import frame_sampler
 import gpu_decode
 import gemini_worker
 import hook_grounding
 import layout_picker
 import llm_backend
+import llm_route
 import yt_account
 import twitch_signals
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
+                            detail_plan, vision_targets,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best,
                             vision_segments)
@@ -95,11 +106,17 @@ OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by pre
 # YOLO_MODEL_PATH lets deployments point at a pre-downloaded weights file so a
 # volume mounted over the workdir doesn't trigger a re-download at startup.
 model = YOLO(os.environ.get("YOLO_MODEL_PATH", "yolov8n.pt"))
+_DEFAULT_YOLO_MODEL = model
+_yolo_device_ready = False
 
 # --- MediaPipe Setup ---
-# Use standard Face Detection (BlazeFace) for speed
+# Use standard Face Detection (BlazeFace) for speed. Each worker thread gets
+# its own lightweight FaceDetection instance via _mp_local so CLIP_WORKERS
+# run face detection in full parallel with zero lock contention.
 mp_face_detection = mp.solutions.face_detection
 face_detection = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+_DEFAULT_FACE_DETECTION = face_detection
+_mp_local = threading.local()
 
 # Consecutive detections a large target move must survive before the camera
 # follows it (see SmoothedCameraman.update_target). Env-overridable so the
@@ -414,14 +431,42 @@ class SpeakerTracker:
 # coords and YOLO boxes are scaled back up. Running them on a ≤640px copy cuts
 # per-frame preprocessing cost hard, which is what dominates CPU-only renders.
 DETECT_MAX_WIDTH = 640
-# The global MediaPipe graph and YOLO model are NOT thread-safe; clips render
-# in parallel, so every inference goes through this lock. Contention is small
-# (a few ms per call) — the ffmpeg renders are where the parallel time goes.
+# Lock for monkeypatched detectors; default MediaPipe runs lock-free per thread
+# via _mp_local, and YOLO uses its own _YOLO_LOCK so it never blocks MediaPipe.
 DETECT_LOCK = threading.Lock()
+_YOLO_LOCK = threading.Lock()
+_MP_INIT_LOCK = threading.Lock()
 # Detect every Nth frame; SmoothedCameraman interpolates between updates.
 DETECT_STRIDE = max(int(os.environ.get("DETECT_STRIDE", "4")), 1)
 # YOLO fallback (no face found) is far heavier than MediaPipe — extra throttle.
 YOLO_FALLBACK_STRIDE = DETECT_STRIDE * 2
+
+
+def _get_face_detector():
+    """Return a thread-local MediaPipe FaceDetection instance so parallel clip
+    workers never contend on DETECT_LOCK. Construction is serialized via
+    _MP_INIT_LOCK because MediaPipe/TFLite C++ graph init is not thread-safe."""
+    det = getattr(_mp_local, "face_detection", None)
+    if det is None:
+        with _MP_INIT_LOCK:
+            det = mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5)
+        _mp_local.face_detection = det
+    return det
+
+
+def _ensure_yolo_device():
+    global _yolo_device_ready
+    if _yolo_device_ready:
+        return
+    _yolo_device_ready = True
+    if os.environ.get("YOLO_GPU", "1").strip() == "0" or model is not _DEFAULT_YOLO_MODEL:
+        return
+    try:
+        import torch
+        if torch.cuda.is_available():
+            model.to("cuda")
+    except Exception:
+        pass
 
 
 def _detection_frame(frame):
@@ -436,6 +481,29 @@ def _detection_frame(frame):
     return small, scale
 
 
+def detect_face_candidates_rgb(rgb_frame):
+    """Face detection on an already-downscaled RGB24 frame (skips cvtColor + resize)."""
+    height, width, _ = rgb_frame.shape
+    if not rgb_frame.flags.c_contiguous:
+        rgb_frame = np.ascontiguousarray(rgb_frame)
+    if face_detection is _DEFAULT_FACE_DETECTION:
+        results = _get_face_detector().process(rgb_frame)
+    else:
+        with DETECT_LOCK:
+            results = face_detection.process(rgb_frame)
+    if not results.detections:
+        return []
+    candidates = []
+    for detection in results.detections:
+        bboxC = detection.location_data.relative_bounding_box
+        x = int(bboxC.xmin * width)
+        y = int(bboxC.ymin * height)
+        w = int(bboxC.width * width)
+        h = int(bboxC.height * height)
+        candidates.append({'box': [x, y, w, h], 'score': w * h})
+    return candidates
+
+
 def detect_face_candidates(frame):
     """
     Returns list of all detected faces using lightweight FaceDetection.
@@ -445,8 +513,11 @@ def detect_face_candidates(frame):
     height, width, _ = frame.shape
     small, _scale = _detection_frame(frame)
     rgb_frame = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-    with DETECT_LOCK:
-        results = face_detection.process(rgb_frame)
+    if face_detection is _DEFAULT_FACE_DETECTION:
+        results = _get_face_detector().process(rgb_frame)
+    else:
+        with DETECT_LOCK:
+            results = face_detection.process(rgb_frame)
     
     candidates = []
     
@@ -467,6 +538,41 @@ def detect_face_candidates(frame):
             
     return candidates
 
+def _best_person_box(result, scale):
+    best_box = None
+    max_area = 0
+    for box in result.boxes:
+        x1, y1, x2, y2 = [int(i * scale) for i in box.xyxy[0]]
+        w = x2 - x1
+        h = y2 - y1
+        area = w * h
+        if area > max_area:
+            max_area = area
+            best_box = [x1, y1, w, int(h * 0.4)]
+    return best_box
+
+
+def detect_persons_yolo_batch(frames):
+    """Batched GPU FP16 YOLO person detection over multiple BGR frames in ONE call."""
+    if not frames:
+        return []
+    prepped = []
+    scales = []
+    for f in frames:
+        small, sc = _detection_frame(f)
+        prepped.append(np.ascontiguousarray(small) if not small.flags.c_contiguous else small)
+        scales.append(sc)
+    with _YOLO_LOCK:
+        _ensure_yolo_device()
+        use_half = (model is _DEFAULT_YOLO_MODEL
+                    and str(getattr(model, "device", "")).startswith("cuda"))
+        if use_half:
+            results = model(prepped, verbose=False, classes=[0], half=True)
+        else:
+            results = model(prepped, verbose=False, classes=[0])
+    return [_best_person_box(r, sc) for r, sc in zip(results, scales)]
+
+
 def detect_person_yolo(frame):
     """
     Fallback: Detect largest person using YOLO when face detection fails.
@@ -474,32 +580,19 @@ def detect_person_yolo(frame):
     ORIGINAL frame coordinates (inference runs on a downscaled copy).
     """
     small, scale = _detection_frame(frame)
-    # Use the globally loaded model
-    with DETECT_LOCK:
-        results = model(small, verbose=False, classes=[0]) # class 0 is person
+    # Use the globally loaded model under its own lock so it never blocks MediaPipe.
+    with _YOLO_LOCK:
+        _ensure_yolo_device()
+        use_half = (model is _DEFAULT_YOLO_MODEL
+                    and str(getattr(model, "device", "")).startswith("cuda"))
+        if use_half:
+            results = model(small, verbose=False, classes=[0], half=True)
+        else:
+            results = model(small, verbose=False, classes=[0]) # class 0 is person
 
     if not results:
         return None
-
-    best_box = None
-    max_area = 0
-
-    for result in results:
-        boxes = result.boxes
-        for box in boxes:
-            x1, y1, x2, y2 = [int(i * scale) for i in box.xyxy[0]]
-            w = x2 - x1
-            h = y2 - y1
-            area = w * h
-            
-            if area > max_area:
-                max_area = area
-                # Focus on the top 40% of the person (head/chest) for framing
-                # This approximates where the face is if we can't detect it directly
-                face_h = int(h * 0.4)
-                best_box = [x1, y1, w, face_h]
-                
-    return best_box
+    return _best_person_box(results[0], scale)
 
 def create_general_frame(frame, output_width, output_height):
     """
@@ -564,66 +657,94 @@ def create_general_frame(frame, output_width, output_height):
 # that contain the failure mode; this corpus has almost none.
 
 
-def analyze_scenes_strategy(video_path, scenes):
+def analyze_scenes_strategy(video_path, scenes, analysis=None):
     """
     Analyzes each scene to determine if it should be TRACK (Single person) or GENERAL (Group/Wide).
     Returns list of strategies corresponding to scenes.
     """
-    cap = cv2.VideoCapture(video_path)
     strategies = []
+    if analysis is not None:
+        fps = analysis.fps or 30.0
+        counts_per_scene = [[] for _ in scenes]
+        for si, (start, end) in enumerate(scenes):
+            s_f, e_f = start.get_frames(), end.get_frames()
+            margin = min(2, max(0, (e_f - s_f - 1) // 2))
+            frames_to_check = sorted(set(
+                int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
+            ))
+            for f_idx in frames_to_check:
+                frame = analysis.frame_at(f_idx)
+                if frame is None or frame.mean() < 16:
+                    continue
+                candidates = analysis.faces_at(f_idx, orig_coords=False)
+                counts_per_scene[si].append(len(candidates))
+        for face_counts in counts_per_scene:
+            avg_faces = sum(face_counts) / len(face_counts) if face_counts else 0
+            strategies.append('GENERAL' if (avg_faces > 1.2 or avg_faces < 0.5) else 'TRACK')
+        max_flip_frames = int(2.0 * fps)
+        for i in range(1, len(strategies) - 1):
+            dur = scenes[i][1].get_frames() - scenes[i][0].get_frames()
+            if (dur < max_flip_frames
+                    and strategies[i - 1] == strategies[i + 1] != strategies[i]):
+                strategies[i] = strategies[i - 1]
+        return strategies
+
+    cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
         return ['TRACK'] * len(scenes)
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
-    # Every scene's samples first, then one forward pass over the clip
-    # (frame_sampler): same frames, same detector calls in the same order.
-    plan = []
-    for si, (start, end) in enumerate(scenes):
-        s_f, e_f = start.get_frames(), end.get_frames()
-        # Sample 5 frames spread across the scene, clamped inside it (the old
-        # start+5/end-5 samples landed outside scenes shorter than ~10 frames).
-        margin = min(2, max(0, (e_f - s_f - 1) // 2))
-        frames_to_check = sorted(set(
-            int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
-        ))
-        plan.extend((si, f_idx) for f_idx in frames_to_check)
+        # Every scene's samples first, then one forward pass over the clip
+        # (frame_sampler): same frames, same detector calls in the same order.
+        plan = []
+        for si, (start, end) in enumerate(scenes):
+            s_f, e_f = start.get_frames(), end.get_frames()
+            # Sample 5 frames spread across the scene, clamped inside it (the old
+            # start+5/end-5 samples landed outside scenes shorter than ~10 frames).
+            margin = min(2, max(0, (e_f - s_f - 1) // 2))
+            frames_to_check = sorted(set(
+                int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
+            ))
+            plan.extend((si, f_idx) for f_idx in frames_to_check)
 
-    counts_per_scene = [[] for _ in scenes]
-    frames = frame_sampler.read_at_path(video_path, cap, [f_idx for _si, f_idx in plan])
-    for (si, _f_idx), frame in tqdm(zip(plan, frames), total=len(plan),
-                                    desc="   Analyzing Scenes"):
-        if frame is None:
-            continue
+        counts_per_scene = [[] for _ in scenes]
+        frames = frame_sampler.read_at_path(video_path, cap, [f_idx for _si, f_idx in plan])
+        for (si, _f_idx), frame in tqdm(zip(plan, frames), total=len(plan),
+                                        desc="   Analyzing Scenes"):
+            if frame is None:
+                continue
 
-        # Near-black frames (fades, cut-to-black) carry no faces and used
-        # to drag single-person scenes into GENERAL. Skip them.
-        if frame.mean() < 16:
-            continue
+            # Near-black frames (fades, cut-to-black) carry no faces and used
+            # to drag single-person scenes into GENERAL. Skip them.
+            if frame.mean() < 16:
+                continue
 
-        # Detect faces
-        candidates = detect_face_candidates(frame)
-        counts_per_scene[si].append(len(candidates))
+            # Detect faces
+            candidates = detect_face_candidates(frame)
+            counts_per_scene[si].append(len(candidates))
 
-    for face_counts in counts_per_scene:
-        # Decision Logic
-        if not face_counts:
-            avg_faces = 0
-        else:
-            avg_faces = sum(face_counts) / len(face_counts)
+        for face_counts in counts_per_scene:
+            # Decision Logic
+            if not face_counts:
+                avg_faces = 0
+            else:
+                avg_faces = sum(face_counts) / len(face_counts)
 
-        # Strategy:
-        # 0 faces -> GENERAL (Landscape/B-roll)
-        # 1 face -> TRACK
-        # > 1.2 faces -> GENERAL (Group)
+            # Strategy:
+            # 0 faces -> GENERAL (Landscape/B-roll)
+            # 1 face -> TRACK
+            # > 1.2 faces -> GENERAL (Group)
 
-        if avg_faces > 1.2 or avg_faces < 0.5:
-            strategies.append('GENERAL')
-        else:
-            strategies.append('TRACK')
+            if avg_faces > 1.2 or avg_faces < 0.5:
+                strategies.append('GENERAL')
+            else:
+                strategies.append('TRACK')
 
-    cap.release()
+    finally:
+        cap.release()
 
     # Hysteresis: a short scene whose two neighbors agree on the opposite
     # strategy is almost always a sampling miss (profile face, insert shot).
@@ -684,7 +805,9 @@ def sanitize_filename(filename):
     # every clip with a Spanish title. Normalising here fixes the whole chain at
     # its source, and is a no-op for the ASCII names that already worked.
     filename = unicodedata.normalize('NFC', filename)
-    filename = re.sub(r'[<>:"/\\|?*#]', '', filename)
+    # The apostrophe too: the name ends up inside quoted ffmpeg filter
+    # arguments, where nothing can escape it (ffmpeg_utils.escape_filter_value).
+    filename = re.sub(r'[<>:"/\\|?*#\']', '', filename)
     filename = filename.replace(' ', '_')
     return truncate_bytes(filename, MAX_TITLE_BYTES)
 
@@ -695,10 +818,210 @@ def is_youtube_url(url):
     5-10x faster from the server's own IP than through the ISP proxies."""
     try:
         from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except Exception:
-        return True
-    return host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
+        return False
+    # The domain itself or a subdomain of it: a host that only ends in the
+    # same letters is another site, with none of YouTube's routes.
+    return any(host == d or host.endswith("." + d) for d in
+               ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
+
+
+# A link of another site is fetched only by yt-dlp's own downloaders, never
+# ranged through ffmpeg; a capped one stops at a byte budget (generic_source.py).
+from generic_source import (GenericSourceRefused, SourceByteCapReached,  # noqa: E402
+                            byte_budget_hook as _byte_budget_hook,
+                            generic_byte_budget, keep_capped_part as _keep_capped_part)
+
+
+# A ranged download is ffmpeg reading each stream in one long HTTP request
+# (yt-dlp hands it the range). A connection dropped mid-stream ends the input
+# with "Error during demuxing: Input/output error", ffmpeg still exits 0 and
+# the attempt "succeeds" with the first minutes only: the file is measured
+# against its range instead (``ranged_cut_short``). ffmpeg is NOT told to
+# reconnect: a stream the site keeps ending comes back a few MB at a time, at
+# a fraction of playback speed, and the fetch then holds the job, and the
+# worker waiting for its source, for the best part of an hour.
+#
+# A ranged file this much shorter than the range it asked for was cut short.
+RANGED_SHORTFALL_SECONDS = 90.0
+
+
+class RangedDownloadCutShort(RuntimeError):
+    """A ranged download ended well before its range: the stream dropped."""
+
+
+def ranged_cut_short(got_seconds, want_seconds) -> bool:
+    """True when a ranged download of ``want_seconds`` produced clearly less.
+    Unknown lengths (None/0) are never called short."""
+    try:
+        got, want = float(got_seconds or 0), float(want_seconds or 0)
+    except (TypeError, ValueError):
+        return False
+    return got > 0 and want > 0 and got + RANGED_SHORTFALL_SECONDS < want
+
+
+def _media_seconds(path):
+    """The container's duration in seconds via ffprobe, or None."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            stderr=subprocess.DEVNULL, timeout=60)
+        return float(out.decode().strip() or 0) or None
+    except Exception:
+        return None
+
+
+# How long a ranged fetch may last, and how slowly it may come in, before it
+# is ended and the part that came in is kept. The site paces some of those
+# long reads to a fraction of playback speed: a 20-minute range then takes
+# the best part of an hour, and each such fetch holds a slot here and the
+# worker waiting for its source, so the slow ones pile up until nothing else
+# is prepared. 0 turns a limit off.
+def _seconds_env(name, default):
+    try:
+        return max(0.0, float(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return float(default)
+
+
+RANGED_FETCH_MAX_SECONDS = _seconds_env("RANGED_FETCH_MAX_SECONDS", 300.0)
+RANGED_FETCH_MIN_KBPS = _seconds_env("RANGED_FETCH_MIN_KBPS", 100.0)
+RANGED_FETCH_WINDOW_SECONDS = 60.0
+RANGED_FETCH_GRACE_SECONDS = 90.0
+
+
+def _own_ffmpeg(marker):
+    """Pids of this process's ffmpeg children whose command line holds
+    ``marker`` (the job's directory). Linux only: [] anywhere else."""
+    found = []
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                stat = f.read().decode("utf-8", "replace")
+            # "pid (comm) state ppid ...": comm may hold spaces and brackets.
+            if int(stat.rsplit(")", 1)[1].split()[1]) != me:
+                continue
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except (OSError, ValueError, IndexError):
+            continue
+        if (argv and os.path.basename(argv[0]).startswith(b"ffmpeg")
+                and any(marker.encode() in a for a in argv)):
+            found.append(int(name))
+    return found
+
+
+class RangedFetchGuard:
+    """Ends a ranged fetch that lasts too long or comes in too slowly.
+
+    ffmpeg is interrupted, not killed: it closes the file it was writing, so
+    the part that came in is a whole video, checked like one whose stream
+    dropped. Fail-open: with nothing to measure or nobody to stop, the fetch
+    runs as it always did."""
+
+    def __init__(self, directory, max_seconds=None, min_kbps=None, clock=time.monotonic):
+        self.directory = directory
+        self.max_seconds = RANGED_FETCH_MAX_SECONDS if max_seconds is None else max_seconds
+        self.min_kbps = RANGED_FETCH_MIN_KBPS if min_kbps is None else min_kbps
+        self.clock = clock
+        self.fired = None                # why it ended the fetch, once it did
+        self._samples = []               # (seconds since the start, bytes on disk)
+        self._done = threading.Event()
+        self._thread = None
+
+    def _size(self):
+        total = 0
+        try:
+            for name in os.listdir(self.directory):
+                if name.endswith(".part"):
+                    total += os.path.getsize(os.path.join(self.directory, name))
+        except OSError:
+            pass
+        return total
+
+    def verdict(self, elapsed, size):
+        """Why the fetch must end now, or None. ``size``: bytes on disk."""
+        self._samples.append((elapsed, size))
+        if self.max_seconds and elapsed >= self.max_seconds:
+            return f"still fetching after {elapsed:.0f}s"
+        if not self.min_kbps or elapsed < RANGED_FETCH_GRACE_SECONDS:
+            return None
+        # The oldest sample inside the window, against now.
+        then = [x for x in self._samples if elapsed - x[0] <= RANGED_FETCH_WINDOW_SECONDS][0]
+        span = elapsed - then[0]
+        if span < RANGED_FETCH_WINDOW_SECONDS * 0.75:
+            return None
+        rate = (size - then[1]) / 1024.0 / span
+        if rate < self.min_kbps:
+            return f"coming in at {rate:.0f} KB/s"
+        return None
+
+    def _stop_ffmpeg(self):
+        pids = _own_ffmpeg(self.directory)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+        return pids
+
+    def _run(self):
+        start = self.clock()
+        while not self._done.wait(5.0):
+            why = self.verdict(self.clock() - start, self._size())
+            if why is None:
+                continue
+            if not self._stop_ffmpeg():
+                continue                 # nobody to stop (yet): look again
+            self.fired = why
+            print(f"⏱️ Ranged fetch {why}: ending it and keeping what came in.", flush=True)
+            # One that ignores the interrupt is killed: the attempt then fails
+            # like any other and the next route is tried.
+            if not self._done.wait(30.0):
+                for pid in _own_ffmpeg(self.directory):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            return
+
+    def __enter__(self):
+        if self.max_seconds or self.min_kbps:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        return False
+
+
+def exit_refused(err) -> bool:
+    """A proxy answered the CONNECT itself with a refusal (a provider that does
+    not carry that site, an ACL): the site was never reached, so the failure
+    says nothing about the video and another exit may open the tunnel."""
+    e = str(err or "").lower()
+    return "tunnel connection failed" in e
+
+
+def transient_connection(err) -> bool:
+    """The connection never came up (no route for the address family the
+    resolver picked, a reset, a name that did not resolve that second): the
+    same request a moment later usually goes through."""
+    e = str(err or "").lower()
+    return any(k in e for k in (
+        "network is unreachable", "failed to establish a new connection",
+        "connection reset", "temporary failure in name resolution",
+        "name or service not known", "remote end closed connection"))
 
 
 def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
@@ -712,8 +1035,10 @@ def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
     would only add latency and more hits on IPs YouTube is scoring. Ignored
     without a paid proxy: the statics are then all there is.
 
-    ``youtube=False`` (a direct file URL): the server's own IP first, then one
-    static proxy as the only fallback; the paid per-GB proxy is never used.
+    ``youtube=False`` (a direct file URL, another site): the server's own IP
+    first, then the static proxies; the paid per-GB proxy is never used. The
+    caller stops at the first static that reaches the site: the next one is
+    only for an exit that refuses the tunnel (``exit_refused``).
 
     Cheapest bandwidth first: the server's own IP, then the flat-rate static
     ISP proxies (uncapped 1080p, free bytes), then the per-GB paid proxy
@@ -722,8 +1047,8 @@ def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
     ``capped`` marks attempts whose bytes are billed per GB."""
     if not youtube:
         plan = [('direct', False, None)]
-        if statics:
-            plan.append(('static-fallback', False, statics[0]))
+        for i, static in enumerate(statics):
+            plan.append(('static-fallback' + (str(i + 1) if i else ''), False, static))
         return plan
     if skip_statics and paid:
         statics, direct_first = [], False
@@ -756,7 +1081,8 @@ def _file_stamp(path):
         return None
 
 
-def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.0):
+def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.0,
+                        exact=False):
     """Cut ``input_video`` down to its first ``max_minutes`` minutes, in place.
 
     With ``start_seconds`` (``SOURCE_START_SECONDS``: a stretch the user picked
@@ -775,6 +1101,12 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
     Stream copy first (seconds, no quality loss; the cut lands on a packet
     boundary a fraction of a second past N). If the container refuses a copy
     the fallback re-encodes, which is slow but rare.
+
+    ``exact=True`` re-encodes a cut from ``start_seconds`` instead of copying:
+    a copy starts on the keyframe before the start, so the file's 0 is not
+    exactly that source second. A light-source job (light_source.py) needs it
+    exact: its full-quality windows are fetched at the file's times plus the
+    start, and must match it frame for frame.
 
     ``safety=True`` is the whole-video case (``SOURCE_CAP_MINUTES``): the
     reservation covered the duration the metering probe saw, rounded up, and
@@ -809,8 +1141,19 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
         cap.release()
     except Exception:
         duration = 0.0
-    if not start and duration and duration <= secs + (30.0 if safety else 1.0):
-        return input_video
+    tolerance = 30.0 if safety else 1.0
+    if not start and (not duration or duration <= secs + tolerance):
+        # OpenCV's frame count comes from the header, which can claim a
+        # minute for an hour of video: before leaving a file uncut, read its
+        # packets (a stream copy into nothing, no decoding).
+        try:
+            import upload_media
+            measured, _ = upload_media.stream_seconds(input_video)
+        except Exception:
+            measured = 0.0
+        duration = max(duration, measured)
+        if duration and duration <= secs + tolerance:
+            return input_video
     if safety and not duration:
         return input_video
     root, ext = os.path.splitext(input_video)
@@ -819,6 +1162,8 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
         ["-c", "copy"],
         ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "160k"],
     ]
+    if exact and start:
+        attempts = attempts[1:]
     for codec_args in attempts:
         seek = ["-ss", f"{start:.3f}"] if start else []
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *seek, "-i", input_video,
@@ -853,6 +1198,29 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
     raise RuntimeError(f"could not cut the source to its first {float(max_minutes):g} minutes")
 
 
+def cut_to_reserved(path, exact=False):
+    """``path`` cut to what the job reserved: the picked stretch or first
+    minutes (``MAX_SOURCE_MINUTES``/``SOURCE_START_SECONDS``), else the safety
+    cap of a whole-video job (``SOURCE_CAP_MINUTES``)."""
+    if os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        return cap_source_duration(path, os.environ["MAX_SOURCE_MINUTES"],
+                                   start_seconds=os.environ.get("SOURCE_START_SECONDS", 0),
+                                   exact=exact)
+    if os.environ.get("SOURCE_CAP_MINUTES", "").strip():
+        return cap_source_duration(path, os.environ["SOURCE_CAP_MINUTES"], safety=True)
+    return path
+
+
+def reserved_offset() -> float:
+    """The source second at a partial job's 0 (``SOURCE_START_SECONDS``)."""
+    if not os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        return 0.0
+    try:
+        return max(0.0, float(os.environ.get("SOURCE_START_SECONDS", 0) or 0))
+    except ValueError:
+        return 0.0
+
+
 AGE_RESTRICTED_MESSAGE = ("This video is age-restricted on YouTube and could not be "
                           "opened. Download it and upload the file instead.")
 
@@ -869,12 +1237,21 @@ def _content_block(error_text):
 
 
 def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
-                           cap_minutes=None, route_out=None, use_cache=False):
+                           cap_minutes=None, route_out=None, use_cache=False,
+                           light=False, light_out=None):
     """Download ``url`` with only public addresses resolvable (ssrf_guard): the
     checked URL is not the only one yt-dlp talks to (redirects, URLs read out
-    of an extracted page, a DNS answer that changes after the check)."""
+    of an extracted page, a DNS answer that changes after the check).
+
+    ``light``: a light copy instead of the whole source (light_source.py).
+    ``light_out`` (a dict) then says what came back: ``mode`` "light" with the
+    ``handle`` the windows are fetched from (None for a cached light copy), or
+    "full" when a whole copy was at hand anyway (the download cache)."""
     import ssrf_guard
     import source_cache
+    if light and is_youtube_url(url) and cap_minutes is None:
+        return _download_light(url, output_dir, allow_paid=allow_paid, route_out=route_out,
+                               use_cache=use_cache, light_out=light_out)
     # A YouTube video another job downloaded whole in the last hours is taken
     # from the download cache: no YouTube request, no account spent
     # (source_cache.py). Only for a job process (``use_cache``): a miss can
@@ -887,7 +1264,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         with ssrf_guard.guarded():
             return _download_youtube_video(url, output_dir, on_audio=on_audio,
                                            allow_paid=allow_paid, cap_minutes=cap_minutes,
-                                           route_out=route_out)
+                                           route_out=route_out, may_wait=use_cache)
     hit = source_cache.fetch(url, output_dir)
     if hit is None:
         with source_cache.claim(url):
@@ -898,7 +1275,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 with ssrf_guard.guarded():
                     path, title = _download_youtube_video(
                         url, output_dir, on_audio=on_audio, allow_paid=allow_paid,
-                        cap_minutes=cap_minutes, route_out=route)
+                        cap_minutes=cap_minutes, route_out=route, may_wait=True)
                 if source_cache.is_whole_free_download(route):
                     source_cache.store(url, path, title)
                 return path, title
@@ -910,8 +1287,342 @@ def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
 
 
 
+def _download_light(url, output_dir, allow_paid, route_out, use_cache, light_out):
+    """The light copy of a YouTube source, through the usual routes and the
+    download cache's light entries. A whole copy already cached costs nothing
+    and wins: the job renders from it as any other."""
+    import ssrf_guard
+    import source_cache
+    out = light_out if isinstance(light_out, dict) else {}
+    cacheable = use_cache and source_cache.enabled() and bool(source_cache.video_id(url))
+    if cacheable and source_cache.has(url):
+        out["mode"] = "full"
+        return download_youtube_video(url, output_dir, allow_paid=allow_paid,
+                                      route_out=route_out, use_cache=True)
+    route = route_out if isinstance(route_out, dict) else {}
+    # A cached light copy brings no extraction with it: the windows are then
+    # fetched with the one this video's probe left (_window_route). With none
+    # left, a fresh light copy (and its extraction) costs a fraction of the
+    # whole download the windows would otherwise fall back to.
+    if cacheable and _window_route(url, None) is None:
+        cacheable = False
+    if cacheable:
+        hit = source_cache.fetch_light(url, output_dir)
+        if hit is None:
+            with source_cache.claim_light(url):
+                hit = source_cache.fetch_light(url, output_dir)
+                if hit is None:
+                    with ssrf_guard.guarded():
+                        path, title = _download_youtube_video(
+                            url, output_dir, allow_paid=allow_paid, route_out=route,
+                            may_wait=True, light_out=out)
+                    if route.get("winner") and not route.get("ranged"):
+                        source_cache.store_light(url, path, title)
+                    return path, title
+        out.update(mode="light", handle=None)
+        route.clear()
+        route.update({"winner": "cache-light", "paid_bytes": 0, "attempts": [], "light": True})
+        print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
+        return hit
+    with ssrf_guard.guarded():
+        return _download_youtube_video(url, output_dir, allow_paid=allow_paid,
+                                       route_out=route, may_wait=use_cache, light_out=out)
+
+
+def _window_route(url, handle):
+    """``(info, proxy, paid)`` the windows are fetched with: the extraction the
+    light copy came from, else the one this video's probe kept (same exit,
+    never the per-GB proxy). None when there is neither."""
+    if handle and isinstance(handle.get("info"), dict):
+        return handle["info"], handle.get("proxy"), bool(handle.get("paid"))
+    try:
+        import source_cache
+        kept = source_cache.info_get(url, need_seconds=600)
+        if not kept:
+            return None
+        statics = [p.strip() for p in os.environ.get("STATIC_PROXY_URLS", "").split(",")
+                   if p.strip()]
+        for proxy in [None] + statics:
+            if source_cache.route_key(proxy) == kept["route"]:
+                return kept["info"], proxy, False
+    except Exception:
+        pass
+    return None
+
+
+def fetch_light_windows(url, handle, light_copy, clips, duration, output_dir, route=None,
+                        spans=None, offset=0.0):
+    """Fetch the full-quality windows around ``clips`` (light_source.py).
+
+    Returns the job's ``light_source.Windows``, or None when they could not
+    all be fetched: the caller then downloads the whole source as before.
+    ``route`` (the download's PROXY_ROUTE summary) gets the windows' bytes, so
+    the ledger and the static proxies' budget count them. ``offset``: the
+    source second at the light copy's 0 (a partial job's picked stretch): the
+    clips, the plan and the windows are in the light copy's times, the stream
+    is read at those times plus the offset."""
+    import copy as _copy
+    import light_source
+    import ssrf_guard
+    if spans is None:
+        spans = light_source.plan_windows(clips, duration)
+    if not spans or len(spans) > light_source.MAX_WINDOWS:
+        return None
+    picked = _window_route(url, handle)
+    if picked is None:
+        print("   ℹ️ No extraction to fetch the clip windows from.")
+        return None
+    info, proxy, paid = picked
+    statics = [p.strip() for p in os.environ.get("STATIC_PROXY_URLS", "").split(",") if p.strip()]
+    started = time.time()
+    fetched, total = [], 0
+    ok = False
+    err = None
+    hls = False
+    try:
+        with ssrf_guard.guarded():
+            opts = {"quiet": True, "no_warnings": True, "proxy": proxy or "",
+                    "format": light_source.window_format(720 if paid else 1080)}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                res = ydl.process_ie_result(_copy.deepcopy(info), download=False)
+                fmt = (res.get("requested_formats") or [res])[0]
+                if not fmt.get("url"):
+                    raise light_source.WindowFetchError("no full-quality stream link")
+                from yt_dlp.networking import Request
+                headers = dict(fmt.get("http_headers") or {})
+                # No DASH stream for this video: the HLS one (light_source).
+                hls = str(fmt.get("protocol") or "").startswith("m3u8")
+
+                def _get(first, last):
+                    req = Request(fmt["url"], headers={**headers, "Range": f"bytes={first}-{last}"})
+                    with ydl.urlopen(req) as resp:
+                        return resp.read()
+
+                def _get_whole(link):
+                    with ydl.urlopen(Request(link, headers=headers)) as resp:
+                        return resp.read()
+
+                segments = None
+                sidx_index = None
+                if hls:
+                    playlist = _get_whole(fmt["url"])
+                    total += len(playlist)
+                    segments = light_source.parse_m3u8(
+                        playlist.decode("utf-8", "replace"), fmt["url"])
+                else:
+                    init_bytes, dash_segs, head_n = light_source.fetch_sidx_index(_get)
+                    total += head_n
+                    sidx_index = (init_bytes, dash_segs)
+
+                def _fetch_one(item):
+                    k, (s, e) = item
+                    part = os.path.join(output_dir, f".light-part-{k}.{'ts' if hls else 'mp4'}")
+                    out = os.path.join(output_dir, f"{light_source.WINDOW_PREFIX}{k}.mp4")
+                    try:
+                        if hls:
+                            s0, s1, n = light_source.fetch_window_hls(
+                                _get_whole, segments, s + offset, e + offset, part)
+                        else:
+                            s0, s1, n = light_source.fetch_window_video(
+                                _get, s + offset, e + offset, part, index=sidx_index)
+                        s0, s1 = s0 - offset, s1 - offset
+                        light_source.mux_window(part, light_copy, s0, s1, out)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.remove(part)
+                    return k, {"file": out, "start": s0, "end": s1, "bytes": n}
+
+                try:
+                    win_workers = max(1, int(os.environ.get("LIGHT_WINDOW_WORKERS", "6") or 6))
+                except ValueError:
+                    win_workers = 6
+                items = list(enumerate(spans))
+                if win_workers > 1 and len(items) > 1:
+                    results = [None] * len(items)
+                    with ThreadPoolExecutor(max_workers=min(win_workers, len(items))) as ex:
+                        futs = [ex.submit(_fetch_one, it) for it in items]
+                        first_err = None
+                        for fut in futs:
+                            try:
+                                k, entry = fut.result()
+                                results[k] = entry
+                                fetched.append(entry)
+                                total += entry["bytes"]
+                            except Exception as exc:
+                                if first_err is None:
+                                    first_err = exc
+                        if first_err is not None:
+                            raise first_err
+                    fetched = [r for r in results if r is not None]
+                else:
+                    for it in items:
+                        _k, entry = _fetch_one(it)
+                        total += entry["bytes"]
+                        fetched.append(entry)
+        ok = True
+    except Exception as e:
+        err = f"{type(e).__name__}: {str(e)[:200]}"
+        print(f"   ⚠️ Clip windows not fetched ({err}): downloading the whole source.")
+        for w in fetched:
+            with contextlib.suppress(OSError):
+                os.remove(w["file"])
+    secs = sum(w["end"] - w["start"] for w in fetched)
+    if isinstance(route, dict):
+        attempt = {"label": "light-windows", "ok": ok, "bytes": total, "paid": paid,
+                   "static": bool(proxy) and proxy in statics}
+        if err:
+            attempt["error"] = err
+        route.setdefault("attempts", []).append(attempt)
+        if paid:
+            route["paid_bytes"] = int(route.get("paid_bytes") or 0) + total
+        route["bytes_total"] = int(route.get("bytes_total") or 0) + total
+        route["light"] = {"windows": len(fetched), "window_s": round(secs, 1),
+                          "window_bytes": total, "source_s": round(float(duration or 0), 1),
+                          "wall_s": round(time.time() - started, 1), "ok": ok, "hls": hls}
+        print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
+        if route.get("paid_bytes"):
+            print(f"PROXY_BYTES={int(route['paid_bytes'])}")
+    if not ok:
+        return None
+    light_source.write_plan(output_dir, light_copy, fetched)
+    print(f"🎯 Fetched {len(fetched)} full-quality window(s), {secs:.0f}s of "
+          f"{float(duration or 0):.0f}s, {total / 1e6:.1f} MB in {time.time() - started:.1f}s.")
+    return light_source.read_plan(output_dir)["windows"]
+
+
+def save_light_handle(output_dir, handle, light_copy, route):
+    """Keep what the windows of a light copy are fetched with, for a worker's
+    job (``--prepare-only``): the extraction and which exit it came through,
+    as a route key (never the proxy URL: it carries credentials). A dot file
+    of this host's job directory, never sent anywhere."""
+    import light_source
+    import source_cache
+    if not handle or not isinstance(handle.get("info"), dict):
+        return False
+    data = {"route": source_cache.route_key(handle.get("proxy")), "paid": bool(handle.get("paid")),
+            "source": os.path.basename(light_copy), "download_route": route or {},
+            "offset": float(reserved_offset()), "info": handle["info"]}
+    write_json_atomic(os.path.join(output_dir, light_source.HANDLE_FILE), data)
+    return True
+
+
+def load_light_handle(output_dir):
+    """``(handle, light copy path, download route)`` saved by
+    ``save_light_handle``, with the exit found again among this host's own
+    routes, or None."""
+    import light_source
+    import source_cache
+    try:
+        with open(os.path.join(output_dir, light_source.HANDLE_FILE)) as f:
+            data = json.load(f)
+        info, key = data["info"], str(data["route"])
+        source = os.path.basename(str(data["source"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(info, dict) or not source or source.startswith("."):
+        return None
+    try:
+        offset = float(data.get("offset") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= offset < 10 ** 6):
+        return None
+    paid = (os.environ.get("PROXY_URL", "").strip() or None) if data.get("paid") else None
+    routes = [None] + [p.strip() for p in os.environ.get("STATIC_PROXY_URLS", "").split(",")
+                       if p.strip()] + ([paid] if paid else [])
+    for proxy in routes:
+        if source_cache.route_key(proxy) == key:
+            route = data.get("download_route") if isinstance(data.get("download_route"), dict) else {}
+            return ({"info": info, "proxy": proxy, "paid": bool(data.get("paid")) and proxy == paid,
+                     "offset": offset},
+                    os.path.join(output_dir, source), route)
+    return None
+
+
+def fetch_windows_for_worker(url, output_dir):
+    """``main.py --fetch-windows``: the windows a remote worker asked for
+    (light_source.WANT_FILE), fetched here with the job's saved extraction.
+    Exit code 0 when the plan is written."""
+    import light_source
+    loaded = load_light_handle(output_dir)
+    spans = light_source.read_want(output_dir)
+    if loaded is None or not spans:
+        print("❌ Nothing to fetch the windows with.")
+        return 1
+    handle, light_copy, route = loaded
+    if not os.path.isfile(light_copy):
+        print("❌ The light copy is gone.")
+        return 1
+    windows = fetch_light_windows(url, handle, light_copy, None, _media_seconds(light_copy),
+                                  output_dir, route=dict(route), spans=spans,
+                                  offset=float(handle.get("offset") or 0))
+    return 0 if windows is not None else 1
+
+
+def wait_for_remote_windows(output_dir, spans, timeout=None):
+    """On a remote worker: ask (through worker.py) for the windows, then wait
+    for them to land in ``output_dir``. ``light_source.Windows`` or None."""
+    import light_source
+    timeout = float(os.environ.get("LIGHT_WINDOWS_WAIT_SECONDS", "900")) if timeout is None else timeout
+    failed = os.path.join(output_dir, light_source.FAILED_FILE)
+    with contextlib.suppress(OSError):
+        os.remove(failed)
+    print("LIGHT_WINDOWS_WANTED " + json.dumps([[round(s, 3), round(e, 3)] for s, e in spans]),
+          flush=True)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(failed):
+            return None
+        # worker.py writes the plan last, once every window file is in.
+        plan = light_source.read_plan(output_dir)
+        if plan is not None:
+            return plan["windows"]
+        time.sleep(1)
+    return None
+
+
+def _stored_extraction(url, attempts, paid_proxy, need_seconds=0):
+    """``(label, extractor args, format, proxy, cookies, info)``: the attempt
+    that can download from the extraction this video's probe kept
+    (``source_cache.info_get``), or None.
+
+    The same exit as the probe (media links are bound to the address that
+    asked for them), the same client list, and never the per-GB proxy.
+    ``need_seconds``: how long the links must still live past the usual
+    margin (the length of a ranged fetch). The attempt comes back without the
+    cookies: nothing in it is a request of the account. What
+    comes back is yt-dlp's own result, written by this host's probe into a
+    dot directory nothing else writes."""
+    try:
+        import source_cache
+        if not is_youtube_url(url):
+            return None
+        kept = source_cache.info_get(url, need_seconds=need_seconds)
+        if not kept:
+            return None
+        want = json.dumps(kept.get("args"), sort_keys=True)
+        for label, ea, fmt, proxy, cookies in attempts:
+            if paid_proxy and proxy == paid_proxy:
+                continue
+            if (source_cache.route_key(proxy) == kept["route"]
+                    and json.dumps(ea, sort_keys=True) == want):
+                return label, ea, fmt, proxy, False, kept["info"]
+    except Exception:
+        pass
+    return None
+
+
+def _forget_extraction(url):
+    try:
+        import source_cache
+        source_cache.info_drop(url)
+    except Exception:
+        pass
+
+
 def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
-                            cap_minutes=None, route_out=None):
+                            cap_minutes=None, route_out=None, may_wait=False,
+                            light_out=None):
     """
     Downloads a YouTube video using yt-dlp.
     Returns the path to the downloaded video and the video title.
@@ -930,6 +1641,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # SSRF guard: block non-http(s) schemes and private/loopback/metadata hosts
     # before handing the URL to yt-dlp.
     from security_utils import assert_public_url
+    import ssrf_guard
     assert_public_url(url)
     # Throwaway hosts agents fall back to (tmpfiles.org) hand out short-lived
     # signed links; refresh through the host's page so yt-dlp gets the file.
@@ -940,6 +1652,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     reason = youtube_non_video_reason(url)
     if reason:
         raise NotASingleVideo(f"This link is {reason}.")
+    # The one video the link names, which is what the cache files it under.
+    import source_cache
+    url = source_cache.canonical_url(url)
 
     print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
     print("📥 Downloading video from YouTube...")
@@ -948,16 +1663,29 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # The account this video uses (one of YOUTUBE_COOKIES, YOUTUBE_COOKIES_2,
     # ...), as a private cookie file. Never print its CONTENT: it is a live
     # YouTube session.
+    # With every account resting, a job's download waits for one to wake
+    # instead of asking a limited one again (yt_account.REST_WAIT). Not a
+    # download that runs inside the API (``may_wait`` False): its caller is
+    # somebody waiting on a request.
+    if may_wait and is_youtube_url(url):
+        yt_account.wait_for_awake(say=lambda left: print(
+            f"⏳ Every YouTube account is resting: waiting up to {left / 60:.0f} min for one."))
     yt_session = yt_account.Session()
     cookies_path = yt_session.path
     if cookies_path:
         print(f"🍪 Using YouTube account {yt_session.account + 1} of "
               f"{len(yt_account.accounts())}.")
+    elif yt_account.accounts():
+        print("⚠️ YouTube signed out every configured account: downloading without cookies.")
     else:
         print("⚠️ YOUTUBE_COOKIES env var not found.")
     
     # Optional HTTP proxy. Set PROXY_URL to route downloads through it; unset
-    # (self-host) goes direct as before.
+    # (self-host) goes direct as before. For plain links only, the ones its
+    # ledger counts (cloud/proxy_ledger.may_use_paid).
+    from urllib.parse import unquote
+    if re.search(r"[\x00-\x1f]", unquote(url)):
+        allow_paid = False
     _proxy = (os.environ.get("PROXY_URL", "").strip() or None) if allow_paid else None
     if _proxy:
         print("🌐 Using proxy for download.")
@@ -971,8 +1699,13 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     _statics = [p.strip() for p in
                 os.environ.get("STATIC_PROXY_URLS", "").split(",") if p.strip()]
     if _statics:
-        import random as _random
-        k = _random.randrange(len(_statics))
+        # The account's own exit first (yt_account.home_exit): each account
+        # leaves through the same address every time. With no account, any.
+        if cookies_path:
+            k = yt_account.home_exit(yt_session.account, len(_statics))
+        else:
+            import random as _random
+            k = _random.randrange(len(_statics))
         _statics = _statics[k:] + _statics[:k]
         print(f"🌐 {len(_statics)} static ISP proxies configured.")
 
@@ -1033,6 +1766,7 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # Wire bytes actually pulled through the (paid) proxy, summed across
     # fragments/streams. Reported to app.py via the PROXY_BYTES= line below.
     _dl_bytes = {"total": 0, "partial": 0}
+    _extracted = {}
 
     def _progress_hook(d):
         if d.get('status') == 'downloading':
@@ -1054,6 +1788,9 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # proxy and a job stuck downloading for tens of minutes. Past the cap (or
     # with no known duration) only the paid range plus a margin is fetched;
     # cap_source_duration still makes the exact cut afterwards.
+    # A link of another site: fetched by yt-dlp's own downloaders only, never
+    # ranged (GENERIC_SOURCE_MBPS).
+    _generic = not is_youtube_url(url)
     _range_cap = None
     if cap_minutes is not None:
         _range_cap = float(cap_minutes) * 60.0 + 60.0
@@ -1084,7 +1821,17 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             }
             # Own thread: the guard is per thread, so it is entered again here.
             import ssrf_guard
-            with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
+            scope = contextlib.ExitStack()
+            if _generic:
+                # As the download itself (_attempt): own downloaders only, no
+                # infrastructure but this route's proxy, the same budget.
+                scope.enter_context(ssrf_guard.exempt_only([proxy] if proxy else []))
+                scope.enter_context(ssrf_guard.native_fetch_only())
+                opts['external_downloader'] = {'default': 'native'}
+                if _range_cap:
+                    opts['progress_hooks'] = [_byte_budget_hook(
+                        generic_byte_budget(_range_cap, info.get('duration')))]
+            with scope, ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.process_ie_result(copy.deepcopy(info), download=True)
             path = ((res.get('requested_downloads') or [{}])[0].get('filepath')
                     or res.get('filepath'))
@@ -1095,7 +1842,18 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             print(f"   ℹ️ Early audio skipped ({type(e).__name__}: {e}) — "
                   f"transcribing once the video is in.")
 
-    def _attempt(extractor_args, fmt, proxy, cookies=True):
+    def _attempt(extractor_args, fmt, proxy, cookies=True, info=None):
+        if not _generic:
+            return _fetch(extractor_args, fmt, proxy, cookies, info)
+        # A link of another site: yt-dlp's own downloaders only, and of the
+        # infrastructure only this route's proxy resolves (a redirect to the
+        # PO-token provider or another proxy is refused like any internal
+        # address).
+        import ssrf_guard
+        with ssrf_guard.exempt_only([proxy] if proxy else []), ssrf_guard.native_fetch_only():
+            return _fetch(extractor_args, fmt, proxy, cookies, info)
+
+    def _fetch(extractor_args, fmt, proxy, cookies=True, info=None):
         _dl_bytes["total"] = 0
         _dl_bytes["partial"] = 0
         # Extracted ONCE, unprocessed, and handed to the download below: a
@@ -1104,9 +1862,15 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # An extraction that sends the account's cookies takes one of the
         # account's slots and keeps its distance from the previous one
         # (yt_account): the account's request budget is shared by every job.
-        with (yt_session.request() if (cookies and cookies_path) else contextlib.nullcontext()):
-            with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
-                info = ydl.extract_info(url, download=False, process=False)
+        # ``info``: the extraction the probe of this video left behind
+        # (_stored_extraction): nothing is asked of YouTube but the media.
+        if info is None:
+            with (yt_session.request() if (cookies and cookies_path) else contextlib.nullcontext()):
+                with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
+                    info = ydl.extract_info(url, download=False, process=False)
+        # The answer this attempt downloads from: a light copy's windows come
+        # from the same links, through the same exit, asking nobody again.
+        _extracted.update(info=info, proxy=proxy)
         # Media URLs another program will fetch (ffmpeg on a ranged or HLS
         # download) resolve outside the Python guard: check them here. YouTube's
         # own CDN hosts are skipped (dozens of them, never internal).
@@ -1120,9 +1884,16 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         # on a 19-min cap took 8 min ranged against ~30 s whole (prod,
         # 25-sep-2026); a finished 6.7 h livestream is ~13 GB whole.
         ranged = False
-        if _range_cap:
+        budget = None
+        # A light copy is fetched whole (a tenth of the bytes) and cut after:
+        # a ranged fetch crawls through ffmpeg and may be cut short.
+        if _range_cap and not isinstance(light_out, dict):
             _dur = info.get('duration')
-            ranged = not _dur or float(_dur) > max(3 * _range_cap, _range_cap + 2700)
+            if _generic:
+                # Never through ffmpeg: whole, natively, up to a byte budget.
+                budget = generic_byte_budget(_range_cap, _dur)
+            else:
+                ranged = not _dur or float(_dur) > max(3 * _range_cap, _range_cap + 2700)
         # Once per download, and not on the per-GB proxy (that is paid bytes,
         # and it is the last resort anyway). Not for a ranged download either:
         # the early audio would be the whole source.
@@ -1141,17 +1912,82 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             'merge_output_format': 'mp4', 'overwrites': True,
             'progress_hooks': [_progress_hook],
         }
+        if _generic:
+            # HLS through yt-dlp's own downloader, never ffmpeg's; what still
+            # needs a program raises (ssrf_guard.native_fetch_only).
+            dl_opts['external_downloader'] = {'default': 'native'}
+            if budget:
+                dl_opts['progress_hooks'] = [_progress_hook,
+                                             _byte_budget_hook(budget, seconds=_range_cap)]
         _dl_bytes["ranged"] = ranged
+        # What a ranged fetch must bring back: the whole range when the source
+        # is known to be longer (always, when ranged with a duration).
+        _dl_bytes["want_seconds"] = (_range_cap if ranged and info.get('duration') else 0)
         if ranged:
             from yt_dlp.utils import download_range_func
             dl_opts['download_ranges'] = download_range_func(None, [(0, _range_cap)])
             print(f"✂️ Source is {'of unknown length' if not info.get('duration') else 'longer than the paid minutes'}"
                   f": downloading only the first {_range_cap / 60:.0f} min.")
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            if info.get('_type', 'video') == 'video' and info.get('formats'):
-                ydl.process_ie_result(info, download=True)
-            else:
-                ydl.download([url])
+        guard = RangedFetchGuard(output_dir) if ranged else None
+        final = os.path.join(output_dir, f'{sanitized}.mp4')
+        capped_files = None
+        try:
+            with (guard or contextlib.nullcontext()), yt_dlp.YoutubeDL(dl_opts) as ydl:
+                if info.get('_type', 'video') == 'video' and info.get('formats'):
+                    ydl.process_ie_result(info, download=True)
+                else:
+                    ydl.download([url])
+        except SourceByteCapReached as e:
+            # Only the names: the exception's frames hold the file yt-dlp was
+            # writing open until they go.
+            capped_files = list(e.files)
+        except Exception:
+            if not (guard and guard.fired):
+                raise
+            # Ended by the guard: ffmpeg closed the file under its working
+            # name, and to yt-dlp that is a failed download.
+            if not os.path.exists(final) and os.path.exists(final + ".part"):
+                os.replace(final + ".part", final)
+            # yt-dlp counted nothing for a download it calls failed: what is
+            # on disk came through this route (the per-GB ledger reads it).
+            if os.path.exists(final) and not (_dl_bytes["total"] + _dl_bytes["partial"]):
+                _dl_bytes["total"] = os.path.getsize(final)
+        if capped_files is not None:
+            import gc
+            gc.collect()
+            _dl_bytes["partial"] = 0
+            _dl_bytes["total"] = sum(os.path.getsize(p) for p in capped_files if os.path.exists(p))
+            print(f"✂️ Source is longer than the paid minutes: keeping the first "
+                  f"{_range_cap / 60:.0f} min of what came in.")
+            _keep_capped_part(capped_files, final, _range_cap)
+        if _generic:
+            # Whatever a link of another site brought in is opened by ffmpeg,
+            # ffprobe and OpenCV from here on (the file the caller picks: the
+            # title's .mp4): only as a plain media file.
+            import ssrf_guard
+            for name in os.listdir(output_dir):
+                path = os.path.join(output_dir, name)
+                if (name.startswith(sanitized) and name.endswith('.mp4')
+                        and os.path.isfile(path)):
+                    try:
+                        ssrf_guard.assert_plain_media_file(path)
+                    except ValueError as e:
+                        os.remove(path)
+                        raise GenericSourceRefused(str(e)) from e
+        slow = bool(guard and guard.fired)
+        want = _dl_bytes.get("want_seconds") or 0
+        if want or slow:
+            got = _media_seconds(final)
+            if slow and not got:
+                raise RuntimeError(f"Ranged fetch ended ({guard.fired}) with nothing usable")
+            if slow or ranged_cut_short(got, want):
+                err = RangedDownloadCutShort(
+                    f"Ranged download cut short: {got:.0f}s of {want:.0f}s"
+                    + (f" ({guard.fired})" if slow else ""))
+                err.sanitized = sanitized
+                # Fetched again, a slow one is slow again: it is kept at once.
+                err.slow = slow
+                raise err
         return sanitized
 
     # DIRECT_FIRST=1: try the server's own IP before spending proxy bandwidth.
@@ -1173,17 +2009,23 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     if _skip_statics and _proxy and is_youtube_url(url):
         print("🌐 The probe found the static IPs bot-checked for this video: "
               "downloading through the paid proxy directly.")
+    # A light copy (light_source.py): small video and the usual audio, on
+    # every route; the full quality comes later, only around the clips.
+    _light = isinstance(light_out, dict)
+    if _light:
+        import light_source
     attempts = [
         (label,
          fallback_args if label.startswith('fallback') else hd_args,
-         _hd_fmt_for(capped),
+         light_source.light_format() if _light else _hd_fmt_for(capped),
          proxy,
          not (label.startswith('fallback') and hd_args))
         for label, capped, proxy in plan_download_attempts(
             _direct_first, _statics, _proxy, bool(hd_args), youtube=is_youtube_url(url),
             skip_statics=_skip_statics)
     ]
-    if not is_youtube_url(url):
+    youtube = is_youtube_url(url)
+    if not youtube:
         print("🌐 Direct file URL: downloading from the server's own IP (no proxy).")
 
     sanitized_title = None
@@ -1193,11 +2035,52 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # below so app.py can keep a durable trail of WHY a job reached the paid
     # proxy (the container log rotates within the hour; see cloud/proxy_ledger).
     attempt_log = []
+    # Which exits are the flat-rate statics: their bytes count against the
+    # provider's fair-usage threshold (cloud/static_proxy_budget.py).
+    def _via_static(p):
+        return bool(p) and p in _statics
+    # The probe of this video asked YouTube the same question minutes ago and
+    # kept the answer (source_cache.info_put): downloading from it spends no
+    # request of a YouTube account. Only on the route that asked (media links
+    # are bound to its address) and with the same client list; when it does
+    # not work the attempts below run as if it had never been there.
+    short_before = False
+    stored = _stored_extraction(url, attempts, _proxy, need_seconds=_range_cap or 0)
+    if stored is not None:
+        label, ea, fmt, proxy, cookies, info = stored
+        try:
+            print(f"📥 Download attempt: {label} (extraction reused)")
+            sanitized_title = _attempt(ea, fmt, proxy, cookies, info=info)
+            attempt_log.append({"label": label, "ok": True, "paid": False, "reused": True,
+                                "static": _via_static(proxy),
+                                "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
+            print(f"✅ Download succeeded ({label}).")
+        except Exception as e:
+            # A cut-short range counts as this route's first try: the next
+            # attempt keeps what it gets (at most two long ranged fetches).
+            short_before = isinstance(e, RangedDownloadCutShort)
+            _forget_extraction(url)
+            if getattr(e, "slow", False):
+                # Ended for being slow: the part that came in is kept.
+                sanitized_title = e.sanitized
+                attempt_log.append({"label": label, "ok": True, "short": True, "slow": True,
+                                    "paid": False, "reused": True, "static": _via_static(proxy),
+                                    "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
+                print(f"⚠️  {e}: keeping the part that came in ({label}).")
+            else:
+                attempt_log.append({"label": label, "ok": False, "paid": False, "reused": True,
+                                    "static": _via_static(proxy),
+                                    "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
+                                    "error": str(e)[:300]})
+                print(f"⚠️  The reused extraction did not download ({str(e)[:160]}): asking YouTube again.")
+                sanitized_title = None
     account_limited = False
     # Age-restricted: every account tried said no (or nobody is signed in).
     age_refused = False
     skip_told = False
     for label, ea, fmt, proxy, cookies in attempts:
+        if sanitized_title is not None:
+            break                 # the reused extraction already has the file
         if cookies and cookies_path and yt_session.spent:
             # YouTube said twice for this video (or, during a cooldown, to
             # everybody) that the account is limited: one more request with
@@ -1221,6 +2104,11 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 print(f"📥 Download attempt: {label}" + (f" (retry {retry})" if retry else ""))
                 sanitized_title = _attempt(ea, fmt, proxy, cookies)
                 if cookies and cookies_path:
+                    if yt_session.signed_out():
+                        # It came through anonymously; the next videos
+                        # should not draw this account.
+                        print(f"🔒 YouTube ended the session of account "
+                              f"{yt_session.account + 1}: setting it aside.")
                     yt_session.ok()
                 # Only bytes through the PER-GB proxy cost money; direct and
                 # the flat-rate static proxies are free bandwidth for the
@@ -1228,16 +2116,43 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 used_proxy = proxy is not None and proxy == _proxy
                 attempt_log.append({"label": label, "ok": True,
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
-                                    "paid": used_proxy})
+                                    "paid": used_proxy, "static": _via_static(proxy)})
                 print(f"✅ Download succeeded ({label}).")
                 break
             except Exception as e:
+                slow = getattr(e, "slow", False)
+                if isinstance(e, RangedDownloadCutShort) and (retry == 1 or short_before or slow):
+                    # Cut short twice on this route, or ended for being slow:
+                    # keep what came in rather than walk the other routes (and
+                    # the per-GB proxy) for a range. The job is billed for the
+                    # source it got (app.py).
+                    sanitized_title = e.sanitized
+                    used_proxy = proxy is not None and proxy == _proxy
+                    entry = {"label": label, "ok": True, "short": True,
+                             "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
+                             "paid": used_proxy, "static": _via_static(proxy)}
+                    if slow:
+                        entry["slow"] = True
+                    attempt_log.append(entry)
+                    print(f"⚠️  {e}{'' if slow else ' again'}: keeping the part that came in ({label}).")
+                    break
                 last_err = e
                 attempt_log.append({"label": label, "ok": False,
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
                                     "paid": proxy is not None and proxy == _proxy,
+                                    "static": _via_static(proxy),
                                     "error": str(e)[:300]})
                 print(f"⚠️  Download attempt '{label}' failed: {str(e)[:200]}")
+                if cookies and cookies_path and yt_session.signed_out():
+                    # The request went out anonymously ("Sign in to confirm
+                    # you're not a bot" on every IP): another account, not
+                    # another route with these cookies, gets the video.
+                    print(f"🔒 YouTube ended the session of account "
+                          f"{yt_session.account + 1}: setting it aside.")
+                    if yt_session.move_on():
+                        print(f"🔁 Moving this video to YouTube account "
+                              f"{yt_session.account + 1}.")
+                        break
                 if cookies and yt_account.is_rate_limit(str(e)):
                     account_limited = True
                     if yt_session.limited():
@@ -1255,11 +2170,35 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                     else:
                         age_refused = True
                     break
-                retryable = '403' in str(e) or 'Forbidden' in str(e)
+                if cookies and cookies_path and yt_account.is_drm(str(e)):
+                    # Protected formats only: that is what YouTube serves
+                    # some accounts for every video. Another account gets
+                    # this one on the next route; with none left the video
+                    # is protected for everybody and the attempts go on.
+                    if yt_session.drm_refused():
+                        print(f"🔁 YouTube serves this account protected formats: moving "
+                              f"the video to YouTube account {yt_session.account + 1}.")
+                        break
+                # An exit that refuses the tunnel answers the same a second
+                # time: the next route is the retry. A connection that never
+                # came up on a site without a paid route is worth one more go.
+                retryable = (('403' in str(e) or 'Forbidden' in str(e))
+                             and not exit_refused(e)) or (
+                                 not youtube and transient_connection(e)) or (
+                                 isinstance(e, RangedDownloadCutShort))
                 if not retryable or retry == 1:
                     break
                 time.sleep(3)
         if sanitized_title is not None:
+            break
+        if isinstance(last_err, (GenericSourceRefused, ssrf_guard.ExternalFetchRefused)):
+            # What the link leads to, not the route: every exit gets the same.
+            break
+        if (not youtube and proxy is not None and last_err is not None
+                and not exit_refused(last_err)):
+            # This exit reached the site and the download still failed:
+            # another exit gets the same answer. Only a refused tunnel moves
+            # on to the next static.
             break
         # The video itself is off limits: another route (or the paid proxy)
         # cannot change that, so stop instead of spending every attempt.
@@ -1324,7 +2263,16 @@ Technical Details: {str(last_err)}
         "attempts": attempt_log,
         # Only the paid minutes were fetched: not the whole source.
         "ranged": bool(_dl_bytes.get("ranged")),
+        # What the download cost in bytes against what it holds: the baseline
+        # for cutting the bytes a job fetches (bytes per second of source).
+        "bytes_total": sum(int(a.get("bytes") or 0) for a in attempt_log),
+        **_media_facts(downloaded_file),
     }
+    if _light:
+        route["light"] = True
+        light_out.update(mode="light", handle={
+            "info": _extracted.get("info"), "proxy": _extracted.get("proxy"),
+            "paid": bool(_proxy) and _extracted.get("proxy") == _proxy})
     if isinstance(route_out, dict):
         route_out.update(route)
     print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
@@ -1334,6 +2282,29 @@ Technical Details: {str(last_err)}
         print(f"PROXY_BYTES={paid_bytes}")
     print(f"✅ Video downloaded in {time.time() - step_start_time:.2f}s: {downloaded_file}")
     return downloaded_file, sanitized_title
+
+def _media_facts(path):
+    """{"file_bytes", "source_s", "height"} of a downloaded file, as plain
+    numbers for the PROXY_ROUTE trail; whatever cannot be read is left out."""
+    out = {}
+    try:
+        out["file_bytes"] = int(os.path.getsize(path))
+    except (OSError, TypeError):
+        return out
+    try:
+        cap = cv2.VideoCapture(path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0
+        cap.release()
+        if fps > 0 and frames > 0:
+            out["source_s"] = round(float(frames) / float(fps), 1)
+        if height > 0:
+            out["height"] = int(height)
+    except Exception:
+        pass
+    return out
+
 
 def finalize_clip_passthrough(input_video, final_output_video):
     """Keep the clip's native framing (for horizontal/16:9 output).
@@ -1377,10 +2348,13 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
     problem must never cost the user the clip they already paid for).
 
     ``plan_only`` writes the .ass but burns nothing: returns (vf,
-    generation_id) for auto_hook_clip to burn in the same pass as the hook.
+    generation_id, ass path) for auto_hook_clip to burn in the same pass as
+    the hook.
 
     ``mark`` (free plan): the same ffmpeg also writes the served ``wm_`` copy
-    of the captioned file, so mark_delivery finds it made.
+    of the captioned file, so mark_delivery finds it made. With CLEAN_LAZY=1
+    only that copy is encoded and the returned clean file is kept as a recipe
+    (clean_twin.py) until an upgrade or an edit asks for it.
     """
     if os.environ.get("AUTO_CAPTIONS", "1").strip() == "0":
         return None
@@ -1441,7 +2415,7 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 ass_path, alignment=style["alignment"], fontsize=style["font_size"],
                 font_name=style["font_name"], font_color=style["font_color"],
                 border_color=style["border_color"], border_width=style["border_width"])
-            return vf, generation_id
+            return vf, generation_id, ass_path
         marked = None
         if mark and os.path.exists(watermark_logo_path()):
             import watermarked
@@ -1453,7 +2427,7 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 alignment=style["alignment"], fontsize=style["font_size"],
                 font_name=style["font_name"], font_color=style["font_color"],
                 border_color=style["border_color"], border_width=style["border_width"],
-                mark=marked)
+                mark=marked, clean=not (marked and clean_twin.lazy()))
         except Exception:
             if marked and os.path.exists(marked[2]):
                 os.remove(marked[2])  # never serve a half-written wm_ copy
@@ -1479,7 +2453,7 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     hook problem must never cost the user the clip itself (same fail-open
     contract as auto_caption_clip).
 
-    ``captions`` = (vf, generation_id) from auto_caption_clip(plan_only=True):
+    ``captions`` = (vf, generation_id, ass) from auto_caption_clip(plan_only=True):
     the captioned ``subtitled_<id>_hooked_...`` file is written by the same
     ffmpeg, from the same decode, and its path lands in hook_config under
     "_captioned" (popped by the caller). If that combined pass fails, the hook
@@ -1515,7 +2489,7 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
                 config["y"] = result["y"]
 
         if captions:
-            vf, generation_id = captions
+            vf, generation_id, ass_path = captions
             captioned = os.path.join(
                 output_dir, f"subtitled_{generation_id}_{os.path.basename(out_path)}")
             marked = None
@@ -1525,8 +2499,8 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
                           os.path.join(output_dir, watermarked.marked_name(captioned)))
             try:
                 note(add_hook_to_video(clip_path, text, out_path, duration=seconds,
-                                       style=style, also=(vf, captioned), mark=marked,
-                                       **place))
+                                       style=style, also=(vf, captioned, ass_path), mark=marked,
+                                       clean=not (marked and clean_twin.lazy()), **place))
                 print(f"   🪝 Hook + 💬 captions burned in one pass ({style}, {seconds:g}s): {text}")
                 return out_path, {**config, "_captioned": captioned}
             except Exception as e:
@@ -1854,7 +2828,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     # Raw BGR frames stream down a pipe into ffmpeg, which encodes the silent
     # video track; the audio is muxed back in afterwards.
     encoder = subprocess.Popen(
-        ['ffmpeg', '-y',
+        ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-nostats',
          '-f', 'rawvideo', '-pix_fmt', 'bgr24',
          '-video_size', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}',
          '-framerate', str(fps), '-i', 'pipe:0',
@@ -1879,81 +2853,90 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     stage_seconds = {'detect': 0.0, 'write': 0.0}
     loop_started = time.time()
 
-    with tqdm(total=frame_total, desc="   Processing", file=sys.stdout) as pbar:
-        while reader.isOpened():
-            ret, frame = reader.read()
-            if not ret:
-                break
+    try:
+        with tqdm(total=frame_total, desc="   Processing", file=sys.stdout) as pbar:
+            while reader.isOpened():
+                ret, frame = reader.read()
+                if not ret:
+                    break
 
-            # Update Scene Index
-            if current_scene_index < len(scene_boundaries):
-                start_f, end_f = scene_boundaries[current_scene_index]
-                if frame_number >= end_f and current_scene_index < len(scene_boundaries) - 1:
-                    current_scene_index += 1
+                # Update Scene Index
+                if current_scene_index < len(scene_boundaries):
+                    start_f, end_f = scene_boundaries[current_scene_index]
+                    if frame_number >= end_f and current_scene_index < len(scene_boundaries) - 1:
+                        current_scene_index += 1
             
-            # Determine Strategy for current frame based on scene
-            current_strategy = scene_strategies[current_scene_index] if current_scene_index < len(scene_strategies) else 'TRACK'
+                # Determine Strategy for current frame based on scene
+                current_strategy = scene_strategies[current_scene_index] if current_scene_index < len(scene_strategies) else 'TRACK'
             
-            # Apply Strategy
-            if current_strategy == 'GENERAL':
-                # "Plano General" -> Blur Background + Fit Width
-                output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                # Apply Strategy
+                if current_strategy == 'GENERAL':
+                    # "Plano General" -> Blur Background + Fit Width
+                    output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
                 
-                # Reset cameraman/tracker so they don't drift while inactive
-                cameraman.current_center_x = original_width / 2
-                cameraman.target_center_x = original_width / 2
+                    # Reset cameraman/tracker so they don't drift while inactive
+                    cameraman.current_center_x = original_width / 2
+                    cameraman.target_center_x = original_width / 2
                 
-            else:
-                # "Single Speaker" -> Track & Crop
-
-                # Detect every Nth frame for performance (cameraman smooths in
-                # between); the much heavier YOLO fallback gets its own stride.
-                # Snap camera on scene change to avoid panning from previous scene position
-                is_scene_start = (frame_number == scene_boundaries[current_scene_index][0])
-                if is_scene_start and SCENE_CUT_RESET:
-                    speaker_tracker.reset()
-                    cameraman.begin_scene()
-
-                # Always detect on a cut, whatever the stride: the new shot's
-                # subject has to be found before the first frame is framed.
-                if frame_number % DETECT_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
-                    t_det = time.time()
-                    candidates = detect_face_candidates(frame)
-                    target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
-                    if target_box:
-                        cameraman.update_target(target_box)
-                    elif frame_number % YOLO_FALLBACK_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
-                        person_box = detect_person_yolo(frame)
-                        if person_box:
-                            cameraman.update_target(person_box)
-                    stage_seconds['detect'] += time.time() - t_det
-
-                x1, y1, x2, y2 = cameraman.get_crop_box(force_snap=is_scene_start)
-
-                # Crop
-                if y2 > y1 and x2 > x1:
-                    cropped = frame[y1:y2, x1:x2]
-                    output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
                 else:
-                    output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                    # "Single Speaker" -> Track & Crop
 
-            t_wr = time.time()
-            encoder.stdin.write(output_frame.tobytes())
-            stage_seconds['write'] += time.time() - t_wr
-            frame_number += 1
-            pbar.update(1)
+                    # Detect every Nth frame for performance (cameraman smooths in
+                    # between); the much heavier YOLO fallback gets its own stride.
+                    # Snap camera on scene change to avoid panning from previous scene position
+                    is_scene_start = (frame_number == scene_boundaries[current_scene_index][0])
+                    if is_scene_start and SCENE_CUT_RESET:
+                        speaker_tracker.reset()
+                        cameraman.begin_scene()
+
+                    # Always detect on a cut, whatever the stride: the new shot's
+                    # subject has to be found before the first frame is framed.
+                    if frame_number % DETECT_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
+                        t_det = time.time()
+                        candidates = detect_face_candidates(frame)
+                        target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
+                        if target_box:
+                            cameraman.update_target(target_box)
+                        elif frame_number % YOLO_FALLBACK_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
+                            person_box = detect_person_yolo(frame)
+                            if person_box:
+                                cameraman.update_target(person_box)
+                        stage_seconds['detect'] += time.time() - t_det
+
+                    x1, y1, x2, y2 = cameraman.get_crop_box(force_snap=is_scene_start)
+
+                    # Crop
+                    if y2 > y1 and x2 > x1:
+                        cropped = frame[y1:y2, x1:x2]
+                        output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+                t_wr = time.time()
+                encoder.stdin.write(output_frame.tobytes())
+                stage_seconds['write'] += time.time() - t_wr
+                frame_number += 1
+                pbar.update(1)
     
-    loop_total = time.time() - loop_started
-    other = loop_total - stage_seconds['detect'] - stage_seconds['write']
-    print(f"\n   ⏱️ Frame loop: {loop_total:.1f}s total — "
-          f"detect {stage_seconds['detect']:.1f}s, "
-          f"encode-wait {stage_seconds['write']:.1f}s, "
-          f"decode+render {other:.1f}s ({frame_number} frames)")
+        loop_total = time.time() - loop_started
+        other = loop_total - stage_seconds['detect'] - stage_seconds['write']
+        print(f"\n   ⏱️ Frame loop: {loop_total:.1f}s total — "
+              f"detect {stage_seconds['detect']:.1f}s, "
+              f"encode-wait {stage_seconds['write']:.1f}s, "
+              f"decode+render {other:.1f}s ({frame_number} frames)")
 
-    encoder.stdin.close()
-    encode_log = encoder.stderr.read().decode()
-    encoder.wait()
-    reader.release()
+        encoder.stdin.close()
+        encode_log = encoder.stderr.read().decode()
+        encoder.wait()
+    finally:
+        if encoder.poll() is None:
+            # The loop raised before the clean shutdown above: the encoder
+            # is still blocked on a pipe that will never close now. Kill it
+            # rather than leak a process, and always hand the decoder back.
+            encoder.kill()
+            with contextlib.suppress(Exception):
+                encoder.wait(timeout=10)
+        reader.release()
 
     if encoder.returncode != 0:
         print("\n   ❌ FFmpeg frame processing failed.")
@@ -2230,8 +3213,18 @@ def _run_gemini_stage(client, model_name, prompt, schema):
     """One schema-enforced model call with transient-error backoff.
     Returns (parsed_dict, cost_analysis).
 
-    With an OpenAI-compatible server configured (``llm_backend.active()``)
-    the call goes there instead of Gemini and ``client`` is unused; the
+    With ``LLM_ROUTE_CLIPS=xai`` (``llm_route``) the call is tried once on
+    xAI and, if that gives no valid answer or the spending guard says no,
+    answered by the Gemini code below with the same prompt and schema."""
+    if not llm_backend.active() and llm_route.wants("clips"):
+        return llm_route.run("clips", prompt, schema,
+                             lambda: _model_stage_call(client, model_name, prompt, schema))
+    return _model_stage_call(client, model_name, prompt, schema)
+
+
+def _model_stage_call(client, model_name, prompt, schema):
+    """Gemini (or, with ``llm_backend.active()``, the OpenAI-compatible
+    server; ``client`` is then unused) with the transient-error retries. The
     retry policy is shared because a local server has the same failure
     shapes (connection refused while the model loads, a truncated body,
     a 5xx from a busy vLLM)."""
@@ -2349,6 +3342,9 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             return None
         client = genai.Client(api_key=api_key)
         model_name = os.environ.get("GEMINI_MODEL") or 'gemini-3.1-flash-lite'
+        if llm_route.wants("clips"):
+            print(f"\U0001f916  Text passes routed to xAI ({llm_route.model_name()}), "
+                  f"{model_name} answering any call xAI does not.")
     print(f"\U0001f916  Model: {model_name} | language: {language}")
 
     # Full word list — ground truth for snapping cut points.
@@ -2402,10 +3398,30 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                 video_duration=video_duration, language=language,
                 windows_json=json.dumps(_payload(ws), ensure_ascii=False))
 
-        for batch in score_batches(windows, SCORE_BATCH):
-            scored.extend(_run_stage_split(
-                client, model_name, batch, _score_prompt,
-                gemini_worker.ScoreResponse, "windows", costs, "score"))
+        try:
+            llm_workers = max(1, int(os.environ.get(
+                "LLM_CONCURRENCY", "2" if llm_backend.active() else "6") or 1))
+        except ValueError:
+            llm_workers = 2 if llm_backend.active() else 6
+
+        batches = list(score_batches(windows, SCORE_BATCH))
+        if llm_workers > 1 and len(batches) > 1:
+            def _run_score_batch(batch):
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", local_costs, "score")
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(batches))) as ex:
+                for res, local_costs in ex.map(_run_score_batch, batches):
+                    scored.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for batch in batches:
+                scored.extend(_run_stage_split(
+                    client, model_name, batch, _score_prompt,
+                    gemini_worker.ScoreResponse, "windows", costs, "score"))
 
         # Shortlist the top windows; scale with duration so long videos surface
         # more candidates without exploding the detail call.
@@ -2424,7 +3440,14 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         print(f"   Shortlisted {len(shortlist)} window(s) for detail.")
 
         # --- Pass 2: detailed clip extraction on the shortlist ---
-        min_clips, max_clips = clip_count_targets(len(shortlist))
+        # One call for a shortlist one call can read, as always. A long
+        # source's longer shortlist goes in groups, each a stretch of the
+        # video asked for its own share: the count follows the length
+        # (clip_selection.detail_plan).
+        groups, bands, min_clips, max_clips = detail_plan(shortlist)
+        if len(groups) > 1:
+            print(f"   A long source: {len(groups)} detail calls, "
+                  f"{min_clips}-{max_clips} clips in all.")
 
         def _detail_prompt_for(lo, hi):
             # A split batch keeps the full clip-count band: a short list can
@@ -2437,9 +3460,29 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                     windows_json=json.dumps(_payload(ws), ensure_ascii=False))
             return build
 
-        shorts = _run_stage_split(client, model_name, shortlist,
-                                  _detail_prompt_for(min_clips, max_clips),
-                                  gemini_worker.DetailResponse, "shorts", costs, "detail")
+        shorts = []
+        detail_jobs = list(zip(groups, bands))
+        if llm_workers > 1 and len(detail_jobs) > 1:
+            def _run_detail_group(item):
+                group, (lo, hi) = item
+                local_costs = []
+                res = _run_stage_split(
+                    client, model_name, group,
+                    _detail_prompt_for(lo, hi),
+                    gemini_worker.DetailResponse, "shorts", local_costs, "detail")
+                return res, local_costs
+
+            with ThreadPoolExecutor(max_workers=min(llm_workers, len(detail_jobs))) as ex:
+                for res, local_costs in ex.map(_run_detail_group, detail_jobs):
+                    shorts.extend(res)
+                    costs.extend(local_costs)
+        else:
+            for group, (lo, hi) in detail_jobs:
+                shorts.extend(_run_stage_split(client, model_name, group,
+                                               _detail_prompt_for(lo, hi),
+                                               gemini_worker.DetailResponse, "shorts", costs, "detail"))
+        if len(groups) > 1:
+            shorts.sort(key=lambda s: float(s.get("start") or 0))
 
         # The floor lived only in the prompt, and a prompt is not a contract:
         # the model regularly returned half of it and the job shipped that.
@@ -2491,10 +3534,20 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         if costs:
             cost_analysis = {
                 "input_tokens": sum(c.get("input_tokens", 0) for c in costs),
+                "cached_tokens": sum(c.get("cached_tokens", 0) or 0 for c in costs),
                 "output_tokens": sum(c.get("output_tokens", 0) for c in costs),
                 "total_cost": sum(c.get("total_cost", 0) for c in costs),
                 "model": model_name,
             }
+            if llm_route.wants("clips"):
+                # Who answered each call, at what real cost, and why Gemini
+                # answered the ones it did: the before/after of the routing.
+                cost_analysis.update(llm_route.summarize(costs))
+                kind = llm_route.record_job("clips", costs)
+                print(f"\U0001f9fe [llm_route] clips job={kind} "
+                      + json.dumps(cost_analysis.get("by_provider"), separators=(",", ":"))
+                      + (f" gemini_because={json.dumps(cost_analysis['gemini_because'])}"
+                         if cost_analysis.get("gemini_because") else ""))
             print(f"\U0001f4b0 Total cost ({model_name}, 2-pass, {len(costs)} calls): ${cost_analysis['total_cost']:.6f}")
 
         if not shorts:
@@ -2684,17 +3737,23 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
 
     segments = vision_segments(video_duration, VISION_SEGMENT_SECONDS, VISION_MAX_SEGMENTS)
     try:
-        covered = segments[-1][1]
+        # Seconds the model actually watches: past VISION_MAX_SEGMENTS the
+        # stretches are spread over the whole source with gaps between them,
+        # so the last stretch's end is no longer the footage covered.
+        covered = sum(end - start for start, end in segments)
         if len(segments) == 1:
             print(f"🎥  Model: {model_name} | watching a 360p/1 fps proxy of "
                   f"{os.path.basename(video_path)}")
         else:
             print(f"🎥  Model: {model_name} | {len(segments)} stretches of "
                   f"~{(segments[0][1] - segments[0][0]) / 60:.0f} min"
-                  + (f" (only the first {covered / 60:.0f} of "
-                     f"{video_duration / 60:.0f} min; VISION_MAX_SEGMENTS)"
+                  + (f" ({covered / 60:.0f} of {video_duration / 60:.0f} min, "
+                     f"spread across the source; VISION_MAX_SEGMENTS)"
                      if covered < float(video_duration) - 1 else ""))
-        per_min = max(1, math.ceil(v_min_clips / len(segments)))
+        # A long silent source gives clips in proportion to its length too
+        # (clip_selection.vision_targets); a short one keeps the classic band.
+        per_min, per_max, v_min_clips, v_max_clips = vision_targets(
+            covered, len(segments), v_min_clips, v_max_clips)
         clean, costs = [], []
         tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)),
                                f".vision_{uuid.uuid4().hex[:8]}")
@@ -2706,7 +3765,7 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
                     _vision_proxy(video_path, s0, s1, proxy)
                     shorts, cost = _visual_pass(
                         client, model_name, proxy, round(s1 - s0, 3), language,
-                        per_min, v_max_clips, v_min_secs, v_max_secs,
+                        per_min, per_max, v_min_secs, v_max_secs,
                         hint=_viewer_hint(viewer_clips, s0, s1 - s0))
                 except gemini_worker.GeminiBlockedError:
                     raise
@@ -2746,6 +3805,11 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
         return None
 
 if __name__ == '__main__':
+    # A crash inside a C extension (MediaPipe, TFLite, onnxruntime, torch)
+    # kills the job with a bare exit -11 and no line in its log. This prints
+    # the Python stack of every thread to stderr first, which the log keeps.
+    import faulthandler
+    faulthandler.enable(all_threads=True)
     parser = argparse.ArgumentParser(description="AutoCrop-Vertical with Viral Clip Detection.")
     
     input_group = parser.add_mutually_exclusive_group(required=True)
@@ -2762,8 +3826,13 @@ if __name__ == '__main__':
     parser.add_argument('--prepare-only', action='store_true',
                         help="Fetch the source (download, cut to the paid minutes), print "
                              "SOURCE_READY <path> and exit: a remote worker renders it.")
+    parser.add_argument('--fetch-windows', action='store_true',
+                        help="Fetch the full-quality windows a remote worker asked for "
+                             "(light_source.py) into the job directory --output, and exit.")
 
     args = parser.parse_args()
+    if args.fetch_windows:
+        sys.exit(fetch_windows_for_worker(args.url, args.output))
     output_format = args.format
 
     script_start_time = time.time()
@@ -2827,7 +3896,20 @@ if __name__ == '__main__':
         if path:
             os.makedirs(path, exist_ok=True)
         return path
+
+    def _is_output_dir(path: str) -> bool:
+        # Missing extensionless paths are directories; existing files (even
+        # without an extension) and explicit filenames keep their meaning.
+        return (os.path.isdir(path) or path.endswith(("/", os.sep))
+                or (not os.path.exists(path) and not os.path.splitext(path)[1]))
     
+    # A light-source job (light_source.py): what the download handed back, and
+    # the windows fetched once the clips are known.
+    light_state, download_route = {}, {}
+    light_mode = False
+    light_remote = False
+    light_windows = None
+
     # What the stream's viewers clipped (Twitch VODs only; [] otherwise or
     # without TWITCH_CLIENT_ID). A URL call, so it runs before the download and
     # the early pick below gets it too.
@@ -2843,9 +3925,9 @@ if __name__ == '__main__':
             output_dir = _ensure_dir(args.output)
         else:
             # If output is a directory, use it; if it's a filename, use its directory; else default "."
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
+            if args.output and _is_output_dir(args.output):
+                output_dir = _ensure_dir(args.output)
+            elif args.output:
                 output_dir = os.path.dirname(args.output) or "."
             else:
                 output_dir = "."
@@ -2885,25 +3967,43 @@ if __name__ == '__main__':
             threading.Thread(target=_early_work, args=(audio_path, audio_duration),
                              daemon=True).start()
 
+        # A light copy, and full quality only around the clips (light_source.py):
+        # set by the API on eligible free jobs. Not for a picked stretch of the
+        # source, nor for a job that only prepares a source for a worker.
+        # A partial job's light copy is fetched whole and cut like any source
+        # (exactly, when the stretch starts past 0: cut_to_reserved).
+        light_wanted = (os.environ.get("LIGHT_SOURCE", "").strip() == "1"
+                        and not args.skip_analysis
+                        and is_youtube_url(args.url))
         use_early = (not args.skip_analysis and not args.transcript
-                     and not args.prepare_only
+                     and not args.prepare_only and not light_wanted
                      and os.environ.get("EARLY_AUDIO", "1").strip() != "0"
                      and not os.environ.get("MAX_SOURCE_MINUTES", "").strip()
                      and not os.path.exists(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT)))
         input_video, video_title = download_youtube_video(
-            args.url, output_dir, on_audio=_on_audio if use_early else None, use_cache=True)
+            args.url, output_dir, on_audio=_on_audio if use_early else None, use_cache=True,
+            light=light_wanted, light_out=light_state, route_out=download_route)
+        light_mode = light_state.get("mode") == "light"
+        if light_mode:
+            print(f"🪶 Light copy downloaded: full quality comes later, only around the clips.")
     else:
         input_video = args.input
-        video_title = os.path.splitext(os.path.basename(input_video))[0]
+        # An upload keeps its file name, minus the one character no ffmpeg
+        # filter argument can carry (ffmpeg_utils.escape_filter_value).
+        video_title = os.path.splitext(os.path.basename(input_video))[0].replace("'", "")
+        # A remote worker's light job: the source sent is the light copy and
+        # the API host fetches the windows this run asks for.
+        if os.environ.get("LIGHT_SOURCE", "").strip() == "1" and not args.skip_analysis:
+            light_mode = light_remote = True
         
         if args.output and not args.skip_analysis:
             # For multi-clip runs, treat --output as an OUTPUT DIRECTORY (create it if needed).
             output_dir = _ensure_dir(args.output)
         else:
             # If output is a directory, use it; if it's a filename, use its directory; else default to input dir.
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
+            if args.output and _is_output_dir(args.output):
+                output_dir = _ensure_dir(args.output)
+            elif args.output:
                 output_dir = os.path.dirname(args.output) or os.path.dirname(input_video)
             else:
                 output_dir = os.path.dirname(input_video)
@@ -2915,8 +4015,11 @@ if __name__ == '__main__':
     # Quota-wall offer: only the first N minutes were paid for (see
     # cap_source_duration). Must run before anything reads the file.
     if os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        # A light copy's windows are read at its times plus the start: its 0
+        # must be that source second exactly (a light copy re-encodes fast).
         input_video = cap_source_duration(input_video, os.environ["MAX_SOURCE_MINUTES"],
-                                          start_seconds=os.environ.get("SOURCE_START_SECONDS", 0))
+                                          start_seconds=os.environ.get("SOURCE_START_SECONDS", 0),
+                                          exact=light_mode)
     elif os.environ.get("SOURCE_CAP_MINUTES", "").strip():
         # Whole-video metered job: never process more than was reserved.
         def _stamp(path):
@@ -2933,6 +4036,27 @@ if __name__ == '__main__':
             early["invalid"] = True  # its words cover the part that was cut off
 
     if args.prepare_only:
+        import light_source
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(output_dir, light_source.HANDLE_FILE))
+        if light_mode:
+            # The worker gets the light copy; this host keeps what the windows
+            # it will ask for are fetched with. With nothing to fetch them
+            # with, the worker gets the whole source as before.
+            handle = light_state.get("handle")
+            if not handle:
+                picked = _window_route(args.url, None)
+                handle = {"info": picked[0], "proxy": picked[1], "paid": picked[2]} if picked else None
+            if not save_light_handle(output_dir, handle, input_video, download_route):
+                light_mode = False
+                full_video, _t = download_youtube_video(args.url, output_dir, use_cache=True)
+                full_video = cut_to_reserved(full_video)
+                with contextlib.suppress(OSError):
+                    if os.path.abspath(full_video) != os.path.abspath(input_video):
+                        os.remove(input_video)
+                input_video = full_video
+            else:
+                print("🪶 Light copy prepared for the worker: it asks for the clip windows later.")
         # The source is on disk as every later stage must see it (downloaded,
         # cut to what was reserved). A remote worker takes it from here
         # (remote_worker.py); the marker is consumed by app.py.
@@ -2948,7 +4072,7 @@ if __name__ == '__main__':
     # instead of one per clip, and the answer is a property of the material
     # ("this is a screencast"), which does not change between its own clips.
     # It runs before any render so the modules are switched on in time.
-    if layout_picker.ENABLED:
+    def _pick_layout(input_video, frames=None):
         try:
             _cap = cv2.VideoCapture(input_video)
             _fps = _cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -2963,16 +4087,14 @@ if __name__ == '__main__':
             if _w and _h and source_already_fits(_w, _h, ASPECT_RATIO):
                 print(f"   ↕️  Source is {_w}x{_h} — already vertical, no layout to pick.")
             else:
-                layout_picker.pick_and_apply(input_video, _duration)
+                layout_picker.pick_and_apply(input_video, _duration, frames=frames)
         except Exception as e:
             print(f"⚠️ Layout choice skipped ({e}) — using the default layout.")
 
     # Subtitles already burned into the source: trim them off each cut clip so
     # our captions are the only text layer (burned_subtitles.py). Only when we
     # caption at all, and never on a vertical source, which is passed through.
-    source_subtitle_band = None
-    if (not args.skip_analysis
-            and os.environ.get("AUTO_CAPTIONS", "1").strip() != "0"):
+    def _subtitle_band(input_video, frames=None):
         try:
             import burned_subtitles
             _cap = cv2.VideoCapture(input_video)
@@ -2981,9 +4103,30 @@ if __name__ == '__main__':
             _cap.release()
             from reframe_v2 import source_already_fits
             if not (_w and _h and source_already_fits(_w, _h, ASPECT_RATIO)):
-                source_subtitle_band = burned_subtitles.detect(input_video)
+                return burned_subtitles.detect(input_video, frames=frames)
         except Exception as e:
             print(f"⚠️ Burned-in subtitle check skipped ({e}).")
+        return None
+
+    source_subtitle_band = None
+    want_subtitle_band = (not args.skip_analysis
+                          and os.environ.get("AUTO_CAPTIONS", "1").strip() != "0")
+
+    # Run layout choice + burned-subtitle detection concurrently with ASR
+    # (when analyzing a non-light video) so their Gemini HTTP round-trips
+    # overlap with transcription instead of blocking it.
+    _bg_layout_pool = None
+    _bg_layout_future = None
+    if args.skip_analysis:
+        if layout_picker.ENABLED and not light_mode:
+            _pick_layout(input_video)
+    elif not light_mode and (layout_picker.ENABLED or want_subtitle_band):
+        def _run_layout_and_band():
+            if layout_picker.ENABLED:
+                _pick_layout(input_video)
+            return _subtitle_band(input_video) if want_subtitle_band else None
+        _bg_layout_pool = ThreadPoolExecutor(max_workers=1)
+        _bg_layout_future = _bg_layout_pool.submit(_run_layout_and_band)
 
     # 2. Decision: Analyze clips or process whole?
     if args.skip_analysis:
@@ -2992,8 +4135,7 @@ if __name__ == '__main__':
         # directory we still need a filename: passing the directory through
         # ends up in os.remove() on it further down and dies with EACCES.
         output_file = args.output
-        if (not output_file or os.path.isdir(output_file)
-                or output_file.endswith(("/", os.sep))):
+        if not output_file or _is_output_dir(output_file):
             output_file = os.path.join(output_dir, f"{video_title}_vertical.mp4")
         render_clip(input_video, output_file, output_format)
     else:
@@ -3047,7 +4189,8 @@ if __name__ == '__main__':
         transcript_from_cache = False
         if transcript is None and args.url:
             import source_cache
-            transcript = source_cache.fetch_transcript(args.url, duration)
+            transcript = (source_cache.fetch_light_transcript if light_mode
+                          else source_cache.fetch_transcript)(args.url, duration)
             if transcript is not None:
                 transcript_from_cache = True
                 save_transcript_checkpoint(output_dir, transcript, input_video, duration)
@@ -3060,7 +4203,8 @@ if __name__ == '__main__':
         if transcript is not None and args.url and not transcript_from_cache:
             # Kept only when this job's source is the cached file, uncut.
             import source_cache
-            source_cache.store_transcript(args.url, duration, transcript, input_video)
+            (source_cache.store_light_transcript if light_mode
+             else source_cache.store_transcript)(args.url, duration, transcript, input_video)
 
         # Music-only or wordless footage transcribes to a handful of words.
         # Clip it by what is on screen instead, like a video with no audio.
@@ -3090,6 +4234,47 @@ if __name__ == '__main__':
         else:
             print(f"🔥 Found {len(clips_data['shorts'])} clips!")
 
+            if light_mode:
+                if light_remote:
+                    import light_source
+                    light_windows = wait_for_remote_windows(
+                        output_dir, light_source.plan_windows(clips_data['shorts'], duration))
+                    if light_windows is None:
+                        # The worker hands the job back: the API host runs it
+                        # with the whole source (worker.py, no_source).
+                        print("LIGHT_WINDOWS_UNAVAILABLE", flush=True)
+                        sys.exit(75)
+                else:
+                    light_windows = fetch_light_windows(
+                        args.url, light_state.get("handle"), input_video, clips_data['shorts'],
+                        duration, output_dir, route=download_route, offset=reserved_offset())
+                if light_windows is None:
+                    # Whatever went wrong, the job renders as it always did:
+                    # the whole source, cut to what was reserved.
+                    light_mode = False
+                    full_video, _t = download_youtube_video(args.url, output_dir, use_cache=True)
+                    # Cut as the light copy was, exactly: the clips were picked
+                    # on its times.
+                    full_video = cut_to_reserved(full_video, exact=True)
+                    with contextlib.suppress(OSError):
+                        if os.path.abspath(full_video) != os.path.abspath(input_video):
+                            os.remove(input_video)
+                    input_video = full_video
+                    if layout_picker.ENABLED:
+                        _pick_layout(input_video)
+                    if want_subtitle_band:
+                        source_subtitle_band = _subtitle_band(input_video)
+                else:
+                    win_paths = [w["file"] for w in light_windows.windows]
+                    win_paths = [os.path.join(output_dir, p) for p in win_paths]
+                    frames = None
+                    if layout_picker.ENABLED or want_subtitle_band:
+                        frames = layout_picker.sample_frames_across(win_paths)
+                    if layout_picker.ENABLED:
+                        _pick_layout(win_paths[0], frames=frames)
+                    if want_subtitle_band:
+                        source_subtitle_band = _subtitle_band(win_paths[0], frames=frames)
+
             # Save metadata. Silent videos have no transcript → no subtitles,
             # which is correct (there's no speech to caption).
             clips_data['transcript'] = transcript or {"language": "none", "segments": []}
@@ -3098,6 +4283,19 @@ if __name__ == '__main__':
             # basename is enough — the file sits in the job dir (URL jobs with
             # --keep-original) or in uploads/ (upload jobs).
             clips_data['source_video'] = os.path.basename(input_video)
+            if light_mode:
+                # The source on disk is the light copy: the editor cuts from
+                # the windows (light_source.PLAN_FILE) instead.
+                clips_data['light_source'] = True
+            if _bg_layout_future is not None:
+                try:
+                    source_subtitle_band = _bg_layout_future.result()
+                except Exception as e:
+                    print(f"⚠️ Background layout/subtitle check failed ({e}).")
+                finally:
+                    _bg_layout_pool.shutdown(wait=False)
+                    _bg_layout_future = None
+                    _bg_layout_pool = None
             clips_data['output_format'] = output_format
             if source_subtitle_band:
                 clips_data['source_subtitle_band'] = source_subtitle_band
@@ -3105,9 +4303,227 @@ if __name__ == '__main__':
             write_json_atomic(metadata_file, clips_data, indent=2)
             print(f"   Saved metadata to {metadata_file}")
 
-            # 5. Process clips in parallel: each worker cuts + renders one
-            # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
-            # detector inference is serialized internally via DETECT_LOCK.
+            def _try_fused_gpu_clip(i, clip, src_for_clip, clip_ss, clip_to, clip_final_path):
+                """Single-pass GPU pipeline:
+                1) `osrender analyze` (1 NVDEC pass directly on source [ss, to]) +
+                   parallel audio-only loudnorm extract
+                2) TransNetV2 + memoized MediaPipe + trajectory in RAM (zero extra decodes)
+                3) Projected hook placement (zero OpenCV/MediaPipe on reframed clip)
+                4) `osrender` fused 1-pass (direct seek + CUDA reframe + hook + libass +
+                   watermark + audio mux + parallel dual-NVENC -> clean + burned MP4s)
+                Returns True when the clip is completely finished & announced,
+                or False to fall back seamlessly to the standard cut_clip pipeline.
+                """
+                if (output_format != "vertical"
+                        or source_subtitle_band
+                        or os.environ.get("GPU_FUSED", "1").strip() == "0"
+                        or os.environ.get("PRO_MODE", "off").strip().lower() == "auto"):
+                    return None
+                import ffmpeg_utils
+                import gpu_analyze
+                import gpu_burn
+                import gpu_render
+                import hooks
+                import layout_ranges as _layouts
+                import punch_in
+                import reframe_v2
+                import watermarked
+
+                if not (gpu_analyze.usable(src_for_clip) and gpu_render.usable(src_for_clip)):
+                    return None
+
+                start, end = clip['start'], clip['end']
+                try:
+                    cut_max_fps = float(os.environ.get("CUT_MAX_FPS", "0") or 0)
+                except ValueError:
+                    cut_max_fps = 0.0
+
+                audio_tmp = os.path.join(
+                    output_dir, f".aud_{i}_{uuid.uuid4().hex[:8]}.m4a")
+                hook_png = None
+                audio_pool = ThreadPoolExecutor(max_workers=1)
+                audio_future = audio_pool.submit(
+                    ffmpeg_utils.extract_audio_clip, src_for_clip, audio_tmp, clip_ss, clip_to)
+                analysis = None
+                try:
+                    t_fused = time.time()
+                    analysis = gpu_analyze.analyze_clip(
+                        src_for_clip, clip_ss, clip_to,
+                        max_fps=cut_max_fps, stride=DETECT_STRIDE)
+                    if analysis is None:
+                        return None
+
+                    audio_for_plan = audio_future.result() if punch_in.ENABLED else None
+                    plan = reframe_v2.plan_from_analysis(
+                        analysis, ASPECT_RATIO, audio_path=audio_for_plan)
+                    if plan is None:
+                        return None
+
+                    # Write layout ranges sidecar & check if hook grounding is needed.
+                    _layouts.write(clip_final_path, plan["layout_entries"])
+                    clip['layout_ranges'] = _layouts.read(clip_final_path)
+                    if hook_grounding.wanted(clip['layout_ranges'], end - start):
+                        return None
+
+                    out_w, out_h = plan["out_w"], plan["out_h"]
+                    split_ranges = _layouts.split_ranges(clip['layout_ranges'])
+                    want_hook = (os.environ.get("AUTO_HOOK") == "1"
+                                 and bool((clip.get('viral_hook_text') or '').strip()))
+                    want_mark = (os.environ.get("WATERMARK") == "1"
+                                 and os.path.exists(watermark_logo_path()))
+
+                    # Plan captions (.ass) without encoding
+                    cap_plan = auto_caption_clip(
+                        clip_final_path, transcript, start, end,
+                        split_ranges=split_ranges, plan_only=True)
+                    ass_spec = None
+                    if cap_plan:
+                        vf, gen_id, ass_path = cap_plan
+                        parsed_ass = gpu_burn.parse_ass(vf)
+                        if parsed_ass is None:
+                            return None
+                        ass_spec = {"file": parsed_ass[0], "fonts_dir": parsed_ass[1]}
+
+                    # Plan hook overlay using projected faces (zero OpenCV / MediaPipe!)
+                    hook_spec = None
+                    hooked_path = None
+                    hook_cfg = None
+                    hook_plan = None
+                    if want_hook:
+                        hook_text = (clip.get('viral_hook_text') or '').strip()
+                        hook_style = os.environ.get("AUTO_HOOK_STYLE", "pill")
+                        if hook_style not in hooks.HOOK_STYLES:
+                            hook_style = "pill"
+                        try:
+                            hook_secs = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
+                        except ValueError:
+                            hook_secs = 5.0
+                        proj_faces = analysis.project_faces_for_hook(
+                            plan["plan_scenes"], out_w, out_h, 0.0, hook_secs)
+                        hook_plan = hooks.plan_hook_overlay(
+                            hook_text, out_w, out_h,
+                            stem=os.path.splitext(os.path.basename(clip_final_path))[0],
+                            position="auto", duration=hook_secs, style=hook_style,
+                            layout_ranges=clip['layout_ranges'],
+                            has_captions=bool(cap_plan),
+                            precomputed_faces=proj_faces)
+                        hook_png = hook_plan["img_path"]
+                        hooked_path = os.path.join(
+                            output_dir, f"hooked_{int(time.time())}_{os.path.basename(clip_final_path)}")
+                        hook_spec = {
+                            "image": hook_png,
+                            "x": int(hook_plan["x"]),
+                            "y": int(hook_plan["y"]),
+                            "until": float(hook_secs) if hook_secs else None,
+                        }
+                        hook_cfg = {
+                            "text": hook_text, "style": hook_style, "position": "auto",
+                            "duration_seconds": hook_secs,
+                        }
+                        if hook_plan.get("y_frac") is not None:
+                            hook_cfg["y"] = hook_plan["y_frac"]
+
+                    # Plan watermark (in-process PNG via libswscale in osrender)
+                    mark_spec = None
+                    if want_mark:
+                        parsed_mark = gpu_burn.parse_mark(watermark_filter, out_w, out_h)
+                        if parsed_mark is None:
+                            return False
+                        _chain, mx, my = parsed_mark
+                        mark_spec = {
+                            "image": watermark_logo_path(),
+                            "scale_w": max(80, int(out_w * WATERMARK_WIDTH_RATIO)),
+                            "opacity": float(WATERMARK_OPACITY),
+                            "x": int(mx),
+                            "y": int(my),
+                            "until": None,
+                        }
+
+                    # Determine exact output files matching legacy naming conventions
+                    burn_outputs = [{"stage": "clean", "path": clip_final_path}]
+                    hook_lazy = bool(hook_spec and cap_plan and hooks.LAZY)
+                    clean_lazy = bool(want_mark and cap_plan and clean_twin.lazy())
+                    captioned_path = None
+                    marked_path = None
+
+                    if hook_spec and not hook_lazy:
+                        burn_outputs.append({"stage": "hook", "path": hooked_path})
+
+                    if cap_plan:
+                        base_for_subs = hooked_path if hook_spec else clip_final_path
+                        captioned_path = os.path.join(
+                            output_dir, f"subtitled_{gen_id}_{os.path.basename(base_for_subs)}")
+                        if not clean_lazy:
+                            burn_outputs.append({"stage": "ass", "path": captioned_path})
+                        if want_mark:
+                            marked_path = os.path.join(
+                                output_dir, watermarked.marked_name(captioned_path))
+                            burn_outputs.append({"stage": "mark", "path": marked_path})
+                    elif want_mark:
+                        base_for_mark = hooked_path if hook_spec else clip_final_path
+                        marked_path = os.path.join(
+                            output_dir, watermarked.marked_name(base_for_mark))
+                        burn_outputs.append({"stage": "mark", "path": marked_path})
+
+                    burn_cfg = {"outputs": burn_outputs}
+                    if hook_spec:
+                        burn_cfg["hook"] = hook_spec
+                    if ass_spec:
+                        burn_cfg["ass"] = ass_spec
+                    if mark_spec:
+                        burn_cfg["mark"] = mark_spec
+
+                    audio_ready = audio_for_plan if punch_in.ENABLED else audio_future.result()
+
+                    ok = gpu_render.render_fused(
+                        src_for_clip,
+                        plan["plan_scenes"],
+                        out_w, out_h, plan["fps"],
+                        plan["expected_frames"],
+                        ss_clip=clip_ss,
+                        to_clip=clip_to,
+                        keep_every=analysis.keep_every,
+                        audio_input=audio_ready,
+                        burn=burn_cfg,
+                    )
+                    if not ok:
+                        return False
+
+                    # Persist lazy recipes identically to hooks.add_hook_to_video / clean_twin
+                    if hook_lazy and hook_plan:
+                        hooks._write_recipe(
+                            hooked_path, clip_final_path, hook_png,
+                            hook_plan["x"], hook_plan["y"], hook_cfg["duration_seconds"])
+                    if clean_lazy and cap_plan:
+                        clean_twin.write_recipe(
+                            captioned_path,
+                            hooked_path if hook_spec else clip_final_path,
+                            cap_plan[2])
+                    if hook_cfg is not None:
+                        clip['auto_hook'] = hook_cfg
+                    # Pro-mode suggestion check (fast, runs only if PRO_MODE=suggest)
+                    if os.environ.get("PRO_MODE", "off").strip().lower() == "suggest":
+                        pro_clip(clip_final_path, clip, transcript)
+
+                    served = marked_path or captioned_path or hooked_path or clip_final_path
+                    print(f"   ⏱️ Fused clip {i+1} total: {time.time() - t_fused:.2f}s")
+                    print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
+                    return served
+                except Exception as e:
+                    print(f"   ⚠️ Fused GPU path error ({type(e).__name__}: {e}); falling back")
+                    return None
+                finally:
+                    if analysis is not None:
+                        analysis.close()
+                    audio_pool.shutdown(wait=False)
+                    for tmpf in (audio_tmp, hook_png):
+                        if tmpf and os.path.exists(tmpf):
+                            try:
+                                os.remove(tmpf)
+                            except OSError:
+                                pass
+
+            # 5. Process clips in parallel: each worker processes one clip.
             def _process_one_clip(i, clip):
                 if clip.get('pro_before'):
                     # A retry of a clip whose first attempt got as far as pro
@@ -3124,8 +4540,23 @@ if __name__ == '__main__':
                 clip_final_path = os.path.join(output_dir, clip_filename)
 
                 try:
-                    # ffmpeg cut — re-encoding for precision on strict seconds
-                    cut_clip(input_video, clip_temp_path, start, end, i + 1)
+                    located = light_windows.locate(start, end) if light_windows else None
+                    if light_windows is not None and located is None:
+                        raise RuntimeError(f"clip {start}-{end}s is outside the fetched windows")
+                    if located:
+                        src_for_clip, win_start = located
+                        clip_ss, clip_to = start - win_start, end - win_start
+                    else:
+                        src_for_clip, clip_ss, clip_to = input_video, start, end
+
+                    fused_served = _try_fused_gpu_clip(
+                        i, clip, src_for_clip, clip_ss, clip_to, clip_final_path)
+                    if fused_served:
+                        print("CLIP_READY", i, os.path.basename(fused_served))
+                        return True
+
+                    # Standard path: ffmpeg cut -> render_clip -> hook -> captions -> watermark
+                    cut_clip(src_for_clip, clip_temp_path, clip_ss, clip_to, i + 1)
                     import scene_detection
                     scene_detection.register_clip(clip_temp_path, start)
 
@@ -3201,6 +4632,19 @@ if __name__ == '__main__':
                     if os.path.exists(clip_temp_path):
                         os.remove(clip_temp_path)
 
+            # Pre-warm TransNetV2 + YOLO on GPU once before the clip worker pool
+            # starts so 6 parallel threads never pile up behind cold weight loads.
+            if os.environ.get("GPU_FUSED", "1").strip() != "0":
+                try:
+                    import scene_detection as _sd_warm
+                    _sd_warm.warm_model()
+                except Exception:
+                    pass
+                try:
+                    _ensure_yolo_device()
+                except Exception:
+                    pass
+
             # 6, not 3: measured side by side on the GPU host at load 48-67, a 7-clip
             # job finished 16% sooner with the same CPU, and the peak VRAM stayed
             # at 12 GB of 20 (bench, 25-sep-2026).
@@ -3253,6 +4697,11 @@ if __name__ == '__main__':
     if args.url and not args.keep_original and os.path.exists(input_video):
         os.remove(input_video)
         print(f"🗑️  Cleaned up downloaded video.")
+    if args.url and not args.keep_original and light_windows is not None:
+        import light_source
+        for name in light_source.window_files(output_dir):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(output_dir, name))
     # The job finished: a later run in this directory must transcribe afresh.
     if not args.skip_analysis:
         clear_transcript_checkpoint(output_dir)

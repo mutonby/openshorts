@@ -47,16 +47,72 @@ _PROXY_HINTS = (
 )
 
 
+# An exit that answers the CONNECT with 403 is up and paid for: it refuses
+# that one site (a provider that does not carry it). Topping up changes
+# nothing, so only the signatures that do speak of the account count.
+_EXIT_REFUSAL = "tunnel connection failed: 403"
+_ACCOUNT_HINTS = (
+    "proxy authentication required",
+    "407 proxy",
+    "http error 407",
+    "402 payment required",
+    "out of credits",
+    "insufficient balance",
+)
+
+
+# A static exit answering the CONNECT with 429: the provider's fair-usage
+# threshold for the period is spent and the plan is down to one connection per
+# IP. Not a balance, not one site: every static refuses every request until
+# the subscription is renewed (30-nov-2026, hours of failed downloads behind
+# an alert that said "check your proxy balance").
+_STATIC_CAP = "tunnel connection failed: 429"
+
+
+def _looks_like_static_cap(err: str) -> bool:
+    e = (err or "").lower()
+    return _STATIC_CAP in e or ("proxyerror" in e and "429 too many requests" in e)
+
+
 def _looks_like_proxy_error(err: str) -> bool:
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return False
+    if _EXIT_REFUSAL in e:
+        return any(k in e for k in _ACCOUNT_HINTS)
     return any(k in e for k in _PROXY_HINTS)
+
+
+# The AI provider refusing the ACCOUNT, not the video: its prepaid credit is
+# used up or the project reached its spending cap. Every job fails from then
+# on, and each ends on "did not return usable clips", which reads as the
+# user's video and was held for the digest while nothing came out for hours.
+_AI_ACCOUNT_HINTS = (
+    "prepayment credits",
+    "credits are depleted",
+    "spending cap",
+    # OpenAI-compatible providers (xAI and the like) behind LLM_BASE_URL.
+    "used all available credits",
+    "doesn't have any credits",
+    "monthly spending limit",
+    "insufficient credits",
+)
+
+
+def _looks_like_ai_account_error(err: str) -> bool:
+    e = (err or "").lower()
+    return any(k in e for k in _AI_ACCOUNT_HINTS)
 
 
 def _classify_failure(err: str) -> str:
     """One-word category for the last error, so the alert points the right way."""
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return "static proxy cap"
     if _looks_like_proxy_error(e):
         return "proxy"
+    if _looks_like_ai_account_error(e):
+        return "ai provider account"
     if "no_audio" in e or "no audio" in e:
         return "no audio"
     if "sign in to confirm" in e or "not a bot" in e or "http error 403" in e \
@@ -297,6 +353,25 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     if ok:
         return
 
+    # 0) The static proxies' fair-usage cap: renewing the subscription is the
+    # only fix, and the watcher takes it from here (nag, then the recovery
+    # restarts the period counter).
+    if _looks_like_static_cap(error_text):
+        _static_capped["since"] = _static_capped["since"] or time.time()
+        if _cooldown_ok("static_cap"):
+            await send_admin_alert(
+                "🔴 Static proxies hit their fair-usage cap: renew the subscription",
+                "A managed job failed because the static proxies answer every CONNECT "
+                "with 429 Too Many Requests: the provider's traffic threshold for this "
+                "period is spent. It is not the balance and not one video: nothing goes "
+                "through them until the subscription is renewed. Meanwhile uncached "
+                "YouTube downloads fall to the per-GB proxy until its daily budget runs "
+                "out, then fail.\n\n"
+                f"Error:\n{error_text[:600]}",
+                urgent=True,
+            )
+        return
+
     # 1) Proxy / credits problem — most urgent, alert immediately AND open the
     # incident so the proxy watcher keeps nagging until the balance is back
     # (one alert at 3am is easy to miss; an exhausted proxy takes all
@@ -311,6 +386,21 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
                 "A managed job failed with a proxy-related error. Check your proxy "
                 "balance — downloads will keep failing until it's topped up.\n"
                 "This repeats every 2 h until the proxy answers again.\n\n"
+                f"Error:\n{error_text[:1200]}",
+                urgent=True,
+            )
+        return
+
+    # 1b) The AI provider is out of credit or at its spending cap: one job is
+    # enough to know, every other one fails the same way until someone pays or
+    # raises the cap. Repeats hourly while jobs keep failing on it.
+    if _looks_like_ai_account_error(error_text):
+        if _cooldown_ok("ai_account"):
+            await send_admin_alert(
+                "🔴 AI provider refuses the account — out of credit or at its spending cap",
+                "A managed job failed because the AI provider turned the account "
+                "down. Every job fails until its credit is topped up or its cap "
+                "raised.\nThis repeats every hour while jobs keep failing on it.\n\n"
                 f"Error:\n{error_text[:1200]}",
                 urgent=True,
             )
@@ -385,7 +475,25 @@ _static_cookie_src = None
 # had been warning "cookies are no longer valid" in every job log. The watch
 # page carries the same signal yt-dlp reads: ytcfg "LOGGED_IN".
 _COOKIE_TARGET = "YouTube session cookies"
+# With several accounts (YOUTUBE_COOKIES_2..) one ended session is no incident:
+# the jobs set it aside and the others carry the downloads. Paging for it every
+# 2 h, "every download runs anonymously", was noise about a service that was
+# working. Only no account left signed in is worth waking anybody.
 _session_seen = {"logged_in": None}
+_probe_account = {"index": 0}       # the account whose cookies the probe sends
+_signed_out_logged = {"accounts": []}
+
+
+def _youtube_accounts():
+    """(cookie texts, indexes of those the jobs have not seen signed out)."""
+    try:
+        import yt_account
+        texts = yt_account.accounts()
+        return texts, [i for i in range(len(texts))
+                       if not yt_account.signed_out(i, texts)]
+    except Exception as e:
+        print(f"⚠️  YouTube account watch error: {type(e).__name__}")
+        return [], []
 
 
 def _note_session(body):
@@ -397,15 +505,16 @@ def _note_session(body):
 
 
 def _probe_cookies():
-    """The download's YOUTUBE_COOKIES as a jar httpx can send, or None.
+    """The cookies of the account being probed as a jar httpx can send, or None.
 
     Parsed once and cached (the probe runs every 30 minutes). Never logged:
     the blob is a live YouTube session.
     """
     global _static_cookie_jar, _static_cookie_src
-    raw = os.environ.get("YOUTUBE_COOKIES", "")
-    if not raw:
+    texts, _ = _youtube_accounts()
+    if not texts:
         return None
+    raw = texts[min(_probe_account["index"], len(texts) - 1)]
     if raw == _static_cookie_src:
         return _static_cookie_jar
     jar = None
@@ -427,7 +536,7 @@ def _probe_cookies():
         jar = MozillaCookieJar(path)
         jar.load(ignore_discard=True, ignore_expires=True)
     except Exception as e:
-        print(f"\u26a0\ufe0f  Static probe could not read YOUTUBE_COOKIES ({type(e).__name__}); "
+        print(f"\u26a0\ufe0f  Static probe could not read the YouTube cookies ({type(e).__name__}); "
               f"probing anonymously, which YouTube bot-checks.")
         jar = None
     _static_cookie_src, _static_cookie_jar = raw, jar
@@ -444,6 +553,7 @@ _watch_down = {}                    # target name -> down-since epoch
 _watch_nag = {}                     # target name -> last-nag epoch
 _watch_strikes = {}                 # target name -> consecutive failed probes
 _watch_paged = {}                   # target name -> its down alert went out as urgent
+_static_capped = {"since": None}    # the statics answered 429 (fair-usage cap)
 
 _PAID_TARGET = "paid proxy"
 _STATIC_TARGET = "static proxy pool"
@@ -507,12 +617,20 @@ def _watch_severity(name):
     will keep failing" for that case and read as the platform being down
     (27-aug-2026, a single ReadTimeout on the paid proxy)."""
     if name == _COOKIE_TARGET:
-        return "🟠", "YouTube session cookies expired", (
-            "YouTube no longer recognises the session in YOUTUBE_COOKIES, so every "
-            "download runs anonymously: the static IPs get bot-checked and jobs fall "
-            "to the PER-GB proxy (and fail once its daily budget is hit). Fix: log in "
-            "to YouTube in a private window, export the cookies, close the window "
-            "without logging out, update YOUTUBE_COOKIES and redeploy.")
+        return "🔴", "YouTube session cookies expired, no account left", (
+            "YouTube no longer recognises the session of any configured account "
+            "(YOUTUBE_COOKIES, YOUTUBE_COOKIES_2, ...), so every download runs "
+            "anonymously: the static IPs get bot-checked and jobs fall to the "
+            "PER-GB proxy (and fail once its daily budget is hit). Fix: log in to "
+            "YouTube in a private window, export the cookies, close the window "
+            "without logging out, update the variables and redeploy.")
+    if name == _STATIC_TARGET and _static_capped["since"]:
+        return "🔴", "static proxies hit their fair-usage cap", (
+            "Every CONNECT through the static IPs gets 429 Too Many Requests: the "
+            "provider's traffic threshold for this period is spent. Renew the static "
+            "proxy subscription. Until then uncached YouTube downloads use the per-GB "
+            "proxy and fail once its daily budget is spent. The period counter "
+            "restarts by itself when the statics answer again.")
     static_down = bool(_watch_down.get(_STATIC_TARGET))
     paid_down = bool(_watch_down.get(_PAID_TARGET))
     other_configured = len(_watch_targets()) > 1
@@ -533,11 +651,25 @@ async def _watch_update(name, ok, detail):
     now = time.time()
     if ok:
         _watch_strikes[name] = 0
+        note = ""
+        if name == _STATIC_TARGET and _static_capped["since"]:
+            capped_down = bool(_watch_down.get(name))
+            _static_capped["since"] = None
+            # Only a cap the probe itself saw: a renewal is what lifted it, so
+            # a new period starts now. A job's 429 the probe never confirmed
+            # restarts nothing.
+            if capped_down:
+                try:
+                    from . import static_proxy_budget
+                    static_proxy_budget.reset()
+                    note = " The fair-usage cap is lifted: the period counter restarts now."
+                except Exception:
+                    pass
         if _watch_down.get(name):
             mins = int((now - _watch_down[name]) / 60)
             await send_admin_alert(
                 f"✅ {name} recovered",
-                f"The {name} answers again after ~{mins} min down.",
+                f"The {name} answers again after ~{mins} min down.{note}",
                 urgent=bool(_watch_paged.get(name)),
             )
             _watch_down[name] = None
@@ -545,9 +677,13 @@ async def _watch_update(name, ok, detail):
             _watch_nag[name] = 0.0
         return
     _watch_strikes[name] = _watch_strikes.get(name, 0) + 1
-    # A rotated session is deterministic (the same answer on every IP), so
-    # it does not get the benefit of the doubt a flaky proxy gets.
-    strikes = 1 if name == _COOKIE_TARGET else _PROXY_STRIKES
+    if name == _STATIC_TARGET and _looks_like_static_cap(detail):
+        _static_capped["since"] = _static_capped["since"] or now
+    # A rotated session or a spent fair-usage cap is deterministic (the same
+    # answer on every IP), so it does not get the benefit of the doubt a
+    # flaky proxy gets.
+    strikes = 1 if (name == _COOKIE_TARGET or (
+        name == _STATIC_TARGET and _static_capped["since"])) else _PROXY_STRIKES
     if not _watch_down.get(name):
         if _watch_strikes[name] < strikes:
             return  # one miss: wait for the next probe before saying anything
@@ -573,8 +709,16 @@ async def _watch_update(name, ok, detail):
         await send_admin_alert(
             f"{icon} {headline} ({hours:.1f} h)",
             f"{impact}\n\nProbe error: {detail[:400]}",
-            urgent=icon == "🔴" or name == _COOKIE_TARGET,
+            urgent=icon == "🔴",
         )
+
+
+async def _static_budget_tick():
+    try:
+        from . import static_proxy_budget
+        await static_proxy_budget.check()
+    except Exception as e:
+        print(f"⚠️  Static proxy budget check error: {e}")
 
 
 async def proxy_watch_tick():
@@ -587,19 +731,40 @@ async def proxy_watch_tick():
     except Exception:
         pass
     _session_seen["logged_in"] = None
+    texts, live = _youtube_accounts()
     for name, urls in _watch_targets():
         ok, detail = False, "no urls"
-        for u in urls:
-            ok, detail = await _probe_one(u)
-            if ok:
+        # The pool is probed with an account that is signed in, as the jobs
+        # do: with an ended session a healthy IP answers LOGIN_REQUIRED. One
+        # that turns out signed out hands the probe to the next.
+        for account in (live or [0]) if name == _STATIC_TARGET else [0]:
+            _probe_account["index"] = account
+            if name == _STATIC_TARGET:
+                _session_seen["logged_in"] = None   # one account's verdict, not the last one's
+            for u in urls:
+                ok, detail = await _probe_one(u)
+                if ok:
+                    break
+            if name != _STATIC_TARGET or _session_seen["logged_in"] is not False:
                 break
         await _watch_update(name, ok, detail)
-    # Judged from the watch pages the static probes just fetched with the
-    # cookies attached; nothing to say when no static answered at all.
+    # Accounts the jobs set aside stay unused whatever the page says. Otherwise
+    # judged from the watch pages just fetched with the cookies attached;
+    # nothing to say when no static answered at all.
+    if texts and not live:
+        _session_seen["logged_in"] = False
     if _probe_cookies() is not None and _session_seen["logged_in"] is not None:
         await _watch_update(_COOKIE_TARGET, _session_seen["logged_in"],
-                            'watch page ytcfg says "LOGGED_IN":false with the '
-                            'configured cookies attached')
+                            f"none of the {len(texts)} configured account(s) is "
+                            "signed in (LOGIN_INFO cleared in a job, or "
+                            '"LOGGED_IN":false on the watch page)')
+    out = [i + 1 for i in range(len(texts)) if i not in live]
+    if out != _signed_out_logged["accounts"]:
+        _signed_out_logged["accounts"] = out
+        if out and live:
+            print(f"🍪 YouTube accounts signed out: {out} of {len(texts)}; "
+                  "the others carry the downloads.")
+    await _static_budget_tick()
 
 
 async def proxy_watch_loop():

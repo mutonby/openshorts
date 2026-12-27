@@ -934,3 +934,179 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
                          for s, e, strategy in ranges])
     print(f"   ✅ Clip saved to {final_output_video}")
     return True
+
+
+def _analyze_trajectory_from_analysis(analysis, scenes_boundaries, scene_strategies,
+                                      cameraman, tracker):
+    """Run v1's per-frame camera trajectory loop directly from `ClipAnalysis`
+    memoized face detections + ONE batched GPU FP16 YOLO pass for face-less
+    frames — zero ffmpeg decode, zero redundant MediaPipe."""
+    import main as m
+
+    orig_w = analysis.orig_w
+    n_frames = analysis.n_frames
+
+    # Pass 1: run lock-free MediaPipe on all TRACK detection frames and collect
+    # the frames where no face was found so YOLO runs in ONE single GPU batch.
+    yolo_needed = []
+    cur_si = 0
+    for fn in range(n_frames):
+        if cur_si < len(scenes_boundaries):
+            if fn >= scenes_boundaries[cur_si][1] and cur_si < len(scenes_boundaries) - 1:
+                cur_si += 1
+        strategy = scene_strategies[cur_si] if cur_si < len(scene_strategies) else 'TRACK'
+        if strategy in _STATIC_LAYOUTS:
+            continue
+        is_scene_start = (cur_si < len(scenes_boundaries) and fn == scenes_boundaries[cur_si][0])
+        cut = is_scene_start and m.SCENE_CUT_RESET
+        if fn % m.DETECT_STRIDE == 0 or cut:
+            candidates = analysis.faces_at(fn, orig_coords=True)
+            if not candidates and (fn % m.YOLO_FALLBACK_STRIDE == 0 or cut):
+                yolo_needed.append(fn)
+    if yolo_needed:
+        analysis.prepopulate_yolo_batch(yolo_needed)
+
+    # Pass 2: replay exact tracker + cameraman state machine (all detections cached!).
+    xs = []
+    current_scene_index = 0
+    for frame_number in range(n_frames):
+        if current_scene_index < len(scenes_boundaries):
+            _start_f, end_f = scenes_boundaries[current_scene_index]
+            if frame_number >= end_f and current_scene_index < len(scenes_boundaries) - 1:
+                current_scene_index += 1
+
+        strategy = (scene_strategies[current_scene_index]
+                    if current_scene_index < len(scene_strategies) else 'TRACK')
+
+        if strategy in _STATIC_LAYOUTS:
+            cameraman.current_center_x = orig_w / 2
+            cameraman.target_center_x = orig_w / 2
+            xs.append(None)
+        else:
+            is_scene_start = (
+                current_scene_index < len(scenes_boundaries)
+                and frame_number == scenes_boundaries[current_scene_index][0])
+            cut = is_scene_start and m.SCENE_CUT_RESET
+            if cut:
+                tracker.reset()
+                cameraman.begin_scene()
+
+            if frame_number % m.DETECT_STRIDE == 0 or cut:
+                candidates = analysis.faces_at(frame_number, orig_coords=True)
+                target_box = tracker.get_target(candidates, frame_number, orig_w)
+                if target_box:
+                    cameraman.update_target(target_box)
+                elif frame_number % m.YOLO_FALLBACK_STRIDE == 0 or cut:
+                    person_box = analysis.person_yolo_at(frame_number)
+                    if person_box:
+                        cameraman.update_target(person_box)
+
+            x1, _y1, _x2, _y2 = cameraman.get_crop_box(force_snap=is_scene_start)
+            xs.append(x1)
+    return xs
+
+
+def plan_from_analysis(analysis, aspect_ratio, audio_path=None):
+    """Build the full osrender scene plan directly from a `ClipAnalysis` cache
+    without touching `cut_clip` or decoding the video again.
+
+    Returns a dict `{plan_scenes, expected_frames, layout_entries, out_w, out_h,
+    orig_w, orig_h, fps}` or `None` when a layout requires a physical clip file
+    (e.g. screencast Gemini check or active-speaker mouth-motion pass), in
+    which case the caller falls back seamlessly to `cut_clip` + `render()`.
+    """
+    import main as m
+    import scene_detection
+
+    orig_w, orig_h = analysis.orig_w, analysis.orig_h
+    fps = float(analysis.fps)
+    out_w, out_h = delivery_size(orig_w, orig_h, aspect_ratio)
+
+    scenes, _ = scene_detection.detect_scenes(
+        analysis.source_video,
+        precomputed_frames=analysis.tn2_frames,
+        precomputed_fps=fps,
+    )
+    if not scenes:
+        from scenedetect import FrameTimecode
+        scenes = [(FrameTimecode(0, fps), FrameTimecode(analysis.n_frames, fps))]
+
+    scene_boundaries = [(s.get_frames(), e.get_frames()) for s, e in scenes]
+    passthrough = source_already_fits(orig_w, orig_h, aspect_ratio)
+
+    if passthrough:
+        strategies = ['TRACK'] * len(scenes)
+    else:
+        strategies = m.analyze_scenes_strategy(analysis.source_video, scenes, analysis=analysis)
+        if screencast_layout.ENABLED:
+            # Screencast / inset checks sample full-res frames for Gemini/YOLO.
+            return None
+
+    splits = {}
+    detected_splits = {} if passthrough else split_layout.detect_split_scenes(
+        analysis.source_video, scenes, strategies, analysis=analysis)
+    if detected_splits and active_speaker.ENABLED:
+        # Active-speaker verification needs dense mouth-region motion frames.
+        return None
+    for scene_idx, centres in detected_splits.items():
+        strategies[scene_idx] = 'SPLIT'
+        splits[scene_boundaries[scene_idx][0]] = centres
+    if splits:
+        print(f"   🪞 SPLIT layout on {len(splits)} scene(s)")
+
+    cameraman = m.SmoothedCameraman(out_w, out_h, orig_w, orig_h, aspect_ratio=aspect_ratio)
+    tracker = m.SpeakerTracker(cooldown_frames=30)
+    xs = _analyze_trajectory_from_analysis(analysis, scene_boundaries, strategies,
+                                           cameraman, tracker)
+    if not xs:
+        return None
+
+    beats = []
+    if punch_in.ENABLED and audio_path:
+        beats = punch_in.emphasis_times(audio_path, len(xs) / fps)
+        if beats:
+            print(f"   🔍 Punch-in on {len(beats)} beat(s)")
+
+    crop_w, crop_h = cameraman.crop_width, cameraman.crop_height
+    ranges = scene_frame_ranges(scene_boundaries, strategies, len(xs))
+    if not ranges:
+        return None
+
+    specs = []
+    for start_f, end_f, strategy in ranges:
+        ss = start_f / fps
+        dur = (end_f - start_f) / fps
+        boxes = None
+        if strategy == 'SPLIT':
+            left, right = splits[start_f]
+            graph = split_layout.split_filtergraph(orig_w, orig_h, out_w, out_h, left, right)
+        elif strategy == 'GENERAL':
+            graph = general_filtergraph(out_w, out_h, orig_w=orig_w, orig_h=orig_h)
+        else:
+            seg_xs = [x if x is not None else 0 for x in xs[start_f:end_f]]
+            if beats:
+                zooms = punch_in.zoom_curve(len(seg_xs), fps, beats, start_offset=ss)
+                boxes = punch_in.crop_boxes(seg_xs, zooms, crop_w, crop_h, orig_w, orig_h)
+            else:
+                crop_y = max(0, (orig_h - crop_h) // 2)
+                boxes = [(crop_w, crop_h, x, crop_y) for x in seg_xs]
+            graph = ""
+        specs.append((ss, dur, graph, boxes))
+
+    try:
+        plan_scenes, expected_frames = gpu_render.build_plan_scenes(
+            specs, orig_w, orig_h, out_w, out_h, fps)
+    except gpu_render.Unsupported:
+        return None
+
+    layout_entries = [(s / fps, e / fps, strategy, None) for s, e, strategy in ranges]
+    return {
+        "plan_scenes": plan_scenes,
+        "expected_frames": expected_frames,
+        "layout_entries": layout_entries,
+        "out_w": out_w,
+        "out_h": out_h,
+        "orig_w": orig_w,
+        "orig_h": orig_h,
+        "fps": fps,
+    }

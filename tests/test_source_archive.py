@@ -405,6 +405,37 @@ class TestRestoreSkipsTheSource:
         assert sorted(os.listdir(tmp_path / JOB)) == [".owner", "x_clip_1.mp4", "x_metadata.json"]
 
 
+    def test_a_file_the_library_does_not_hold_is_not_fetched_again(self, r2, tmp_path, monkeypatch):
+        monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(app, "_source_archive", sa)
+        monkeypatch.setattr(app, "_restore_locks", {})
+        meta_key = real_storage.job_key(OWNER, JOB, "x_metadata.json")
+        clip_key = real_storage.job_key(OWNER, JOB, "x_clip_1.mp4")
+        r2.put(meta_key, data=json.dumps({"shorts": [{"start": 0, "end": 5}]}).encode())
+        r2.put(clip_key, data=b"clip")
+        monkeypatch.setattr(real_storage, "list_keys", r2.list_keys)
+        monkeypatch.setattr(real_storage, "download_file", r2.download_file)
+        proj = SimpleNamespace(metadata_r2_key=meta_key, state={"clips": [
+            {"index": 0, "original_file": "x_clip_1.mp4", "server_file": "x_clip_1.mp4"},
+            {"index": 7, "original_file": None, "server_file": "gone_clip_8.mp4"}]})
+
+        def restore():
+            return asyncio.run(app._restore_job_files(JOB, proj, OWNER))
+        try:
+            assert restore() is True
+            assert sorted(r2.downloads) == sorted([meta_key, clip_key])
+            assert restore() is False and restore() is False
+            assert len(r2.downloads) == 2
+            assert app.jobs[JOB]["result"]["clips"][0]["video_url"].endswith("/x_clip_1.mp4")
+            # A stored file that is missing here still brings the project back.
+            os.remove(tmp_path / JOB / "x_clip_1.mp4")
+            assert restore() is True
+            assert (tmp_path / JOB / "x_clip_1.mp4").read_bytes() == b"clip"
+        finally:
+            app.jobs.pop(JOB, None)
+        assert not (tmp_path / f"{JOB}.restoring").exists()
+
+
 class TestOnDemand:
     def test_fetched_once_for_concurrent_callers(self, cloud_app, r2):
         async def both():

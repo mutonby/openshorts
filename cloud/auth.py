@@ -61,10 +61,22 @@ def issue_jwt(user_id, email) -> str:
 
 
 def _decode_jwt(token: str) -> Optional[dict]:
+    # Every session this server issues carries an expiry: a token without one
+    # (or without a subject) was not made by issue_jwt and is refused.
     try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO])
+        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO],
+                          options={"require": ["exp", "sub"]})
     except Exception:
         return None
+
+
+def _session_ended(payload: dict, current) -> bool:
+    """True for a session opened with an address its account no longer has:
+    support moved the account to another one (cloud/support_ops.py), and
+    whoever signed in with the old one has to sign in with the new one."""
+    opened_with = payload.get("email")
+    now_has = getattr(current, "email", None)
+    return bool(opened_with and now_has and str(opened_with).lower() != str(now_has).lower())
 
 
 class CurrentUser:
@@ -74,12 +86,17 @@ class CurrentUser:
     ``managed_keys.has_active_entitlement`` can read it without awaiting.
     """
 
-    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None):
+    def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None,
+                 watermark_free=False, scope=None):
         self.id = id
         self.email = email
         self.entitled = entitled
         self.plan = plan
         self.upload_post_profile = upload_post_profile
+        self.watermark_free = watermark_free
+        # The scope of the API key that authenticated this request
+        # (cloud/scopes.py); None for a session or a hand-made key.
+        self.scope = scope
 
 
 SUSPENDED_DETAIL = "This account is suspended. Contact info@openshorts.app."
@@ -113,6 +130,7 @@ async def _load_current_user(session, user_id) -> Optional["CurrentUser"]:
         entitled=entitled,
         plan=sub.plan if sub else ("free" if free else None),
         upload_post_profile=profile.profile_username if profile else None,
+        watermark_free=bool(sub is not None or topup_remaining > 0),
     )
 
 
@@ -202,8 +220,11 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
                 "call this endpoint. Use the MCP tools, or create an API key in the "
                 "dashboard for full API access."))
         async with database.session() as session:
-            return await _refuse_banned(session, user_id,
-                                        await _load_current_user(session, user_id))
+            current = await _refuse_banned(session, user_id,
+                                           await _load_current_user(session, user_id))
+        if current is not None:
+            current.scope = scope
+        return current
 
     if not token:
         return None
@@ -219,13 +240,13 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
     if cacheable:
         hit = _cached_user(user_id)
         if hit is not None:
-            return hit
+            return None if _session_ended(payload, hit) else hit
     async with database.session() as session:
         current = await _refuse_banned(session, user_id,
                                        await _load_current_user(session, user_id))
     if cacheable:
         _remember_user(user_id, current)
-    return current
+    return None if _session_ended(payload, current) else current
 
 
 async def _refuse_banned(session, user_id, current):
@@ -268,6 +289,8 @@ class MagicLinkRequest(BaseModel):
 
 class MagicVerifyRequest(BaseModel):
     token: str
+    # The account signed in where the link was opened, when there is one.
+    signed_in_as: Optional[str] = None
 
 
 @router.post("/api/auth/magic-link")
@@ -284,7 +307,8 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         raise HTTPException(status_code=400, detail=disposable_msg)
 
     # Normalize (strip +tags / Gmail dots) so aliases can't mint extra accounts.
-    email = email_policy.normalize_email(payload.email)
+    async with database.session() as session:
+        email = await email_policy.account_email(session, payload.email)
 
     if review_login_enabled() and email == _review_email():
         return {"ok": True, "password_required": True}
@@ -336,6 +360,8 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         if verdict == email_policy.MX_NONE:
             raise HTTPException(status_code=400, detail=(
                 "That email domain can't receive mail. Please double-check the address."))
+        if await _domain_signups_full(email):
+            raise HTTPException(status_code=400, detail=disposable_msg)
     else:
         # The account keeps signing in, but eligibility for the free minutes
         # is re-checked: a temp-mail front whose MX joined disposable_mx.txt
@@ -346,6 +372,30 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
     link = f"{settings.frontend_url}/#/auth/verify?ml={raw_token}"
     await send_magic_link_email(email, link)
     return {"ok": True}
+
+
+async def _domain_signups_full(email: str, now=None) -> bool:
+    """True when this address's domain already brought
+    ``email_policy.DOMAIN_SIGNUPS_PER_WEEK`` email accounts in the last 7 days
+    (email_policy explains the rule). Fails open: a count that cannot be made
+    never refuses a sign-up."""
+    if not email_policy.signup_velocity_applies(email):
+        return False
+    domain = email.rsplit("@", 1)[-1].strip().lower()
+    pattern = "%@" + domain.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    since = (now or _now()) - timedelta(days=7)
+    try:
+        async with database.session() as session:
+            count = (await session.execute(
+                select(func.count(User.id)).where(
+                    User.google_sub.is_(None),
+                    User.created_at >= since,
+                    User.email.like(pattern, escape="\\"))
+            )).scalar_one()
+    except Exception as e:
+        print(f"⚠️ sign-up domain count failed: {e}")
+        return False
+    return count >= email_policy.DOMAIN_SIGNUPS_PER_WEEK
 
 
 async def _deny_free_if_disposable_mx(email: str):
@@ -405,8 +455,12 @@ async def verify_magic_link(payload: MagicVerifyRequest, request: Request = None
             )).scalar_one_or_none()
             if row is None or row.used_at is not None or row.expires_at < _now():
                 raise HTTPException(status_code=400, detail="This sign-in link is invalid or expired.")
-            row.used_at = _now()
             email = row.email.lower()
+            if payload.signed_in_as and payload.signed_in_as.lower() != email:
+                # The dashboard asks before it switches accounts, and calls
+                # again without this field: until then the link stays unused.
+                return {"token": None, "user": {"email": email}}
+            row.used_at = _now()
 
             await lock_signup_email(session, email)
             user = (await session.execute(
@@ -526,6 +580,31 @@ async def login_method(payload: LoginMethodRequest):
     return {"password": review_login_enabled() and _is_review_email(email)}
 
 
+# The one password in the product, so the one place a guess can be repeated.
+# Wrong attempts are counted per process (each API process keeps its own
+# count, so the real ceilings are these times the process count): a few per
+# address, and a ceiling for all addresses together that a distributed guess
+# runs into. While either is reached every attempt is refused, the right
+# password included, or the count would stop nobody.
+REVIEW_LOGIN_WINDOW_SECONDS = 15 * 60
+REVIEW_LOGIN_MAX_PER_ADDRESS = 5
+REVIEW_LOGIN_MAX_TOTAL = 60
+_review_failures: list = []     # (monotonic time, address)
+
+
+def _review_login_blocked(address, now=None) -> bool:
+    now = time.monotonic() if now is None else now
+    cutoff = now - REVIEW_LOGIN_WINDOW_SECONDS
+    _review_failures[:] = [f for f in _review_failures if f[0] > cutoff]
+    if len(_review_failures) >= REVIEW_LOGIN_MAX_TOTAL:
+        return True
+    return sum(1 for _t, a in _review_failures if a == address) >= REVIEW_LOGIN_MAX_PER_ADDRESS
+
+
+def _review_login_failed(address, now=None) -> None:
+    _review_failures.append((time.monotonic() if now is None else now, address))
+
+
 @router.post("/api/auth/review-login")
 async def review_login(payload: ReviewLoginRequest, request: Request = None):
     """Password sign-in for the single account named by REVIEW_LOGIN_EMAIL.
@@ -534,10 +613,15 @@ async def review_login(payload: ReviewLoginRequest, request: Request = None):
     cannot open a magic link sent to our test inbox. Only that existing account
     can sign in this way, and only while both env vars are set."""
     email = email_policy.normalize_email(payload.email)
+    address = request.client.host if request is not None and request.client else None
+    if review_login_enabled() and _review_login_blocked(address):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     ok = (review_login_enabled()
           and _is_review_email(email)
           and hmac.compare_digest(payload.password.encode(), settings.review_login_password.encode()))
     if not ok:
+        if review_login_enabled():
+            _review_login_failed(address)
         raise HTTPException(status_code=401, detail="Wrong email or password.")
     async with database.session() as session:
         async with session.begin():
@@ -633,6 +717,9 @@ async def get_me(request: Request):
         sub = bal["_sub"]
         from .onboarding import is_pending as _survey_pending
         survey_pending = await _survey_pending(session, user)
+        user_row = await session.get(User, user.id)
+    from .account import parse_brand_kit
+    brand_kit = parse_brand_kit(getattr(user_row, "brand_kit_json", None) if user_row else None)
     # Report the entitling subscription when there is one; otherwise fall back to
     # a row that needs the customer's attention (card declined, payment never
     # finished). Without this a past_due customer sees a plain free account and
@@ -660,10 +747,14 @@ async def get_me(request: Request):
         # Drives the "Manage billing" route in the UI: any Stripe relationship,
         # live or broken, must keep the portal reachable.
         "has_billing_account": bool(sub or attention),
+        "watermark_free": bal["watermark_free"],
+        "free_download_limit": bal["free_download_limit"],
+        "brand_kit": brand_kit,
         "minutes": {
             "plan_allowance": bal["plan_allowance"],
             "plan_used": bal["plan_used"],
             "plan_remaining": bal["plan_remaining"],
+            "rollover_minutes": bal["rollover_minutes"],
             "topup_remaining": bal["topup_remaining"],
             "remaining": bal["remaining"],
         },

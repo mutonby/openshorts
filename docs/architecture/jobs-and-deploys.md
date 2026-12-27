@@ -43,6 +43,22 @@ Guards that keep the card from filling:
   wait behind long ones only. Whisper keeps the slot when it falls to the
   CPU: the process holds its CUDA context until it exits, and handing the
   slot back let the next process in to hit the same OOM.
+- **A full card is waited for.** A transcription that gets "out of memory"
+  from the card drops its model, waits for room (`ASR_CARD_WAIT`, 120 s;
+  `WHISPER_CARD_MB`, `PARAKEET_CARD_MB`) and tries the card once more, Parakeet
+  and whisper alike; only then does whisper go to the CPU. Without the wait a
+  card filled for a few seconds by the other slots sent a whole long source
+  to CPU whisper, on several cores for as long as the video lasts. A
+  `require_gpu` process (prepare-only) never waits: its worker transcribes.
+- **The spoken language is asked first** (`ASR_LANGUAGE_PROBE=1`, off by
+  default; `transcribe_backends.language_outside_parakeet`). A small whisper
+  (`ASR_LANGUAGE_PROBE_MODEL`, `tiny`) listens to three 30 s windows on the
+  CPU, and a source every window places outside Parakeet's languages
+  (`ASR_LANGUAGE_PROBE_MIN`, 0.7) goes straight to whisper: no Parakeet pass
+  to throw away, and no noise that reads as English accepted as a transcript.
+  It only ever skips Parakeet; unsure or broken, the order is as before. It
+  costs a few CPU seconds on every source, so it is a trade of CPU for room
+  on the card and for the right words.
 - **Parakeet leaves the card before the whisper fallback**
   (`transcribe_backends._drop_parakeet`): its arena (~7 GB on a long video)
   made whisper hit CUDA OOM and the whole transcription ran on the CPU. A
@@ -92,11 +108,53 @@ Speed at equal quality:
 - **Cheap cut** (`ffmpeg_utils.INTERMEDIATE`): the cut is decoded again by the
   reframe at once, so on NVENC it uses p1 at a lower `-cq` (`CUT_NVENC_PRESET`,
   `CUT_NVENC_CQ`) instead of p4 + hq + AQ. libx264 keeps its old settings.
+- **Cheap samples** (`CUT_GOP`, default 30; `OPENCV_FFMPEG_THREADS`, default 4,
+  set by `main.py` before it imports cv2): the layout checks that are not on
+  `frame_sampler` yet read a few frames per scene from the cut with a seek +
+  read, and OpenCV decodes on the CPU from the keyframe before each one, on a
+  pool the size of the machine. At the encoders' 250-frame spacing that was the
+  largest share of a job's CPU on a host whose render is on the card: ~100
+  samples of a 60 s 1080p cut cost 155 CPU-s, 25 with a keyframe a second and
+  four threads (and less time on the clock), for a cut 1-7% larger. Only the
+  cut is spaced that way; `CUT_GOP=0` gives the encoder's own back. The same
+  samples in one forward pass on the card (`frame_sampler.read_at_path`) cost
+  4 CPU-s: a check moved there must ask for all its frames at once, not once
+  per scene, or every call decodes the clip from its first frame.
+- **One sampling of the source** (`layout_picker.sample_frames` keeps its last
+  answer): the layout choice and the burned-subtitle check ask for the same 12
+  frames of the same file.
 - **Thread cap** (`bin/ffmpeg`, first on the image's `PATH`): every ffmpeg gets
   `-threads FFMPEG_THREADS` per input and the same for its filter graphs.
   Uncapped, each one sized its pools to the whole machine, so a few jobs kept
   more runnable threads than cores. Decoding and filtering are deterministic:
   the clips are byte-identical. Unset or 0 = uncapped.
+- **Media programs run apart from the API** (`bin/confined`): job processes,
+  the pro render, `osrender` and every ffmpeg, ffprobe, deno and node of the
+  image (yt-dlp starts the last two) start through it, without the server's
+  credentials in their environment and in a Landlock domain of their own, from
+  which the memory and environment of the API's processes cannot be read. The
+  domain restricts nothing they use (files, GPU, network). `MEDIA_CONFINE=0`, or a kernel or `setpriv` without
+  Landlock, leaves only the trimmed environment. Python calls it through
+  `confine.confined()`, a no-op outside the image. The code in the image
+  belongs to root: the app writes only to `output/`, `uploads/` and its caches
+  (`.cache`, `.nv`, `.config/Ultralytics`, `.config/matplotlib`).
+- **The API opens no source video itself** (the clips it reads are encodes made
+  here). Thumbnail Studio's frames come from
+  `frame_sampler.read_apart` (OpenCV in a confined process that hands back the
+  decoded pictures: the same frames, ~0.3 s more per call), the length of a
+  source from ffprobe (`upload_media.picture_seconds`), and whisper is given
+  the samples ffmpeg decoded (`transcribe_backends._whisper_audio`), as
+  Parakeet always was: PyAV, which faster-whisper decodes a path with, reads
+  nothing, in the API or in a job.
+- **Edits and outside services have threads of their own** (`app._run_edit`,
+  `app._run_for`): the event loop's default threads start the jobs and read
+  their files, so the work asked for on a finished clip (AI edit, hook, captions,
+  recut, reframe, pro mode, the scene list, its `wm_` copy) and Thumbnail
+  Studio's transcription and frames run on `EDIT_THREADS`, and what mostly waits
+  for an outside service (dubs, titles, descriptions, thumbnails, AI Shorts
+  scripts and actor pictures) on `REMOTE_THREADS`. An account holds at most
+  `EDITS_PER_ACCOUNT` / `REMOTE_PER_ACCOUNT` of them at once; the next request
+  waits its turn.
 - **Jobs run niced** (`JOB_NICE`, default 10, `app._lower_priority`): under CPU
   pressure the API and the editor endpoints, which run in the API process, go
   first. Containers compete by their CPU weight, not by nice, so this only
@@ -145,7 +203,18 @@ Speed at equal quality:
   asked for, off the event loop; `/api/hook` strips past it without encoding.
   Same filter and encoder as before, so the file is the same. No recipe or a
   failed encode: the walk-back stops as it always did. `HOOK_LAZY=0` encodes
-  it in the pass again.
+  it in the pass again. Remote workers that send recipes skip it too
+  (`remote_worker.adopt_recipe`, see remote-worker.md).
+- **Burn on the card** (`gpu_burn.py` + `osrender burn`): the hook + captions
+  (+ `wm_`) pass decodes on NVDEC, repeats `overlay`'s and `ass`'s 8-bit blend
+  arithmetic in CUDA (same libass, set up as vf_subtitles does; the static
+  images converted to yuva420p by ffmpeg itself) and encodes every output
+  from device memory with the same NVENC settings, the audio copied. Its
+  pictures are the ffmpeg pass's byte for byte
+  (`tests/test_gpu_burn_equivalence.py`). Only for an `ass=filename=..:
+  fontsdir=..` caption filter and `main.watermark_filter`'s mark; anything else
+  or any failure burns with ffmpeg. `GPU_BURN=0` turns it off. Also used by
+  `subtitles.burn_subtitles` and `hooks.materialize`.
 - **Sparse trajectory** (`reframe_v2._sparse_trajectory`, `SPARSE_TRAJECTORY`):
   the detectors look at one frame in `DETECT_STRIDE` plus scene starts, and only
   in TRACK scenes, so only those are scaled and piped (ffmpeg `select`). It

@@ -4,9 +4,27 @@
 
 The count is not a setting, it is derived. `get_viral_clips` builds ~90 s scoring
 windows over the transcript, scores them in batches, shortlists the best
-`shortlist_target` (`min(10, duration//90 + 2)`, floor 3) and asks the detail pass
-for `clip_count_targets(len(shortlist))` clips. The floor matters: jobs that
-return only 1-3 clips retain far worse than jobs that return 4-9.
+`shortlist_target` and asks the detail pass for `clip_count_targets` clips per
+group of the shortlist (`detail_plan`). The floor matters: jobs that return
+only 1-3 clips retain far worse than jobs that return 4-9.
+
+**Up to half an hour** the shortlist is `min(10, duration//90 + 2)` (floor 3),
+one detail call, 6 to 12 clips from 12 minutes on.
+
+**Past half an hour the count follows the length** (`length_floor`): at least
+one clip for every `CLIP_LONG_SECONDS_PER_CLIP` (300 s; 0 turns it off), at
+most `CLIP_MAX_PER_JOB` (60, also what a worker's metadata may carry). The
+shortlist grows to five windows for every three clips of that floor and is
+read in groups of ten in video order (`detail_groups`), one detail call per
+group, each asked for its own 6-12: an hour gives 12-24, two hours 24-48,
+five hours 60. Until 20-nov-2026 the shortlist stopped at 10 whatever the
+length, so a five-hour source came back with the 6-12 clips of a quarter of an
+hour while it was charged for every minute. On a five-hour transcript the
+count went from 6 clips to 58, from every hour of it, with ten detail calls
+instead of one. A pinned count (`CLIP_TARGET_MIN`/`MAX`: the user's
+own number, the free plan's cap) is never added to. The public pages that
+state the count (`dashboard/seo/clip-tools.js`, the landing FAQ, the game and
+stream pages) say the same: change them with it.
 
 Two invariants keep that chain from leaking:
 
@@ -36,7 +54,9 @@ them.
 The vision pass uploads the video, Gemini returns the same `{"shorts"}` shape
 (`gemini_worker.VisualResponse`) in the same 15-60 s band, so every later stage
 is identical. `CLIP_TARGET_MIN`/`MAX` apply directly (there are no scoring
-windows). The transcript is stored as `{"language": "none", "segments": []}`, so
+windows); without them it is the classic 3-15, and past half an hour the same
+`length_floor` as the transcript path, spread over the stretches the model
+watches (`clip_selection.vision_targets`). The transcript is stored as `{"language": "none", "segments": []}`, so
 the clips have no subtitles, which is correct.
 
 **This is the one stage that sends Gemini the video instead of frames, on
@@ -72,3 +92,72 @@ silently). Self-host `/api/process` then accepts a request without
 `X-Gemini-Key` and `/api/config.localLlm` tells the dashboard not to demand one.
 Frame-based stages (`layout_picker`, `screencast_layout`, `get_visual_clips`)
 stay on Gemini. Never wired in cloud mode: `BILLING_ENABLED` ignores it.
+
+## xAI for the text passes, Gemini as fallback (`llm_route.py`)
+
+A second, opt-in provider for the text-only calls, chosen per stage. Unlike the
+local backend above it never replaces Gemini: it is tried first and Gemini
+answers whatever it does not. Without these variables nothing changes.
+
+- **Stages**: `LLM_ROUTE_CLIPS` (score, detail and detail-floor passes of
+  `get_viral_clips`), `LLM_ROUTE_TITLES` (pro-mode keyword titles,
+  `pro_mode._ask_model`), `LLM_ROUTE_TEXT` (other text-only JSON calls:
+  SaaS-shorts analysis, free-tool metadata, the thumbnail title/critic/concept
+  passes, the editor's filter repair). Each is `gemini` (default) or `xai`, and
+  needs `XAI_API_KEY`. Calls that carry frames, images or video, and calls that
+  use Google Search grounding, are never routed.
+- **Call**: OpenAI-compatible `POST {XAI_BASE_URL}/chat/completions`, model
+  `XAI_MODEL` (default `grok-4.20-0309-non-reasoning`: keep a dated id, an alias
+  can move to another release and price), the stage's pydantic schema as
+  `json_schema` (a schemaless call asks for `json_object`), temperature 0.2,
+  `XAI_TIMEOUT` (60 s). `x-grok-conv-id` is set per stage so calls sharing a
+  prompt prefix hit xAI's prompt cache. The score batch stays at 8 windows
+  (`score_batch_size` only shrinks it for the local backend).
+- **Fallback**: an HTTP error, a timeout, a connection error, a credit or rate
+  refusal (402/429), a body that is not a JSON object, JSON that fails the
+  schema or a truncated answer sends the same prompt to the existing Gemini
+  code (with its retries and policy-block handling) in the same call. Auth,
+  credit, rate, timeout, connection and 5xx failures also open a short breaker
+  (2-15 min) so the next calls skip xAI instead of failing one by one; an
+  auth or credit refusal queues one admin alert.
+- **Cost**: xAI returns the billed cost of each call (`usage.cost_in_usd_ticks`,
+  1e-10 USD) and its cached prompt tokens; the call's cost record carries them
+  with `provider: "xai"`, or `provider: "gemini"` plus `fallback_reason` /
+  `gated_reason`. A clip job's `cost_analysis` adds `by_provider`
+  (calls, tokens, cached tokens, USD, models) and `gemini_because`, and the job
+  log prints one `[llm_route] clips job=xai|mixed|gemini` line.
+- **Spending guard** (before every xAI call; any "no" means Gemini):
+  - `XAI_BALANCE_FLOOR_USD`: keep the team's prepaid credit above this. The
+    balance comes from the Management API (`XAI_MANAGEMENT_KEY`, billing
+    read-only is enough), under `management-api.x.ai/v1/billing/teams/{XAI_TEAM_ID}`:
+    `postpaid/invoice/preview` gives `prepaidCredits` (credit at the start of
+    the month) minus `prepaidCreditsUsed` (this month's use so far), which is
+    the console's figure. `prepaid/balance` (`total.val`) only books spend once
+    a month is settled, so it runs high; it is read too and only ever lowers
+    the result (the lower of the two wins). All amounts are cents and credit is
+    negative. The API
+    process refreshes it every `LLM_ROUTE_WATCH_SECONDS` (120 s, at most once per
+    `XAI_BALANCE_REFRESH_SECONDS`, 300 s) into the shared state, where the job
+    processes read it: they do not get the management key
+    (`app.CHILD_ENV_DENYLIST`). At or under the floor everything pauses; it
+    resumes once the balance is
+    `XAI_BALANCE_RESUME_MARGIN_USD` (default 10 % of the floor) above it. A
+    balance older than `XAI_BALANCE_MAX_AGE_SECONDS` (1800 s) is unknown, and
+    unknown means Gemini.
+  - `XAI_MONTHLY_BUDGET_USD` / `XAI_DAILY_BUDGET_USD`: cap on this deployment's
+    own xAI spend per UTC month / day, summed from the billed costs in the
+    ledger. Without a management key these are the only bound: a floor with no
+    balance source and no budget routes everything to Gemini. The budget cannot
+    see what other users of the same xAI team spend.
+  - A file `off` in the state dir switches every stage to Gemini at once,
+    without a deploy (`touch output/.llm_route/off`; delete it to switch back).
+- **State**: `LLM_ROUTE_STATE_DIR` (default `output/.llm_route`, a dot entry no
+  sweep touches). `state.json` holds the cached balance, the pause and breaker,
+  and pending alerts; `ledger.json` holds per-day, per-stage xAI calls, tokens,
+  cached tokens, USD and seconds, Gemini answers by reason (`fallbacks`,
+  `gated`) and clip jobs by `jobs_xai` / `jobs_mixed` / `jobs_gemini` (70 days).
+  Both are small JSON files updated under `flock`, shared by the API and job
+  processes of one host. A remote worker without the variables stays on Gemini.
+- **Alerts**: the API's `_llm_route_watch` sends the pause, resume and
+  account-refusal messages through `alerts.notify` (daily digest unless
+  per-event alerts are on).

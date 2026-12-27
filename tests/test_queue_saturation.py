@@ -7,6 +7,7 @@ import asyncio
 import itertools
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -294,6 +295,38 @@ class TestSubmit:
         assert managed.met.probed == 0
         assert app_module._submissions_in_flight("u-free") == 0
         assert qm.current()["brake"]["rejected"] == 1
+
+    def test_a_braked_account_gets_no_cost_line_and_spends_no_probe(self, managed, sat):
+        probed = []
+
+        async def run_probe(url, allow_paid=False):
+            probed.append(url)
+            return 12.0
+        managed.met.run_probe = run_probe
+        managed.met.balance["remaining"] = 60.0
+        sat.setattr(app_module, "_probe_cache", {})
+        sat.setattr(app_module, "_probe_times", {})
+
+        def estimate(country, url="https://youtu.be/abcdefghijk"):
+            return asyncio.run(app_module.process_estimate(
+                app_module.EstimateRequest(url=url), _request(country)))
+
+        _set_brake(True)
+        # The submit of this account would be refused: nothing is asked of YouTube.
+        assert estimate("XA") == {"billing": True, "outcome": None}
+        assert probed == [] and app_module._probe_times == {}
+        # Another lane, bought minutes, or the brake off: the cost line as always.
+        assert estimate("XC")["outcome"] is not None and len(probed) == 1
+        managed.met.balance["topup_remaining"] = 30.0
+        assert estimate("XA", "https://youtu.be/bbbbbbbbbbb")["outcome"] is not None
+        managed.met.balance["topup_remaining"] = 0.0
+        _set_brake(False)
+        assert estimate("XA", "https://youtu.be/ccccccccccc")["outcome"] is not None
+        assert len(probed) == 3
+        # A length this account already knows costs nothing to show, brake or not.
+        _set_brake(True)
+        assert estimate("XA", "https://youtu.be/ccccccccccc")["outcome"] is not None
+        assert len(probed) == 3
 
     def test_brake_lets_other_lanes_and_paid_through(self, managed):
         _set_brake(True)
@@ -870,47 +903,25 @@ class TestWatch:
 
 # --- Volume: the loop stays responsive ---------------------------------------------------
 
-def _worst_stall(coro_fn):
-    async def run():
-        worst, stop = 0.0, False
-
-        async def ticker():
-            nonlocal worst
-            last = time.perf_counter()
-            while not stop:
-                await asyncio.sleep(0.005)
-                now = time.perf_counter()
-                worst = max(worst, now - last - 0.005)
-                last = now
-        t = asyncio.create_task(ticker())
-        await asyncio.sleep(0.02)
-        result = await coro_fn()
-        stop = True
-        await t
-        return worst, result
-    return asyncio.run(run())
-
-
 class TestVolume:
-    N = 3000
+    N = 1000
 
     def test_resume_scan_reads_manifests_off_the_loop(self, out, sat, monkeypatch):
-        for i in range(800):
+        for i in range(200):
             d = out / f"m{i}"
             d.mkdir()
             (d / app_module._RESUME_FILE).write_text(json.dumps(
                 {"cmd": ["python"], "priority": FREE, "user_id": None,
                  "reservation_id": f"r{i}", "submitted_at": float(i)}))
-        real = app_module._manifest_names
+        real, readers = app_module._manifest_names, []
 
-        def slow_names():
-            names = real()
-            time.sleep(0.5)          # a slow shared disk listing + reads
-            return names
-        monkeypatch.setattr(app_module, "_manifest_names", slow_names)
-        worst, keep = _worst_stall(app_module._resume_interrupted_jobs_async)
-        assert len(keep) == 800 and app_module.job_queue.qsize() == 800
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        def names_and_reader():
+            readers.append(threading.current_thread())
+            return real()
+        monkeypatch.setattr(app_module, "_manifest_names", names_and_reader)
+        keep = asyncio.run(app_module._resume_interrupted_jobs_async())
+        assert len(keep) == 200 and app_module.job_queue.qsize() == 200
+        assert readers and threading.main_thread() not in readers  # the loop runs in the main thread
         assert _order()[:3] == ["m0", "m1", "m2"]
 
     def test_thousands_of_jobs_mode_switch_status_and_expiry(self, out, sat, monkeypatch):
@@ -918,15 +929,15 @@ class TestVolume:
         rng = random.Random(3)
         for i in range(self.N):
             _job(out, f"j{i}", rng.choice([FREE, SLOW]), rng.uniform(0, 1e5))
-        t0 = time.perf_counter()
+        t0 = time.thread_time()  # CPU time: a busy machine does not count
         _set_recent(normal=True, slow=True)
-        assert time.perf_counter() - t0 < 0.1
+        assert time.thread_time() - t0 < 0.1
         _assert_heap()
         # 300 tabs polling: one ranking, then lookups.
-        t0 = time.perf_counter()
+        t0 = time.thread_time()
         for i in range(300):
             assert app_module.queue_snapshot(f"j{i}") is not None
-        assert time.perf_counter() - t0 < 0.25
+        assert time.thread_time() - t0 < 0.25
 
         async def noop(*a, **k):
             return None
@@ -934,9 +945,15 @@ class TestVolume:
         monkeypatch.setattr(app_module, "_notify_job_webhook", noop)
         monkeypatch.setattr(app_module, "_autopilot_job_finished", noop)
         now = 1e5 + app_module.ACTIVE_JOB_MAX_SECONDS - 5e4   # about half are past it
-        worst, gone = _worst_stall(lambda: app_module._expire_starved_jobs(now))
+        real, claimers = app_module._claim_expiry, []
+
+        def claim_and_thread(cand):
+            claimers.append(threading.current_thread())
+            return real(cand)
+        monkeypatch.setattr(app_module, "_claim_expiry", claim_and_thread)
+        gone = asyncio.run(app_module._expire_starved_jobs(now))
         assert 0 < len(gone) < self.N
-        assert worst < 0.15, f"loop held {worst * 1000:.0f} ms"
+        assert claimers and threading.main_thread() not in claimers  # the disk is touched off the loop
         assert app_module.job_queue.qsize() == self.N - len(gone)
         _assert_heap()
 

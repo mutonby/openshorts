@@ -14,6 +14,37 @@ per user are free and each later one costs `MANAGED_ANALYSIS_MINUTES` again
 (`app._ai_edit_minutes`, in memory per UTC day). Thumbnail image generation,
 thumbnail transcription/analysis and SaaS-shorts analysis keep their fixed cost.
 
+The probe bills the length yt-dlp reports, so two guards keep a charge to what
+was really fetched:
+- A live stream still on air, upcoming or still being processed by YouTube
+  (`yt_clients.live_not_ready`: `is_live`, `is_upcoming`, `post_live`) is refused
+  at the probe with `LiveStreamOnAir` (400, no route retried, nothing reserved):
+  its reported duration is the time elapsed, but the download only gets the
+  last seconds at the live edge.
+- When a job completes, `app._trim_to_downloaded_source` reads the source on
+  disk (ffprobe); if it is more than `SOURCE_SHORTFALL_MINUTES` (1) shorter than
+  the reservation, `metering.trim_reservation` lowers the row to the source's
+  billable minutes before the commit (bought minutes back first, then the
+  plan's). It only ever lowers, and does nothing when no source is on disk.
+
+A local file's length (`metering.probe_file_minutes`, the shortfall check
+above, `main.cap_source_duration`) is `upload_media.media_seconds`: the longer
+of what its header declares and what its packets run, never the header alone,
+which a client can set to anything.
+
+An upload (a `/api/process` file, an agent `PUT /api/uploads/{id}`, a Thumbnail
+Studio file) is checked and rewritten by `upload_media.normalize` before
+anything else reads it: only single-file containers (`-format_whitelist`, local
+file only), no picture past `UPLOAD_MAX_PIXELS` (decoding stops there), no
+timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second, only the
+codecs cameras, phones, recorders and editors write (`upload_media.VIDEO_CODECS`
+/ `AUDIO_CODECS`, 415 otherwise; a file from a link too); the copy
+is an mp4 (mkv when mp4 cannot hold the codecs) under a name the server chose,
+with the first video and audio stream. At most `UPLOAD_CHECK_CONCURRENCY` run
+on the host and two per account (429/503 past that). A metered upload carries
+`SOURCE_CAP_MINUTES` like a URL job, and a Thumbnail Studio copy stops a minute
+past `THUMBNAIL_MAX_SOURCE_MINUTES` (then refused as too long).
+
 ## Cost line and picked stretch (`/api/process/estimate`, `SourceCost.jsx`)
 
 Under the source input the dashboard says what the video will cost before it
@@ -94,6 +125,8 @@ every refusal, API and MCP included. Refusals are counted in the queue alerts.
 - Every surface that opens the plan modal passes a `source` (`meter`, `menu`, `results_banner`, `partial_banner`, `partial_processing`, `first_video_banner`, `watermark`, `autopilot`, `queue`, `queue_full`, `thumbnails`, `clip_editor`, `autopilot_run`); it rides on `UpsellModalSeen`/`QuotaWallSeen` and on the checkout events, so each surface can be measured on its own.
 - A 402 outside the main clip flow calls `lib/api.openQuotaWall(err, source)`; the app shell listens for it and opens the quota wall instead of an error string.
 - The wall's "this video is N min long" copy only applies when the user still has at least a minute: the pre-probe 402 sends a floor of 1 for `minutes_required`, which is not a duration.
+- A subscriber who runs out of plan minutes gets the wall with the one-time packs as the main action (`packsFirst`): no plan cards (the checkout refuses a second plan), and the copy names the day the plan's minutes come back (`me.period_end`). `QuotaWallSeen` and the checkout events carry `account_plan`.
+- The sign-in modal leads with Google when it is enabled and names the stashed plan and its price (`LoginModalSeen`, `LoginMethodChosen`).
 - A plan picked while signed out is stashed (`lib/pendingPlan.js`, two-hour TTL). `#/pricing` opens the sign-in at once, AuthContext sends the new session back to `#/pricing`, and the section opens that checkout (`CheckoutStarted` with `resumed=1`).
 - `#/pricing?plan=<plan>[&interval=year]` opens that plan's checkout (through the sign-in when signed out) and drops the param afterwards.
 - Emails link to `#/pricing?src=email_<kind>`; checkouts from there are tagged `pricing_email_<kind>`. In nginx, `/pricing?<query>` redirects to the picker at `/#/pricing?<query>`; a bare `/pricing` goes to the homepage plan table (`/#pricing`).
@@ -135,6 +168,32 @@ the generic churn alert does not fire twice. The alert names the reason and
 rating, never the written text (see `alerts.user_ref`): read reviews in the
 table.
 
+The offer is worded in money and dates (each renewal's price with and without
+the discount, the day it starts, nothing charged or refunded today), and the
+confirm step says the library stops being permanent once the plan ends.
+
+**What happens to the library** (`cloud/videos.py` sweeps, every 6 h): it is
+kept `VIDEO_RETENTION_GRACE_DAYS` (7) after the plan ends, as the Terms
+(section 13), the privacy policy and the History tab say. An account that
+falls back to the free plan is skipped by `purge_free_expired` (and by the
+"deleted tomorrow" warning) while `metering.in_paid_grace` holds, then follows
+the free 7-days-per-clip expiry like any other. "Free" for retention
+(`metering.is_free_user`) is any account without a live plan or a month on
+hold, whether or not it may have free minutes: an account on a disposable
+domain is not eligible for minutes and its clips still expire. Only a
+deployment with no free plan has no free libraries; there an account whose
+plan ended is emptied by `purge_expired` after the same grace. Once a day
+`purge_orphan_jobs` walks the bucket for job folders no `projects` or
+`user_videos` row names (an archive without a project row, rows deleted while
+the folder stayed): untouched for the free retention plus the grace, they go
+whole when the owner is gone or on the free expiry; a paid account's are kept.
+The end is
+`metering.plan_ended_at`: the webhook that cancelled it or marked it unpaid,
+never later than the paid period; a checkout that never charged
+(`incomplete*`) was never a plan and gets no grace. A change to this period
+changes the Terms, the privacy policy, `docs/compliance/retencion.md` and the
+copy of `HistoryTab.jsx` and `CancelPlanModal.jsx` with it.
+
 The last step leads with a retention offer (`RETENTION_COUPON_ID` env):
 `GET /api/billing/retention-offer` says whether this subscription gets it (live
 monthly plan, no discount on it, never offered before: `retention_offer` in the
@@ -170,6 +229,27 @@ who they are. Closed lists mirrored in the JSX (a test checks), stored in
 `onboarding_surveys` (user-owned; a skip is a row too, so it is asked once), and
 tracked as `SignupSurveyAnswered` with one `goal_<x>` prop per goal.
 
+## Affiliate referrals (`cloud/affiliates.py`, `dashboard/src/lib/affiliate.js`)
+
+The programme (codes, commissions, payouts) runs in a separate portal that
+listens to the same Stripe account and pays the code in the customer metadata
+(`affiliate_code`, `affiliate_click_id`). This repo only carries the code there:
+
+1. `/?ref=CODE` is kept in localStorage (`os_aff`, last click wins, 60 days) and
+   the click is posted to `VITE_AFFILIATE_PORTAL_URL`. Only with marketing
+   consent; without that build variable nothing happens. A click from a paid ad
+   is reported and not kept. Static pages have no banner, so they store nothing
+   and pass the code on in their links.
+2. Right after sign-up the browser posts it to `/api/auth/affiliate`, which
+   applies the programme terms: the account was created after the click and
+   within the window, is minutes old, and its address did not have an erased
+   account. One row per account in `affiliate_referrals` (user-owned).
+3. `ensure_stripe_customer` creates the customer with it. Reading the referral
+   can never fail the sale.
+
+Top-ups are one-time payments without an invoice, so the portal earns nothing on
+them. The figures the page states are `AFFILIATES` in `seo/data.js`.
+
 ## Account erasure (GDPR art. 17, `cloud/account.py`)
 
 `DELETE /api/account` (dashboard: Account → Delete account) is immediate and
@@ -199,6 +279,8 @@ directory and they are served publicly at `/thumbnails/`.
 What deliberately survives: the Stripe customer and its invoices (6-year
 retention, Spanish commercial law) and one `account_deletions` row holding a
 sha256 of the email as proof the erasure happened, itself purged after 5 years.
+It is taken of the mailbox's name (`email_policy.mailbox_email`); look one up with
+`account.email_fingerprints`, which also covers rows stored under an older spelling.
 The "why are you leaving" answer is a closed list (`DELETION_REASONS`), never
 free text: anything typed would land in a row designed to outlive the user.
 `_apply_topup` reads the user id from Stripe metadata, so it confirms the row
@@ -261,6 +343,13 @@ recent activity (`GET /users/{id}/activity`) and fix it with one action at a tim
   write one committed `support_adjust` ledger row instead of rewriting history.
   `delete_account` runs `account.erase_account` without the Stripe step and
   without the goodbye email, and refuses a live subscription row.
+- `change_email` hands the account to the new address: the linked Google account
+  is unlinked (Google at the new address links again, `oauth._google_user`),
+  unused sign-in links to the old one and Google sign-ins half way are deleted,
+  and a session token names the address it was opened with, so the ones of the
+  old address stop (`auth._session_ended`). The customer has to be told to sign
+  in with the new address: the previous Google account would start a new, empty
+  account. API keys are left alone: they run integrations.
 - `ban` sets `users.ban_reason`: sign-in (magic link, Google, review login) is
   refused and `_load_current_user` treats the account as nobody, so sessions, API
   keys, OAuth tokens and Autopilot stop with it (`get_current_user_optional`

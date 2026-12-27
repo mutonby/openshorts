@@ -1,11 +1,24 @@
 """Cloudflare R2 (S3-compatible) storage for the users' durable video library.
 
-Layout: users/<user_id>/<job_id>/<filename>, plus a paid job's source video at
-users/<user_id>/<job_id>/source/<random>.<ext> (cloud/source_archive.py), kept
-out of project restores. Presigned URLs give private,
-time-limited view/download links. Delete-by-prefix wipes a user's whole library
-when their subscription's grace period ends.
+Layout: users/<user_id>/<job_id>/<private>/<filename>, plus a paid job's source
+video at users/<user_id>/<job_id>/source/<random>.<ext>
+(cloud/source_archive.py), kept out of project restores. Delete-by-prefix
+wipes a user's whole library when their subscription's grace period ends.
+
+The bucket answers on a public custom domain (R2_PUBLIC_BASE), so a key is a
+link for whoever can spell it, and a free user knows their own user id, job id
+and every file name of the job. Only the free plan's watermarked copy
+(``wm_<final>``) sits at the plain users/<user_id>/<job_id>/<filename>: every
+other file of a job (the clean canonical, the clean twin, the recipes, the
+metadata JSON with the transcript) goes one folder down, in ``private_segment``,
+a name only this server can compute. Before 17-dec-2026 they all sat side by
+side and dropping ``wm_`` from a link fetched the clean clip. Objects written
+before that keep their old key until the job is purged: ``find_job_file``
+looks in both places.
 """
+import hashlib
+import hmac
+import re
 from urllib.parse import quote
 
 import boto3
@@ -34,8 +47,88 @@ def user_prefix(user_id) -> str:
     return f"users/{user_id}/"
 
 
-def job_key(user_id, job_id, filename) -> str:
+# The only names that are handed to a free account as a link.
+PUBLIC_PREFIX = "wm_"
+_PRIVATE_RE = re.compile(r"p-[0-9a-f]{40}")
+
+
+def private_segment(job_id) -> str:
+    """The folder of a job's files that are not for the free plan to fetch,
+    or "" when this deployment has no secret to name it with."""
+    secret = settings.r2_private_secret
+    if not secret:
+        return ""
+    mac = hmac.new(secret.encode(), f"r2-private:{job_id}".encode(), hashlib.sha256)
+    return f"p-{mac.hexdigest()[:40]}"
+
+
+def legacy_job_key(user_id, job_id, filename) -> str:
+    """Where every file of a job sat before the private folder existed."""
     return f"users/{user_id}/{job_id}/{filename}"
+
+
+def job_key(user_id, job_id, filename) -> str:
+    """The key ``filename`` of that job is written at. The job's own prefix
+    (an empty name), a sub-path (``source/``) and a watermarked copy stay at
+    the top of the job; anything else goes into its private folder."""
+    filename = str(filename or "")
+    segment = private_segment(job_id)
+    if (not filename or "/" in filename or filename.startswith(PUBLIC_PREFIX)
+            or not segment):
+        return legacy_job_key(user_id, job_id, filename)
+    return f"users/{user_id}/{job_id}/{segment}/{filename}"
+
+
+def job_file_name(key, user_id, job_id):
+    """The file name of ``key`` if it is a file of that user's job (at the top
+    of the job or in a private folder), else None. For a row that is trusted
+    for the name and not for where it points."""
+    prefix = f"users/{user_id}/{job_id}/"
+    if not isinstance(key, str) or not key.startswith(prefix):
+        return None
+    rest = key[len(prefix):]
+    head, sep, tail = rest.partition("/")
+    if sep and _PRIVATE_RE.fullmatch(head):
+        rest = tail
+    return rest if rest and "/" not in rest else None
+
+
+def find_job_file(user_id, job_id, filename):
+    """``(key, size)`` of that job's file in the bucket, looking where it is
+    written now and then where it used to be; None when it is in neither."""
+    seen = []
+    for key in (job_key(user_id, job_id, filename),
+                legacy_job_key(user_id, job_id, filename)):
+        if key in seen:
+            continue
+        seen.append(key)
+        size = object_size(key)
+        if size is not None:
+            return key, size
+    return None
+
+
+def job_file_keys(user_id, job_id, filename) -> list:
+    """Every key that may hold ``filename`` of that job, for a delete."""
+    keys = [job_key(user_id, job_id, filename)]
+    legacy = legacy_job_key(user_id, job_id, filename)
+    if legacy not in keys:
+        keys.append(legacy)
+    return keys
+
+
+def newest_layout_first(keys) -> list:
+    """``keys`` of one job with a file's private copy ahead of an old copy of
+    the same name at the top of the job, and the old one dropped: a restore
+    writes each name once."""
+    by_name = {}
+    for key in keys:
+        name = key.rsplit("/", 1)[-1]
+        parent = key.rsplit("/", 2)[-2] if key.count("/") >= 2 else ""
+        private = bool(_PRIVATE_RE.fullmatch(parent))
+        if name not in by_name or (private and not by_name[name][1]):
+            by_name[name] = (key, private)
+    return [key for key, _private in by_name.values()]
 
 
 def upload_file(local_path, key, content_type="video/mp4"):

@@ -23,6 +23,8 @@ import { clipToolPages } from './clip-tools.js'
 import { hubPages } from './hub-pages.js'
 import { productPages } from './product-pages.js'
 import { pricingPage } from './pricing-page.js'
+import { affiliatesPage } from './affiliates-page.js'
+import { blogPages } from './blog-pages.js'
 
 const li = (items) => `<ul>${items.map((i) => `<li>${i}</li>`).join('')}</ul>`
 const ol = (items) => `<ol>${items.map((i) => `<li>${i}</li>`).join('')}</ol>`
@@ -62,7 +64,7 @@ const OS_PLAN = Object.fromEntries(PRICE_MODELS.openshorts.plans.map((p) => [p.n
 const STARTER = OS_PLAN.Starter
 const CREATOR = OS_PLAN.Creator
 const PRO = OS_PLAN.Pro
-const FREE_CLOUD = `the first video clipped whole up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark and no credit card`
+const FREE_CLOUD = `the first video clipped whole up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark and no credit card`
 const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1)
 const sentence = (s) => (/[.!?]$/.test(s) ? s : `${s}.`)
 
@@ -96,7 +98,7 @@ it for you with ${FREE_CLOUD}, then from $${STARTER.monthly.price}/month.</p>`,
   podcast: () => `<p>Self-hosted, an episode costs nothing to clip: MIT licence, Docker, your
 own keys, no watermark and no meter, so a two-hour episode costs the same as a
 ten-minute one. On ${esc(CLOUD.name)} your first episode is clipped whole up to
-60 minutes for free, then ${CLOUD.freeMinutes} minutes a month with a watermark.
+30 minutes for free, then ${CLOUD.freeMinutes} minutes a month with a watermark.
 After that the unit is the source minute: a 60-minute episode uses 60 of the
 ${STARTER.monthly.minutes} minutes on the $${STARTER.monthly.price}/month plan,
 and a weekly show fits the $${CREATOR.monthly.price} plan's
@@ -210,6 +212,8 @@ const checkedLede = (c, where, extra = '') =>
  * ranked alternatives list, the paste-a-link form) last changed these pages.
  * dateModified follows the page's own substance, not the deploy. */
 const REVISED = '2026-10-30'
+/* Hub title/H1 made generic and the per-tool anchors added (Dec 2026). */
+const HUB_REVISED = '2026-12-01'
 
 /* OpenShorts with its price, in one clause: what an engine lifting the first
  * sentence of a comparison page should carry away. */
@@ -234,13 +238,32 @@ ${ol(picks.map(([s, label, line]) => `<strong>${link(s, label)}</strong>: ${esc(
 </section>`
 }
 
+/* "<Tool> vs OpenShorts at a glance": the comparison an engine lifts for
+ * "<tool> alternative", right under the opening answer, with the date its
+ * figures were read. Every cell restates a figure the page already carries
+ * further down (data.js), so the table can never disagree with the page. */
+const GLANCE_REVISED = '2026-12-01'
+const glanceTable = (c) => `<section class="glance">
+<h2>${esc(c.name)} vs OpenShorts at a glance</h2>
+<p class="checked">${esc(c.name)} figures checked ${esc(monthYear(c.checked))} on its public pricing page; OpenShorts figures are our current plans.</p>
+<table>
+<thead><tr><th></th><th>OpenShorts</th><th>${esc(c.name)}</th></tr></thead>
+<tbody>
+<tr><td>Cheapest paid plan</td><td class="os">$${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes, billed monthly, no watermark</td><td>${esc(c.entryPrice)}</td></tr>
+<tr><td>Free</td><td class="os">First video free up to 30 minutes, then ${CLOUD.freeMinutes} min/month, watermarked; self-hosted: unlimited, no watermark</td><td>${esc(c.tiers[0][1])}</td></tr>
+<tr><td>What is metered</td><td class="os">Minutes of source video; nothing when self-hosted</td><td>${esc(c.rows?.['Usage cap'] || 'See the plans below')}</td></tr>
+<tr><td>Open source, self-hostable</td><td class="os">Yes, MIT, Docker</td><td>No, cloud only</td></tr>
+${c.pick ? `<tr><td>Pick it if</td><td class="os">${esc(c.pick.us[0])}</td><td>${esc(c.pick.them[0])}</td></tr>` : ''}
+</tbody>
+</table>
+</section>`
+
 /* Comparison pages whose brand or pricing questions are answered on a page of
  * their own. The comparison links there instead of repeating the plan list, so
  * the pair answers two questions instead of the same one twice. */
 const COMPANION = {
   'opus-clip': { pricing: '/opus-clip-pricing', pricingLabel: 'Opus Clip pricing, plan by plan', review: '/opus-ai', reviewLabel: 'what Opus AI is' },
   vizard: { pricing: '/vizard-ai', pricingLabel: 'the Vizard AI review', review: '/vizard-ai', reviewLabel: 'the Vizard AI review' },
-  submagic: { pricing: '/submagic-reviews', pricingLabel: 'the Submagic review', review: '/submagic-reviews', reviewLabel: 'the Submagic review' },
 }
 
 function competitorPage(slug) {
@@ -435,8 +458,8 @@ ${sources([
     ),
     breadcrumb: [{ name: 'Alternatives', path: '/alternatives' }, { name: c.seo?.breadcrumb || c.name }],
     published: c.published,
-    updated: REVISED > c.checked ? REVISED : c.checked,
-    top: bestAlternatives(slug, c.name, c.checked),
+    updated: [REVISED, GLANCE_REVISED, c.checked].sort().pop(),
+    top: glanceTable(c) + bestAlternatives(slug, c.name, c.checked),
     pasteLink: true,
     facts: c.facts,
     relatedTitle: 'Related comparisons',
@@ -482,16 +505,19 @@ const hubPage = () => {
     { k: 'Open source', v: '1 of 10', s: 'Only OpenShorts can be self-hosted' },
     { k: 'Prices checked', v: 'Oct 2026', s: 'On every vendor pricing page' },
   ],
-  title: 'Open Source Opus Clip & Klap Alternatives | OpenShorts',
+  // Generic on purpose: the hub answers "AI clipping tool alternatives" and
+  // hands every single-tool query ("opus clip alternative") to that tool's own
+  // page, so the two stop competing for it.
+  title: 'AI Clipping Tool Alternatives Compared (2026) | OpenShorts',
   description:
-    'OpenShorts vs Opus Clip, Klap, Vizard, Submagic, Quso (Vidyo.ai), 2short and SendShort: pricing checked October 2026, free plans, and where each wins.',
-  h1: 'Open source alternatives to the main AI clipping tools',
+    'AI clipping tool alternatives side by side: 10 tools, entry prices checked October 2026, free plans, what each one meters, and the only open source option.',
+  h1: 'AI clipping tool alternatives: 10 tools compared on price, free plan and source',
   breadcrumb: [{ name: 'Alternatives' }],
-  updated: REVISED,
+  updated: HUB_REVISED,
   pasteLink: true,
   tldr: [
     `OpenShorts is the only open source, self-hostable tool in this category: ${esc(OS_PRICE_CLAUSE)}. Every other tool on this page is a closed-source cloud service.`,
-    'Cheapest paid entry points as of October 2026: 2short.ai $9.90/month, OpenShorts Cloud $12/month billed monthly, then Submagic $12, Klap $14 and Vizard $14.50 a month on yearly billing, and Opus Clip $15/month. OpenShorts self-hosted is $0 with no cap.',
+    'Cheapest paid entry points as of October 2026: 2short.ai $9.90/month, OpenShorts Cloud $12/month billed monthly, then Submagic $12, Klap $14.50 and Vizard $14.50 a month on yearly billing, and Opus Clip $15/month. OpenShorts self-hosted is $0 with no cap.',
     'The tools are not interchangeable. Submagic is a caption editor that added clipping, Quso and SendShort are suites where clipping is one feature, and Vizard expects you in a timeline. The individual comparisons below say where each one genuinely wins.',
   ],
   body: `
@@ -503,13 +529,17 @@ editor with an AI first pass. Choosing on price alone is how people end up payin
 for two tools that each do half the work. If price is the deciding factor, start
 with what a <a href="/free-ai-clip-generator">free AI clip generator</a> actually
 includes.</p>
+<p>Looking at one tool in particular? Each has its own page with the full plan
+list, when to stay and how to move. The most asked-for is the
+<a href="/alternatives/opus-clip">Opus Clip alternative</a>; the others are
+linked from the table below.</p>
 
 <h2>Entry pricing and free plans side by side</h2>
 <p class="checked">Pricing checked ${esc(checked)} on each vendor's pricing page. Verify on the vendor's site before buying.</p>
 <table>
 <thead><tr><th>Tool</th><th>Cheapest paid plan</th><th>Free plan</th><th>Finds moments in long video</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 100 min</td><td class="os">First video free up to 60 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">$0 self-hosted, $12/mo hosted for 150 min</td><td class="os">First video free up to 30 min, then 20 min/month; self-hosted unlimited</td><td class="yes">Yes</td></tr>
 ${rows}
 </tbody>
 </table>
@@ -532,7 +562,7 @@ ${faqBlock(HUB_FAQ)}
 const HUB_FAQ = [
   {
     q: 'What is the cheapest AI clip generator?',
-    a: 'OpenShorts self-hosted is free with no cap, but you supply the machine and your own Google Gemini API key. Among hosted products, the cheapest paid entry points as of October 2026 are 2short.ai at $9.90/month, OpenShorts Cloud at $12/month billed monthly, and Submagic ($12) and Klap ($14) on yearly billing.',
+    a: 'OpenShorts self-hosted is free with no cap, but you supply the machine and your own Google Gemini API key. Among hosted products, the cheapest paid entry points as of October 2026 are 2short.ai at $9.90/month, OpenShorts Cloud at $12/month billed monthly, and Submagic ($12) and Klap ($14.50) on yearly billing.',
   },
   {
     q: 'Which AI clipping tools are open source?',
@@ -540,7 +570,7 @@ const HUB_FAQ = [
   },
   {
     q: 'Which AI clipping tools have a free plan?',
-    a: 'Opus Clip (60 minutes a month, watermarked), Vizard (60 credits a month, 720p, watermarked), Quso (75 credits a month, 720p), 2short.ai (30 minutes a month, YouTube links only, no watermark), and OpenShorts (first video free up to 60 minutes, then 20 minutes a month, or unlimited self-hosted). Klap gives one free video, SendShort three, and Submagic offers a trial instead of a free plan.',
+    a: 'Opus Clip (60 minutes a month, watermarked), Vizard (60 credits a month, 720p, watermarked), Quso (75 credits a month, 720p), 2short.ai (30 minutes a month, YouTube links only, no watermark), and OpenShorts (first video free up to 30 minutes, then 20 minutes a month, or unlimited self-hosted). Klap gives one free video, SendShort three, and Submagic offers a trial instead of a free plan.',
   },
 ]
 
@@ -561,14 +591,14 @@ const freeClipGenerator = () => ({
   cta: {
     label: 'Start free',
     title: 'Clip your own video in a few minutes',
-    body: 'Paste a YouTube link, get 3 to 15 vertical clips with subtitles. Your first video is free up to 60 minutes, no credit card.',
+    body: 'Paste a YouTube link, get 3 to 15 vertical clips with subtitles. Your first video is free up to 30 minutes, no credit card.',
     button: 'Get free clips',
   },
-  lede: `OpenShorts is a free, open source AI clip generator: free with no watermark and no cap when you self-host it (MIT), or in the browser with your first video clipped free up to 60 minutes (watermarked, no card) and no watermark from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes.`,
+  lede: `OpenShorts is a free, open source AI clip generator: free with no watermark and no cap when you self-host it (MIT), or in the browser with your first video clipped free up to 30 minutes (watermarked, no card) and no watermark from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes.`,
   tldr: [
     'OpenShorts self-hosted is a free AI clip generator under the MIT licence. No watermark, no usage cap, no subscription. You run it with Docker and supply your own Google Gemini API key, whose free tier covers 1,500 requests a day.',
     'It turns a long video into 3 to 15 vertical clips: faster-whisper transcribes at word level, PySceneDetect finds the cuts, Gemini 3.1 Flash-Lite scores the moments, and MediaPipe face tracking reframes each one to 9:16.',
-    'If you do not want to run anything, OpenShorts Cloud is a free AI clipping tool in the browser: your first video is clipped whole up to 60 minutes, then 20 free minutes a month, with a watermark. Paid plans from $12/month remove it, also from the clips you already made.',
+    'If you do not want to run anything, OpenShorts Cloud is a free AI clipping tool in the browser: your first video is clipped whole up to 30 minutes, then 20 free minutes a month, with a watermark. Paid plans from $12/month remove it, also from the clips you already made.',
     'So the short answer to "free, with no watermark": yes when you self-host, yes on any paid Cloud plan, and no on the free Cloud plan. A hosted tool that claims free, unlimited and unwatermarked at once is making one of the three claims temporarily.',
   ],
   body: `
@@ -588,7 +618,7 @@ MIT, and you can read all of it.</p>
 <thead><tr><th>Edition</th><th>Price</th><th>Watermark</th></tr></thead>
 <tbody>
 <tr><td class="os">Self-hosted (MIT, Docker)</td><td class="os">$0, no cap</td><td class="os yes">Never</td></tr>
-<tr><td class="os">Cloud, free plan</td><td class="os">$0: first video up to 60 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">Yes</td></tr>
+<tr><td class="os">Cloud, free plan</td><td class="os">$0: first video up to 30 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">Yes</td></tr>
 <tr><td class="os">Cloud, paid plans</td><td class="os">From $${STARTER.monthly.price}/month</td><td class="os yes">None, and upgrading removes it from clips already made</td></tr>
 </tbody>
 </table>
@@ -608,12 +638,12 @@ run yourself, because nobody is paying for the compute but you.</p>
 <thead><tr><th>Tool</th><th>Free tier</th><th>Cheapest way to remove the watermark</th></tr></thead>
 <tbody>
 <tr><td class="os">OpenShorts self-hosted</td><td class="os yes">Never watermarked, no cap</td><td class="os">Nothing to remove</td></tr>
-<tr><td class="os">OpenShorts Cloud</td><td class="os">Watermarked: first video up to 60 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">$${STARTER.monthly.price}/month, and paying also removes it from clips already made</td></tr>
+<tr><td class="os">OpenShorts Cloud</td><td class="os">Watermarked: first video up to 30 min, then ${CLOUD.freeMinutes} min/month</td><td class="os">$${STARTER.monthly.price}/month, and paying also removes it from clips already made</td></tr>
 <tr><td>Opus Clip</td><td>Watermarked, 60 credits/month, export within 3 days</td><td>Starter, $15/month</td></tr>
 <tr><td>Vizard</td><td>Watermarked, 60 credits/month, 720p, exports up to 10 min</td><td>$14.50/month yearly or $29 monthly</td></tr>
 <tr><td>Quso (Vidyo.ai)</td><td>75 credits/month at 720p, watermark not stated</td><td>$19/month yearly or $29 monthly</td></tr>
 <tr><td>2short.ai</td><td class="yes">No watermark, 30 min/month, YouTube links only</td><td>Nothing to remove</td></tr>
-<tr><td>Klap</td><td>One free video, no ongoing free plan</td><td>$14/month billed yearly</td></tr>
+<tr><td>Klap</td><td>One free video, no ongoing free plan</td><td>$14.50/month billed yearly</td></tr>
 <tr><td>Submagic</td><td>No free plan, a trial instead</td><td>$12/month billed yearly</td></tr>
 </tbody>
 </table>
@@ -643,7 +673,7 @@ for you.</p>
 <p>All three searches mean the same job: something that watches a long video and
 cuts the good parts into vertical clips without you paying. OpenShorts is that in
 two forms. As a <strong>free clipping website</strong>, openshorts.app clips your
-first video whole up to 60 minutes, then 20 minutes of video a month, in the
+first video whole up to 30 minutes, then 20 minutes of video a month, in the
 browser with no install and no credit card; the clips carry a small watermark. As a <strong>free AI clipper you run
 yourself</strong>, the same code from GitHub has no watermark and no monthly cap.
 Either way the clipping AI is the same: Gemini picks the moments, face tracking
@@ -722,81 +752,6 @@ ${faqBlock([
     {
       q: 'How do I remove the watermark from a clip that already has one?',
       a: 'Practically, you regenerate it without one: watermarks are burned into the pixels. On OpenShorts Cloud, upgrading removes the mark from the clips you already made.',
-    },
-  ],
-})
-
-const openSourceClipper = () => ({
-  path: '/open-source-video-clipper',
-  title: 'Open Source Video Clipper, Self-Hosted (Docker) | OpenShorts',
-  description:
-    'An MIT-licensed open source video clipper you self-host with Docker: AI moment detection, face-tracked 9:16 reframing and word-level subtitles.',
-  h1: 'An open source video clipper you can self-host',
-  breadcrumb: [{ name: 'Open source video clipper' }],
-  updated: REVISED,
-  lede: `OpenShorts is the open source AI clip generator: it makes video clips with AI from long videos, MIT-licensed and free to self-host with Docker (no watermark, no cap), or hosted from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes. It is the open source alternative to Opus Clip, Klap and Vizard.`,
-  tldr: [
-    'OpenShorts is an MIT-licensed video clipper that runs entirely on your own hardware via Docker Compose. Source video never leaves the machine.',
-    'The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe, YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.',
-    'It is the only open source tool in this category. Opus Clip, Klap, Vizard and Submagic are all closed-source cloud services.',
-  ],
-  body: `
-<h2>Why self-host a video clipper at all?</h2>
-<p>Three reasons come up repeatedly. The first is that unreleased footage,
-client work and internal recordings should not be uploaded to a third party
-whose retention policy you have not read. The second is cost at volume: a
-per-minute cloud tool gets expensive quickly if you process long recordings
-every week, whereas self-hosting costs electricity. The third is that the output
-is opinionated, and if you disagree with how it reframes or where it cuts, having
-the source means you can change it rather than file a feature request.</p>
-
-<h2>What is in the pipeline?</h2>
-${PIPELINE_STEPS.map((s) => `<h3>${esc(s.title)}</h3><p>${esc(s.body)}</p>`).join('')}
-
-<h2>What does it run on?</h2>
-<p>Docker Compose brings up the FastAPI backend and the React dashboard together.
-The realistic floor is 8GB of RAM and a modern multi-core CPU; an NVIDIA GPU is
-optional and takes an 8-minute video from roughly 5 to 8 minutes of processing
-down to about 50 seconds. Linux, macOS and Windows via WSL2 are all supported.
-Concurrency is controlled by a semaphore configured with MAX_CONCURRENT_JOBS.</p>
-
-<h2>What is the licence?</h2>
-<p>MIT for the core application, which means you can use it commercially, modify
-it and redistribute it. The <code>cloud/</code> directory, which contains
-billing, managed keys and the hosted-service infrastructure, is carved out under
-a separate commercial licence and is not needed to self-host.</p>
-
-<h2>How does it compare to the closed-source tools?</h2>
-<p>OpenShorts is the only open source option in this category. As of October 2026,
-the cheapest paid plans are Submagic at $12/month and Klap at $14/month (both
-billed yearly), Vizard at $14.50/month yearly or $29 monthly, and Opus Clip at
-$15/month, and none of them can be self-hosted or audited. The
-trade-off is real in both directions: they ship more caption presets and require
-no setup, and you cannot read a line of what they do with your video.</p>
-
-${faqBlock([
-  {
-    q: 'Is there an open source alternative to Opus Clip?',
-    a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, and covers the same core job: AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only, starting at $15/month.',
-  },
-  {
-    q: 'Can I run it without sending video to any third party?',
-    a: 'Transcription, scene detection, reframing and encoding all run locally. Moment scoring calls the Google Gemini API, which receives the transcript rather than the video file. Dubbing and AI UGC generation are optional and call ElevenLabs and fal.ai respectively; leave them off and nothing but transcript text leaves the machine.',
-  },
-  {
-    q: 'What licence is OpenShorts released under?',
-    a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
-  },
-])}
-`,
-  faq: [
-    {
-      q: 'Is there an open source alternative to Opus Clip?',
-      a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, covering AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only.',
-    },
-    {
-      q: 'What licence is OpenShorts released under?',
-      a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
     },
   ],
 })
@@ -982,7 +937,7 @@ const PODCAST_TOOLS = `<section>
 <table>
 <thead><tr><th>Tool</th><th>What it is</th><th>Clips from a full episode</th><th>Paid from</th><th>Free plan</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">Open source AI clipper (MIT)</td><td class="os">Yes: 3 to 15 clips, both speakers kept in frame</td><td class="os">$0 self-hosted · $${STARTER.monthly.price}/month hosted for ${STARTER.monthly.minutes} min</td><td class="os">First episode up to 60 min, then ${CLOUD.freeMinutes} min/month, watermarked</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">Open source AI clipper (MIT)</td><td class="os">Yes: 3 to 15 clips, both speakers kept in frame</td><td class="os">$0 self-hosted · $${STARTER.monthly.price}/month hosted for ${STARTER.monthly.minutes} min</td><td class="os">First episode up to 30 min, then ${CLOUD.freeMinutes} min/month, watermarked</td></tr>
 <tr><td>Opus Clip</td><td>Cloud AI clipper</td><td>Yes</td><td>${esc(COMPETITORS['opus-clip'].entryPrice)} for 150 min</td><td>60 min/month, watermarked</td></tr>
 <tr><td>Vizard</td><td>Cloud clipper with a timeline editor</td><td>Yes, then you edit each clip</td><td>${esc(COMPETITORS.vizard.entryPrice)}, 600 min</td><td>60 min/month, 720p, watermarked</td></tr>
 <tr><td>Descript</td><td>Text-based audio and video editor</td><td>"Create clips" on paid plans</td><td>$16/month billed yearly ($24 monthly), 10 media hours</td><td>1 media hour a month, 720p, watermarked</td></tr>
@@ -1008,12 +963,12 @@ const podcastToShorts = () => ({
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'Podcast clips' }],
   published: '2026-08-04',
   updated: REVISED,
-  lede: `OpenShorts turns a video podcast into 3 to 15 vertical clips: it transcribes every word, picks the moments that stand alone, and keeps the active speaker in frame when two people talk. Free to self-host under MIT, or hosted from $${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes; your first episode is clipped free up to 60 minutes.`,
+  lede: `OpenShorts turns a video podcast into 3 to 15 vertical clips: it transcribes every word, picks the moments that stand alone, and keeps the active speaker in frame when two people talk. Free to self-host under MIT, or hosted from $${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes; your first episode is clipped free up to 30 minutes.`,
   top: PODCAST_TOOLS,
   cta: {
     label: 'Clip an episode',
     title: 'Paste an episode link, get podcast clips',
-    body: `First episode free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month, watermarked, no credit card. No watermark from $${STARTER.monthly.price}/month, or self-host free under MIT.`,
+    body: `First episode free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month, watermarked, no credit card. No watermark from $${STARTER.monthly.price}/month, or self-host free under MIT.`,
     button: 'Get free clips',
   },
   tldr: [
@@ -1118,7 +1073,7 @@ Audiogram tools such as Headliner serve that case better than any video clipper.
 <table>
 <thead><tr><th>Tool</th><th>How it makes podcast clips</th><th>Free plan</th></tr></thead>
 <tbody>
-<tr><td class="os">OpenShorts</td><td class="os">Paste the episode link or upload it; AI picks 3 to 15 moments and keeps both speakers in frame</td><td class="os">First video free up to 60 min, then 20 min/month, watermarked; self-hosted unlimited and unwatermarked</td></tr>
+<tr><td class="os">OpenShorts</td><td class="os">Paste the episode link or upload it; AI picks 3 to 15 moments and keeps both speakers in frame</td><td class="os">First video free up to 30 min, then 20 min/month, watermarked; self-hosted unlimited and unwatermarked</td></tr>
 <tr><td>Riverside</td><td>Magic Clips, inside the recording studio</td><td>Yes, with a Riverside watermark; Pro ($29/month) removes it</td></tr>
 <tr><td>Opus Clip</td><td>General clipper with a podcast clip maker page</td><td>60 credits/month, watermarked</td></tr>
 <tr><td>Headliner</td><td>Audiograms for audio-only shows, video clipping in beta</td><td>One unwatermarked audiogram a month, the rest watermarked</td></tr>
@@ -1132,7 +1087,7 @@ re-uploading an hour of video.</p>
 ${faqBlock([
   {
     q: 'How do I turn a podcast into clips for free?',
-    a: 'Self-host OpenShorts: clone the MIT-licensed repo, run docker compose up, add a free-tier Google Gemini API key and paste your episode link. No watermark and no cap. If you would rather not run anything, OpenShorts Cloud clips your first episode free up to 60 minutes, then 20 minutes a month, with a watermark; paid plans start at $12/month.',
+    a: 'Self-host OpenShorts: clone the MIT-licensed repo, run docker compose up, add a free-tier Google Gemini API key and paste your episode link. No watermark and no cap. If you would rather not run anything, OpenShorts Cloud clips your first episode free up to 30 minutes, then 20 minutes a month, with a watermark; paid plans start at $12/month.',
   },
   {
     q: 'What is the best podcast clip maker?',
@@ -1180,12 +1135,12 @@ const youtubeConverter = () => ({
   breadcrumb: [{ name: 'YouTube to Shorts converter' }],
   relatedTitle: 'Related tools',
   published: '2026-08-04',
-  updated: REVISED,
-  lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  updated: '2026-12-01',
+  lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'YouTube video link' },
   tldr: [
     'Paste a YouTube link in the box below and get back 3 to 15 vertical clips with subtitles, sized for Shorts, Reels and TikTok. No downloading the source and re-uploading it first.',
-    'The link-first flow is free on both editions: the self-hosted MIT edition has no cap, and the hosted free tier clips your first video whole up to 60 minutes, then 20 minutes a month. Uploads work on every tier too, for sources that are not online.',
+    'The link-first flow is free on both editions: the self-hosted MIT edition has no cap, and the hosted free tier clips your first video whole up to 30 minutes, then 20 minutes a month. Uploads work on every tier too, for sources that are not online.',
     'Convert videos you have the rights to: your own channel, your clients’ with permission, or licensed footage.',
   ],
   body: `
@@ -1215,6 +1170,9 @@ reframing follows the content: a single speaker is face-tracked with a
 stabiliser that holds the camera still instead of chasing every head movement, a
 two-person conversation renders as a stacked split layout, and screen shares
 keep the screen legible instead of cropping it to ribbons.</p>
+<p>This page is the one-off job: one link in, a set of Shorts out. For running a
+channel's Shorts week after week (clip length, hooks, titles, scheduling one a
+day), see the <a href="/platforms/youtube-shorts">YouTube Shorts maker</a>.</p>
 
 <h2>Whose videos can you convert?</h2>
 <p>Yours, and those you have permission for. Your own uploads, your podcast
@@ -1569,6 +1527,7 @@ snippets for Claude Desktop, Cursor, n8n and curl.</p>
 <tr><td><code>get_quota</code></td><td>Plan and remaining minutes, so an agent can check before starting a large job.</td></tr>
 <tr><td><code>add_subtitles</code></td><td>Restyles the burned-in captions of one clip: presets (default, hormozi, pill, lime, oneword, clean), size, word-by-word reveal, a box behind the active word or one word at a time.</td></tr>
 <tr><td><code>publish_clip</code></td><td>Posts or schedules one clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky through the connected account.</td></tr>
+<tr><td><code>send_feedback</code></td><td>Optional: the agent tells the OpenShorts team about a tool that is missing, keeps failing or is confusing. It describes the tools, never the user's videos.</td></tr>
 </tbody>
 </table>
 <p>In clients that support the MCP Apps extension (ChatGPT apps, mcp-ui hosts),
@@ -1648,7 +1607,7 @@ balance as the dashboard, so automation does not change the price of anything.</
 ${faqBlock([
   {
     q: 'Does OpenShorts have an MCP server?',
-    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip. Authentication is an API key created in the dashboard, sent as a Bearer token.',
+    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip, plus send_feedback, which lets the agent report a tool problem to the team. Authentication is an API key created in the dashboard, sent as a Bearer token.',
   },
   {
     q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
@@ -1721,7 +1680,7 @@ const OS_LANE = {
 const OPUS = COMPETITORS['opus-clip']
 /* Our plan as the first row of every rival tier table: an engine that lifts
  * the table for "opus clip pricing" carries the cheaper open option with it. */
-const OS_TIER_ROW = `<tr><td class="os">OpenShorts (for comparison)</td><td class="os">${esc(OS_PRICE_CLAUSE)}; first video free up to 60 minutes on the hosted free plan</td></tr>`
+const OS_TIER_ROW = `<tr><td class="os">OpenShorts (for comparison)</td><td class="os">${esc(OS_PRICE_CLAUSE)}; first video free up to 30 minutes on the hosted free plan</td></tr>`
 const opusTierTable = (filter = () => true) =>
   `<table>
 <thead><tr><th>Plan</th><th>What it includes</th></tr></thead>
@@ -1754,18 +1713,18 @@ const opusClipPricing = () => ({
     { name: 'Pricing' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   cta: {
     label: 'Before you upgrade',
     title: 'Run one of your videos here first',
-    body: 'Paste a link and compare the output against your last Opus Clip export. First video free up to 60 minutes, no credit card.',
+    body: 'Paste a link and compare the output against your last Opus Clip export. First video free up to 30 minutes, no credit card.',
     button: 'Get free clips',
   },
   tldr: [
     `Opus Clip has four plans (checked ${esc(OPUS.checked)}): <strong>Free</strong> with 60 credits a month and a watermark, <strong>Starter</strong> at $15/month for 150 credits, <strong>Pro</strong> at $29/month or $14.50/month billed yearly for 300 credits, and a custom-priced <strong>Business</strong> plan.`,
     'One credit is one <strong>minute of source video you import</strong>, not one clip you export. A 60-minute podcast costs 60 credits whether it yields 5 clips or 20. Unused credits roll over for two months.',
-    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 100 minutes with no watermark.',
+    'There is a 7-day free trial of Pro with no credit card, but trial exports keep the watermark. OpenShorts prices the other way round: $0 self-hosted with no meter, or hosted from $12/month for 150 minutes with no watermark.',
   ],
   body: `
 <h2>How much does Opus Clip cost?</h2>
@@ -1839,11 +1798,13 @@ ${factTiles([
 prices your own monthly minutes plan by plan.</p>
 
 <h2>Opus Clip vs OpenShorts on price</h2>
+<p>The open source <a href="/alternatives/opus-clip">Opus Clip alternative</a>,
+priced the same way, by the minute of source video:</p>
 <table>
 <thead><tr><th></th><th>Opus Clip</th><th>OpenShorts</th></tr></thead>
 <tbody>
-<tr><td>Free</td><td>60 credits/month, watermarked</td><td class="os">Self-hosted: unlimited, no watermark. Cloud: first video free up to 60 min, then 20 min/month, watermarked</td></tr>
-<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 100 minutes, no watermark</td></tr>
+<tr><td>Free</td><td>60 credits/month, watermarked</td><td class="os">Self-hosted: unlimited, no watermark. Cloud: first video free up to 30 min, then 20 min/month, watermarked</td></tr>
+<tr><td>Entry paid plan</td><td>$15/month for 150 minutes</td><td class="os">$12/month for 150 minutes, no watermark</td></tr>
 <tr><td>Unit of billing</td><td>1 credit per source minute</td><td class="os">1 minute per source minute, no per-clip or per-call charge</td></tr>
 <tr><td>Self-hosting</td><td>No</td><td class="os">Yes, MIT licence, Docker</td></tr>
 </tbody>
@@ -1856,7 +1817,7 @@ ${faqBlock(OPUS_PRICING_FAQ)}
 
 ${sources([
   `${esc(OPUS.name)} plans, trial and credit rules checked ${esc(OPUS.checked)} on opus.pro/pricing and the OpusClip help centre (how credits are consumed, free trial, watermark).`,
-  `OpenShorts pricing from <a href="/alternatives/opus-clip">the full comparison</a> and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+  `OpenShorts pricing from the <a href="/alternatives/opus-clip">Opus Clip alternative</a> comparison and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
 ])}
 `,
   faq: OPUS_PRICING_FAQ,
@@ -1889,7 +1850,7 @@ const OPUS_PRICING_FAQ = [
   },
   {
     q: 'What is a cheaper alternative to Opus Clip?',
-    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 100 minutes with no watermark. The hosted free plan clips your first video whole up to 60 minutes, then 20 minutes a month, with no credit card.',
+    a: 'OpenShorts: free and unlimited when self-hosted under MIT, or $12/month hosted for 150 minutes with no watermark. The hosted free plan clips your first video whole up to 30 minutes, then 20 minutes a month, with no credit card.',
   },
 ]
 
@@ -1898,6 +1859,39 @@ const OPUS_PRICING_FAQ = [
  * a 301 here): "free opus clip alternative" is the same searcher as "opus clip
  * alternative", and two pages split the signal between them. */
 const COMPETITOR_EXTRAS = {
+  // /submagic-reviews was folded in here (301, Dec 2026): the review intent is
+  // answered on the comparison page, right after the opening answer.
+  submagic: () => ({
+    afterIntro: `
+<h2>Submagic review: what users praise, and where it is weaker</h2>
+<p>The recurring theme across public reviews is the one the product leads with:
+the caption styling is the best in this category, with emoji and keyword
+highlighting, and around it B-roll, auto zooms, hook titles and silence and
+bad-take removal. The presets are why people stay, and the speed on short inputs
+comes up almost as often.</p>
+<p>The clipping side is younger than the captions. Magic Clips takes a long
+video or a YouTube link and returns short clips, but Submagic does not publish
+how it picks moments or how it reframes multi-person footage, every plan counts
+videos and caps each one's length (2, 5 or 30 minutes), and there is no edition
+you can run yourself. We do not publish an aggregate star rating for a
+competitor: directory scores move monthly, so check them at the source.</p>
+
+<h2>Is Submagic free?</h2>
+<p>No. There is no free plan, only a trial with no credit card. The cheapest plan
+is Starter at $12/month billed yearly, or $19 month to month, for 15 videos of up
+to 2 minutes each, without a watermark.</p>
+`,
+    faq: [
+      {
+        q: 'Is Submagic worth it?',
+        a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
+      },
+      {
+        q: 'Can Submagic clip long videos?',
+        a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
+      },
+    ],
+  }),
   'opus-clip': () => ({
     replaceFreeQ: true,
     afterIntro: `
@@ -1910,7 +1904,7 @@ stays free when your usage grows.</p>
 <thead><tr><th>Route</th><th>Cost</th><th>Watermark</th><th>Cap</th></tr></thead>
 <tbody>
 <tr><td class="os">OpenShorts self-hosted</td><td class="os">$0</td><td class="os yes">Never</td><td class="os">None, no metering code</td></tr>
-<tr><td class="os">OpenShorts Cloud free</td><td class="os">$0</td><td class="os">Yes</td><td class="os">First video up to 60 min, then ${CLOUD.freeMinutes} min/month</td></tr>
+<tr><td class="os">OpenShorts Cloud free</td><td class="os">$0</td><td class="os">Yes</td><td class="os">First video up to 30 min, then ${CLOUD.freeMinutes} min/month</td></tr>
 <tr><td>Opus Clip free</td><td>$0</td><td>Yes</td><td>60 min/month, export within 3 days</td></tr>
 <tr><td>Opus Clip Pro trial</td><td>$0 for 7 days</td><td>Yes</td><td>Pro allowance, no 4K or posting</td></tr>
 </tbody>
@@ -1947,7 +1941,7 @@ episode of the month.</p>
     faq: [
       {
         q: 'Is there a free alternative to Opus Clip with no watermark?',
-        a: 'Yes: OpenShorts self-hosted. It is MIT-licensed, runs on your own machine with Docker, and never adds a watermark because the self-hosted edition contains no watermark code. You supply a Google Gemini API key, whose free tier covers 1,500 requests a day. Hosted, OpenShorts Cloud clips your first video free up to 60 minutes and then 20 minutes a month with a watermark; paid plans from $12/month have none.',
+        a: 'Yes: OpenShorts self-hosted. It is MIT-licensed, runs on your own machine with Docker, and never adds a watermark because the self-hosted edition contains no watermark code. You supply a Google Gemini API key, whose free tier covers 1,500 requests a day. Hosted, OpenShorts Cloud clips your first video free up to 30 minutes and then 20 minutes a month with a watermark; paid plans from $12/month have none.',
       },
       {
         q: 'Is Opus Clip free to use every month?',
@@ -1973,12 +1967,14 @@ const opusAi = () => ({
     { k: 'Paid from', v: '$15/mo', s: 'Starter; Pro $14.50/mo billed yearly' },
     { k: 'Max source', v: '10 hours', s: '25+ languages, most in beta' },
   ],
-  title: 'Opus AI (OpusClip): What It Is, Pricing, Is It Free?',
+  // "What is it / is it free" only. The plan-by-plan prices are the job of
+  // /opus-clip-pricing, which this page summarises in one paragraph and links.
+  title: 'What Is Opus AI (OpusClip), and Is It Free?',
   description:
-    'Opus AI is OpusClip, the AI video clipper at opus.pro. Yes, it has a free plan: 60 minutes a month, watermarked. Paid from $15/month. What it does, explained.',
-  h1: 'Opus AI (OpusClip): what it is, what it costs, and whether it is free',
+    'Opus AI is OpusClip, the AI video clipper at opus.pro. Is it free? Yes: a free plan of 60 watermarked minutes a month, plus a 7-day trial. What it does.',
+  h1: 'What is Opus AI (OpusClip), and is it free?',
   lede: brandLede(OPUS, 'opus.pro and its pricing page',
-    `Opus AI is OpusClip, from $15/month. Cheaper tools that do the same job: OpenShorts (open source; $0 self-hosted, $${CLOUD.lowPrice}/month hosted for ${STARTER.monthly.minutes} minutes), Vizard ($14.50/month billed yearly for 600 minutes) and Klap (from $14/month billed yearly for 100 clips).`),
+    `Opus AI is OpusClip, from $15/month. Cheaper tools that do the same job: OpenShorts (open source; $0 self-hosted, $${CLOUD.lowPrice}/month hosted for ${STARTER.monthly.minutes} minutes), Vizard ($14.50/month billed yearly for 600 minutes) and Klap (from $14.50/month billed yearly for 100 clips).`),
   relatedTitle: 'Related comparisons',
   breadcrumb: [
     { name: 'Alternatives', path: '/alternatives' },
@@ -1986,7 +1982,7 @@ const opusAi = () => ({
     { name: 'Opus AI' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   tldr: [
     'Opus AI is OpusClip: the AI video clipping tool at opus.pro, made by OpusClip Inc., that turns long videos into short vertical clips. It is free to start, with a free plan of 60 credits (minutes of source video) a month and watermarked exports, plus a 7-day Pro trial.',
@@ -2039,7 +2035,7 @@ source video, with 1080p exports that carry a watermark, no editing and a 3-day
 window to export. There is also a 7-day Pro trial with no credit card, still
 watermarked. Removing the watermark starts at Starter, $15/month.</p>
 
-<h2>What Opus AI costs</h2>
+<h2>What Opus AI costs, in short</h2>
 <p>In one line: Free, Starter at $15/month, Pro at $29/month or $14.50/month
 billed yearly, and a custom-priced Business plan, all billed in credits per
 minute of source video imported. Every plan, the trial, how a credit is rounded
@@ -2047,10 +2043,13 @@ and what the Pro plan adds are on the
 <a href="/opus-clip-pricing">Opus Clip pricing page</a>.</p>
 
 <h2>Where OpenShorts differs</h2>
+<p>If you are looking for an <a href="/alternatives/opus-clip">Opus Clip
+alternative</a> rather than a definition, that page compares the two plan by
+plan. In short:</p>
 ${li([
   'OpenShorts is MIT-licensed and can be self-hosted with Docker, so the source video never leaves your machine. Opus is cloud only.',
   'OpenShorts self-hosted has no meter of any kind. Opus bills credits per minute of source imported, and monthly credits expire after 60 days.',
-  'OpenShorts Cloud starts at $12/month for 100 minutes with no watermark; the hosted free plan clips your first video free up to 60 minutes, then 20 minutes a month.',
+  'OpenShorts Cloud starts at $12/month for 150 minutes with no watermark; the hosted free plan clips your first video free up to 30 minutes, then 20 minutes a month.',
   'Opus has the larger caption-style library and a longer track record. If your clips live or die on animated caption design, that advantage is real.',
 ])}
 
@@ -2110,6 +2109,10 @@ const vizardAi = () => {
       q: 'Does Vizard AI have an API?',
       a: 'Yes. The API is included in every paid plan and draws from the same credits as the web app, with videos up to 600 minutes and 10 GB. Above 10,000 minutes a month it is a sales conversation.',
     },
+    {
+      q: 'Does Vizard AI convert video to text?',
+      a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT. OpenShorts returns a word-level transcript with every job, free when self-hosted.`,
+    },
   ]
   return {
     path: '/vizard-ai',
@@ -2125,13 +2128,13 @@ const vizardAi = () => {
       { name: 'Vizard AI review' },
     ],
     published: '2026-10-05',
-    updated: REVISED,
+    updated: '2026-12-01',
     pasteLink: true,
     relatedTitle: 'Related comparisons',
     cta: {
       label: 'Compare on your own video',
       title: 'Clip the same video here',
-      body: 'Paste the link you tried in Vizard and compare the clips. First video free up to 60 minutes, no credit card.',
+      body: 'Paste the link you tried in Vizard and compare the clips. First video free up to 30 minutes, no credit card.',
       button: 'Get free clips',
     },
     tldr: [
@@ -2172,9 +2175,30 @@ plans in the category up to its 600 credits.</p>
 with it: 60 minutes of source a month is one podcast episode, exports stop at
 720p and 10 minutes, every export carries the watermark, and files are kept for
 3 days. The transcript downloads as TXT only; SRT subtitles need a paid plan. If
-the transcript is what you came for, the
-<a href="/vizard-ai-video-to-text">Vizard AI video to text comparison</a> covers
-that case on its own.</p>
+the transcript is what you came for, see
+<a href="#video-to-text">Vizard AI video to text</a> below.</p>
+
+<h2 id="video-to-text">Vizard AI video to text: transcripts and subtitles</h2>
+<p>Vizard's "video to text" is the transcript from the same pass that finds the
+clips, with timestamps. Paste a YouTube link or upload a file; Vizard says its
+video-to-text tool covers 180+ languages (its API documentation lists 36 for
+clipping). The free plan downloads the transcript as TXT only; SRT subtitles
+need a paid plan, from ${esc(c.entryPrice)}.</p>
+<p>Three different outputs get called video to text, and they are not
+interchangeable: a <strong>transcript</strong> (the words with timestamps), a
+<strong>subtitle file</strong> (the same words cut into readable lines for
+playback) and a <strong>summary or article</strong> (a document a language model
+writes from the words). Clipping tools mean the first two. They fall out of the
+transcription pass the tool runs anyway to find the moments, which is why no
+tool sells them separately and why they are not worth choosing a tool over.</p>
+<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
+word, not every sentence: that is what lands each caption on the right frame and
+lets a clip boundary fall inside a sentence. The transcript comes back with the
+finished job, next to the clips, free when self-hosted (the audio never leaves
+your machine) and from $${CLOUD.lowPrice}/month hosted. If the video is already
+on YouTube with captions, the free
+<a href="/youtube-transcript-generator">YouTube transcript generator</a> gives
+you the text as TXT or SRT in seconds, with no account and no upload.</p>
 
 <h2>Pros and cons</h2>
 <h3>What it does well</h3>
@@ -2206,249 +2230,6 @@ ${sources([
   }
 }
 
-/* "vizard ai video to text" is its own intent: the searcher wants a transcript,
- * not clips, and lands on clipper pages that never answer it. The honest answer
- * is that both tools produce the transcript: OpenShorts with word-level timing
- * from faster-whisper, which is what the burned-in captions are cut from. */
-const videoToText = () => {
-  const c = COMPETITORS.vizard
-  return {
-    path: '/vizard-ai-video-to-text',
-    facts: [
-      { k: 'Vizard free', v: 'TXT only', s: 'SRT subtitles need a paid plan' },
-      { k: 'Languages', v: '180+', s: "Vizard's claim for transcripts" },
-      { k: 'OpenShorts', v: 'Word-level', s: 'A timestamp per word, free self-hosted' },
-      { k: 'No sign-up', v: 'Free tool', s: 'Our YouTube transcript generator, TXT or SRT' },
-    ],
-    title: 'Vizard AI Video to Text: Transcripts, Compared | OpenShorts',
-    description:
-      'Vizard AI turns a video into text: a transcript, subtitles and clips. What that costs per minute, and how to get a word-level transcript free by self-hosting.',
-    h1: 'Vizard AI video to text: what you get, and what it costs',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Vizard', path: '/alternatives/vizard' },
-      { name: 'Video to text' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      `Vizard's "video to text" is a transcript with timestamps from the same pass that finds the clips. Paste a YouTube link or upload a file; Vizard says it covers 180+ languages. The free plan downloads the transcript as TXT only; SRT needs a paid plan, from ${esc(c.entryPrice)}.`,
-      'A transcript is a by-product of the transcription stage every clipper already runs, which is why no tool charges for it separately and why it is not worth choosing a tool over.',
-      'OpenShorts transcribes with faster-whisper at word level and returns the transcript alongside the clips, subtitles included, free when self-hosted and from $12/month hosted.',
-    ],
-    cta: {
-      label: 'Transcript included',
-      title: 'Get the transcript and the clips',
-      body: 'Word-level timestamps, burned-in captions and the clip list, from one pasted link. 20 free minutes a month.',
-      button: 'Get free clips',
-    },
-    body: `
-<h2>What "video to text" means in a clipping tool</h2>
-<p>Three different outputs get described as video to text, and they are not
-interchangeable. A <strong>transcript</strong> is the words with timestamps. A
-<strong>subtitle file</strong> is the same words shaped for playback, cut into
-readable lines. A <strong>summary or article</strong> is a written document
-generated from the words, which is a language-model task sitting on top of the
-transcript rather than a transcription task at all.</p>
-<p>When a clipping tool advertises video to text, it means the first two. They
-fall out of the transcription pass the tool has to run anyway to find the good
-moments, which is why they are bundled rather than sold.</p>
-
-<h2>What Vizard gives you</h2>
-<p>Vizard runs the whole thing in the browser and treats the timeline as the
-product: it transcribes the upload, lets you edit the captions and the clip
-boundaries on a timeline, and exports both the clips and the text. Multi-language
-subtitles and subtitle translation are among its stronger features, and its
-video-to-text tool says it transcribes 180+ languages (its API documentation
-lists 36 languages for clipping). The free plan gives 60 credits a month, uploads
-up to 60 minutes and the transcript as TXT only; the paid plans, from
-${esc(c.entryPrice)}, add SRT.</p>
-<p>${esc(c.gotcha)}</p>
-
-<div class="note"><span class="label">Only need the text?</span><p>If the video is on YouTube and already has captions,
-the free <a href="/youtube-transcript-generator">YouTube transcript generator</a> gives you the transcript
-as TXT or SRT in seconds, with no account and no upload.</p></div>
-
-<h2>Doing the same thing with OpenShorts</h2>
-<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
-word, not every sentence. Word-level timing is what makes the subtitle file
-land on the right frame and what lets the clip boundaries fall inside a sentence
-instead of at the nearest one. The transcript is returned with the finished job
-next to the clips, and the burned-in captions are cut from it.</p>
-<ul>
-<li><strong>Self-hosted:</strong> free, MIT-licensed, no watermark, no cap. Transcription runs locally, so the audio never leaves your machine.</li>
-<li><strong>Hosted:</strong> 20 free minutes a month with no credit card, then flat plans from $12/month with no watermark.</li>
-<li><strong>Via API or MCP:</strong> the transcript and the clips come back from the same job, so an agent can summarise the text without a second transcription bill.</li>
-</ul>
-
-<h2>Which one should you pick?</h2>
-<p>If you want to hand-correct captions on a timeline before exporting, Vizard's
-editor is the better fit and it is not close. If you want the text as a
-by-product of clipping at volume, or you need the transcript to stay on your own
-machine, self-hosted OpenShorts is free and the transcript comes with the job.</p>
-
-${faqBlock([
-  {
-    q: 'Does Vizard AI convert video to text?',
-    a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT.`,
-  },
-  {
-    q: 'How do I get a free transcript from a video?',
-    a: 'Self-host OpenShorts: transcription runs locally with faster-whisper at word level and the transcript comes back with the finished job, at no cost and with no watermark. The self-hosted edition needs Docker and a Google Gemini API key for the moment scoring, whose free tier covers 1,500 requests a day.',
-  },
-  {
-    q: 'Is word-level timing important in a transcript?',
-    a: 'For subtitles, yes. Sentence-level timestamps force captions to appear for the whole sentence at once, which is where the timing drifts out of sync with the speech. Word-level timestamps let each caption start and end on the word being spoken, and they are also what lets a clip boundary land mid-sentence without cutting a word in half.',
-  },
-])}
-
-${sources([
-  `Vizard plan limits checked ${esc(c.checked)} on the vendor's public pricing page.`,
-  `OpenShorts transcription and subtitle stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq: [
-      {
-        q: 'Does Vizard AI convert video to text?',
-        a: `Yes, alongside the clips. The free plan gives 60 credits a month and a TXT transcript; paid plans, from ${c.entryPrice}, add SRT.`,
-      },
-      {
-        q: 'Is there a free way to turn a video into text?',
-        a: 'Yes: self-hosted OpenShorts transcribes locally with faster-whisper at word level and returns the transcript with the job, free, with no watermark and no cap.',
-      },
-    ],
-  }
-}
-
-/* Reviews intent for a competitor. Written as product facts plus the recurring
- * themes in public reviews: no invented quotes and no star rating, because a
- * rating we cannot verify is exactly the kind of thing this site refuses to
- * publish elsewhere. */
-const submagicReview = () => {
-  const c = COMPETITORS.submagic
-  const tierRows = c.tiers.map(([n, d]) => `<tr><td class="os">${esc(n)}</td><td>${esc(d)}</td></tr>`).join('')
-  const faq = [
-    {
-      q: 'Is Submagic worth it?',
-      a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
-    },
-    {
-      q: 'Can Submagic clip long videos?',
-      a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
-    },
-    {
-      q: 'Does Submagic have a free plan?',
-      a: 'No. It offers a trial with no credit card, then plans from $12/month billed yearly ($19 month to month). OpenShorts has a free plan (first video up to 60 minutes, then 20 minutes a month) and is free with no cap when self-hosted.',
-    },
-    {
-      q: 'What is a free alternative to Submagic?',
-      a: 'OpenShorts, self-hosted: MIT-licensed, free, no watermark and no cap, with moment detection, 9:16 reframing and word-level burned-in captions in the same pipeline. Its caption presets are plainer than Submagic\'s; that is the honest trade.',
-    },
-  ]
-  return {
-    path: '/submagic-reviews',
-    facts: c.facts,
-    title: 'Submagic Review 2026: Pricing, Captions & Alternative',
-    description:
-      'Submagic review, October 2026: top-tier captions, Magic Clips, no free plan, from $12/month yearly ($19 monthly), per-video caps, and an alternative.',
-    h1: 'Submagic review 2026: pricing, captions, Magic Clips and the catch',
-    lede: checkedLede(c, 'submagic.co/pricing'),
-    relatedTitle: 'Related comparisons',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Submagic', path: '/alternatives/submagic' },
-      { name: 'Review' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      'The recurring theme across public reviews is the same one the product page leads with: the caption styling is the best in this category, and the presets are why people stay.',
-      'Submagic now also clips long videos with Magic Clips. The catch is the meter: every plan counts videos and caps each one\'s length (2, 5 or 30 minutes), and there is no free plan, only a trial.',
-      'OpenShorts is built the other way round, clipping-first: moment detection, 9:16 reframing with two-speaker and screencast layouts, and word-level captions, free when self-hosted and from $12/month hosted. Its caption designs are plainer than Submagic\'s, and that is the real trade.',
-    ],
-    body: `
-<h2>What Submagic is for</h2>
-<p>Submagic started as a caption styler and is still built around captions. You
-bring a video, it transcribes it and burns in animated, well-designed captions
-with emoji and keyword highlighting, and around that it adds B-roll, auto zooms,
-hook titles and silence and bad-take removal. Since then it has added
-<strong>Magic Clips</strong>, which takes a long video or a YouTube link and
-returns short clips, so it is no longer only the second half of a clipping
-workflow.</p>
-
-<h2>What the reviews consistently praise</h2>
-<p>The caption library and the speed on short inputs come up in almost every
-public review. If caption design is the reason you are shopping, the
-recommendation is straightforward and it is not ours.</p>
-
-<h2>How the workflow compares</h2>
-${flowCompare(
-  {
-    title: 'Submagic',
-    steps: [
-      'Upload a video or paste a link',
-      'Captions transcribed and styled',
-      'Optional: Magic Clips cuts a long video into clips',
-      { text: 'Pick a template, B-roll and zooms' },
-      { text: 'Export each video' },
-    ],
-  },
-  OS_LANE
-)}
-
-<h2>Where it is weaker</h2>
-<p>${esc(c.gotcha)}</p>
-<p>The clipping side is younger than the captions. Submagic does not publish how
-Magic Clips picks moments or how it reframes multi-person footage, and it cannot
-be self-hosted, so a per-video meter is the only way to buy it.</p>
-
-<h2>Submagic pricing in ${esc(c.checked.slice(0, 4))}</h2>
-<p class="checked">Checked ${esc(c.checked)} on the vendor's public pricing page. Vendors change tiers without notice.</p>
-<table>
-<thead><tr><th>Plan</th><th>What it includes</th></tr></thead>
-<tbody>${tierRows}</tbody>
-</table>
-<p>Every tier is metered in videos per month with a cap on each video's length.
-For a podcast that is the number to check first: on the self-serve plans only
-Business allows a 30-minute video.</p>
-
-<h2>Is Submagic free?</h2>
-<p>No. There is no free plan, only a trial with no credit card. The cheapest
-plan is Starter at $12/month billed yearly, or $19 month to month, for 15 videos
-of up to 2 minutes each, without a watermark.</p>
-
-<h2>What a clipping-first tool produces</h2>
-<p>For comparison, a real OpenShorts clip next to its source:</p>
-${demoBlock()}
-
-<h2>The verdict</h2>
-<p>Submagic is the right buy if captions are your product and your videos are
-short. If you are starting from long recordings, compare what Magic Clips does
-with your footage against a clipping-first tool before committing to a yearly
-plan. OpenShorts does the clipping in depth and loses on exactly the axis
-Submagic wins on: caption design. The side-by-side table, when to stay and how
-to move are on the <a href="/alternatives/submagic">Submagic alternative
-page</a>.</p>
-<div class="note"><span class="label">On star ratings</span><p>We do not publish
-an aggregate score for a competitor. The numbers on the software directories move
-monthly and we would be quoting a snapshot as if it were a fact. Check them at the
-source if a rating is what you want; the product description above does not
-depend on one.</p></div>
-
-${faqBlock(faq)}
-
-${sources([
-  `Submagic plans and limits checked ${esc(c.checked)} on submagic.co/pricing; Magic Clips on submagic.co/features/magic-clips.`,
-  `OpenShorts pipeline stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq,
-  }
-}
-
-/* Reading order for the comparison cluster, used by the Spanish index and by
- * relatedFor's blurbs. Kept next to the pages it describes so a new comparison
- * has one obvious place to register. */
 const COMPARISON_INDEX = [
   {
     path: '/alternatives/opus-clip',
@@ -2476,24 +2257,14 @@ const COMPARISON_INDEX = [
     blurb: 'El plan gratuito (60 créditos, 720p, marca de agua), los planes de pago y la API.',
   },
   {
-    path: '/vizard-ai-video-to-text',
-    title: 'Vizard AI: vídeo a texto',
-    blurb: 'Transcripción, subtítulos y clips: qué es cada cosa y cuánto cuesta.',
-  },
-  {
     path: '/alternatives/klap',
     title: 'Klap, comparado',
     blurb: 'La vía más rápida de URL a clip, y lo que se pierde por el camino.',
   },
   {
     path: '/alternatives/submagic',
-    title: 'Submagic, comparado',
-    blurb: 'Subtítulos primero; ahora también recorta vídeos largos con Magic Clips.',
-  },
-  {
-    path: '/submagic-reviews',
-    title: 'Análisis de Submagic',
-    blurb: 'Subtítulos de primera, Magic Clips y un medidor por vídeo con límite de duración.',
+    title: 'Submagic: análisis y alternativa',
+    blurb: 'Subtítulos primero, Magic Clips con límite por vídeo, sin plan gratis, y la alternativa abierta.',
   },
   {
     path: '/alternatives/vidyo-ai',
@@ -2550,7 +2321,7 @@ const alternativasIndex = () => {
     updated: '2026-10-05',
     tldr: [
       'OpenShorts es la única herramienta de esta categoría con código abierto y autoalojable: MIT, se ejecuta con Docker en tu propia máquina y no lleva marca de agua ni límite de uso.',
-      `Los planes de pago más baratos, comprobados el ${esc(OPUS.checked)}: 2short.ai $9,90/mes, OpenShorts Cloud $12/mes con pago mensual, Submagic $12, Klap $14 y Vizard $14,50 al mes con pago anual, y Opus Clip $15/mes. OpenShorts autoalojado cuesta $0.`,
+      `Los planes de pago más baratos, comprobados el ${esc(OPUS.checked)}: 2short.ai $9,90/mes, OpenShorts Cloud $12/mes con pago mensual, Submagic $12, Klap $14,50 y Vizard $14,50 al mes con pago anual, y Opus Clip $15/mes. OpenShorts autoalojado cuesta $0.`,
       'Las herramientas no son equivalentes: Submagic es un editor de subtítulos que añadió recortes, Quso y SendShort son suites donde recortar es una función más y Vizard espera que edites en su línea de tiempo. Cada comparativa de abajo dice dónde gana de verdad.',
     ],
     cta: {
@@ -2716,7 +2487,8 @@ with no audio track at all, and footage whose transcript comes back under 8
 words or under 5 words per minute (music-only streams, a mic that was muted the
 whole session), both trip the same branch: the video itself goes to Gemini,
 which watches it and returns the same 3 to 15 moments in the same 15 to 60
-second band as the transcript path. Everything downstream is identical, layouts
+second band as the transcript path (more for a long recording: at least one
+for every five minutes past half an hour, up to 60). Everything downstream is identical, layouts
 and inset detection included. The one difference is that the clips come out
 without captions, which is correct rather than a bug: there is no speech to
 caption.</p>
@@ -2761,7 +2533,7 @@ ${faqBlock([
   },
   {
     q: 'Does it work on gameplay with no commentary?',
-    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments, with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. A long silent capture is watched in stretches of up to 40 minutes, up to a little over five hours per job; giving it only the session you care about costs fewer minutes.',
+    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments (more for a long capture: at least one for every five minutes past half an hour, up to 60), with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. A long silent capture is watched in stretches of up to 40 minutes, up to a little over five hours per job; giving it only the session you care about costs fewer minutes.',
   },
   {
     q: 'Is it free for streamers?',
@@ -2890,7 +2662,7 @@ still clip up to 5 more a day by hand from the same tab.</p>
 <p>The Twitch connection is read-only: Autopilot lists your past broadcasts and
 never posts anything to Twitch. With autopublish on, the best clips of each
 stream go out one a day on TikTok, Instagram and YouTube Shorts. The
-<a href="/auto-clip">auto clip</a> page has the full rules.</p>`
+<a href="/platforms/youtube#autopilot">Autopilot section of the YouTube clipper</a> has the full rules.</p>`
 
 /* Official trailers, embedded from the publishers' own YouTube channels
  * (uploader checked with YouTube oEmbed, embeddable and not age-gated, 7 Nov
@@ -3091,7 +2863,7 @@ review every clip for story spoilers before it goes out under their name.</p>`,
   },
   {
     q: 'How much does it cost to clip GTA 6 footage?',
-    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
     detail: pricingParagraph('console'),
   },
 ]
@@ -3102,7 +2874,7 @@ const gta6Clips = () => ({
   description:
     `Turn GTA 6 streams and PS5 or Xbox captures into TikToks, Shorts and Reels: facecam kept, silent gameplay handled. From $${CLOUD.lowPrice}/month, or self-host free.`,
   h1: 'Make GTA 6 clips: turn your streams and console captures into TikToks',
-  lede: `OpenShorts turns GTA 6 footage into vertical clips: paste your Twitch or YouTube VOD, or upload a console capture, and it picks the moments worth posting and cuts them into 15 to 60 second 9:16 clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  lede: `OpenShorts turns GTA 6 footage into vertical clips: paste your Twitch or YouTube VOD, or upload a console capture, and it picks the moments worth posting and cuts them into 15 to 60 second 9:16 clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'GTA 6 clips' }],
   published: '2026-11-04',
   updated: TWITCH_AUTOPILOT_UPDATED,
@@ -3299,7 +3071,7 @@ current version before you rely on it.</p>`,
   },
   {
     q: 'How much does it cost to clip WoW Forever footage?',
-    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
     detail: pricingParagraph('raid'),
   },
 ]
@@ -3310,7 +3082,7 @@ const wowForeverClips = () => ({
   description:
     `Record WoW Forever raids with OBS or Warcraft Recorder, then turn kills, wipes and Twitch VODs into TikToks. From $${CLOUD.lowPrice}/month, or self-host free.`,
   h1: 'WoW Forever clips: turn raids and streams into TikToks, Shorts and Reels',
-  lede: `How to record World of Warcraft: Forever, and how to turn the recording or your Twitch VOD into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels with OpenShorts, facecam kept. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  lede: `How to record World of Warcraft: Forever, and how to turn the recording or your Twitch VOD into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels with OpenShorts, facecam kept. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'WoW Forever clips' }],
   published: '2026-11-04',
   updated: TWITCH_AUTOPILOT_UPDATED,
@@ -3358,6 +3130,186 @@ ${trademarkNote('World of Warcraft, Warcraft, Blizzard and Twitch', 'Blizzard En
       supply: [{ '@type': 'HowToSupply', name: 'A WoW Forever recording or Twitch VOD you have the rights to' }],
       tool: [{ '@type': 'HowToTool', name: 'OpenShorts (self-hosted with Docker, or OpenShorts Cloud)' }],
       step: wowSteps.map(([name, text]) => ({ '@type': 'HowToStep', name, text })),
+    },
+  ],
+})
+
+/* /harry-potter-clips: HBO's Harry Potter and the Philosopher's Stone started
+ * on 25 December 2026. The page is for people who talk about the show
+ * (reactions, reviews, recaps, podcasts), not for cutting up the episodes:
+ * those belong to Warner Bros., which confirmed copyright strikes against a
+ * fan channel in November 2026, and the page says so. The schedule comes from
+ * HBO's own release and help page; when the season ends (7 February 2027) or a
+ * second one is dated, update the schedule and the opening paragraph.
+ */
+const HP_CHECKED = '25 December 2026'
+const HP_RELEASE_URL = 'https://press.wbd.com/us/media-release/hbo-unveils-official-trailer-harry-potter-and-philosophers-stone'
+const HP_HELP_URL = 'https://help.hbomax.com/us/Answer/Detail/000002823'
+const HP_STRIKES_URL = 'https://www.dexerto.com/youtube/harry-potter-youtuber-loses-entire-channel-after-warner-bros-copyright-strikes-malfoid-videos-3431119/'
+const YT_FAIR_USE_URL = 'https://support.google.com/youtube/answer/9783148'
+
+const HP_SCHEDULE = [
+  ['1 and 2', 'Fri 25 Dec 2026', '3:00 am ET'],
+  ['3', 'Sun 3 Jan 2027', '8:00 pm ET'],
+  ['4', 'Sun 10 Jan 2027', '8:00 pm ET'],
+  ['5', 'Sun 17 Jan 2027', '8:00 pm ET'],
+  ['6', 'Sun 24 Jan 2027', '8:00 pm ET'],
+  ['7', 'Sun 31 Jan 2027', '8:00 pm ET'],
+  ['8 (finale)', 'Sun 7 Feb 2027', '8:00 pm ET'],
+]
+const hpScheduleTable = `<table>
+<thead><tr><th>Episode</th><th>Date</th><th>Time</th></tr></thead>
+<tbody>${HP_SCHEDULE.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+</table>`
+
+const hpSteps = [
+  ['Record your own video', 'A reaction, a review, a recap or a podcast about the episode, with your voice on it. Sources need at least 45 seconds of material.'],
+  ['Paste the link or upload the file', 'A YouTube link, a Twitch VOD link, or the file from your camera, phone or OBS.'],
+  ['Pick the stretch if it is long', 'Use "clip only part of it" to set a start and an end. Only that stretch is downloaded, analysed and billed.'],
+  ['Let the AI pick the moments', 'Gemini ranks the transcript for passages that stand alone and cuts them into 15 to 60 second vertical clips, with captions and a hook.'],
+  ['Check for spoilers, then post', 'Watch each clip, fix the cut or the hook in the editor, then download it or, on a paid plan, post it to TikTok, YouTube Shorts and Instagram Reels.'],
+]
+
+const hpQa = [
+  {
+    q: 'How do I turn a Harry Potter reaction or review into Shorts?',
+    a: 'Paste the YouTube link of your reaction, review or podcast into OpenShorts, or upload the file. It reads what you said, picks the passages that make sense on their own, and cuts them into 15 to 60 second vertical clips with captions and a hook, ready for TikTok, YouTube Shorts and Instagram Reels.',
+    detail: `${ol(hpSteps.map(([n, t]) => `<strong>${esc(n)}.</strong> ${esc(t)}`))}`,
+  },
+  {
+    q: 'When do new episodes of the Harry Potter series come out?',
+    a: 'The first two episodes of Harry Potter and the Philosopher\'s Stone came out on 25 December 2026 on HBO and HBO Max. Episode 3 follows on Sunday 3 January 2027 at 8 p.m. ET, then one episode every Sunday until the finale on 7 February. The season has eight episodes.',
+    detail: `${hpScheduleTable}
+<p>Dates and times are HBO's, for the United States (checked ${HP_CHECKED});
+at 8 p.m. in New York it is already Monday in Europe. For a channel that covers
+the show, that is one long video a week, and the clips from it can fill the days
+until the next episode.</p>`,
+  },
+  {
+    q: 'Can I clip the Harry Potter episodes themselves?',
+    a: 'No. The episodes belong to HBO and Warner Bros., and posting scenes from them without permission is copyright infringement. An HBO Max link does not work in OpenShorts either: the streams are copy protected and the tool does not get around that. Clip the video you made about the episode instead.',
+    detail: `<p>The same goes for somebody else's reaction or podcast: clip it only if
+its owner said yes, for example because you edit for them. You confirm that you
+have the rights to a video when you submit it.</p>`,
+  },
+  {
+    q: 'Will Warner Bros. take down my Harry Potter videos?',
+    a: 'It can. In November 2026 Warner Bros. confirmed it had sent the copyright notices behind the removal of a YouTube channel that made Harry Potter fan videos. That channel published fan-made scenes, not reviews, but nobody outside the company can promise you where the line is. The less of the show in your clip, the lower the risk.',
+    detail: `<p>The case was reported by <a href="${HP_STRIKES_URL}" rel="noopener">Dexerto</a>
+on 24 November 2026, which also says it is unclear which elements of the videos
+prompted the notices, and that the channel's owner has asked Warner Bros. to
+publish clear rules for fan content. In practice, a clip where you are on
+camera talking, with no footage and no soundtrack from the series, uses the
+least of what Warner Bros. owns.</p>`,
+  },
+  {
+    q: 'Are reaction videos fair use?',
+    a: 'Sometimes, and only a court can say for certain. YouTube\'s help page lists commentary and criticism as common examples of fair use in the United States, and says that adding new meaning counts for more than copying. It also says that crediting the owner or writing "no infringement intended" does not protect you.',
+    detail: `<p>YouTube names four factors a US judge weighs: the purpose of the use, the
+nature of the work, how much of it you took, and the effect on its market. A
+fictional series is harder ground than a factual one, and even a short extract
+can be too much if it is the heart of the work. Other countries have their own
+rules. This matters more in a short than in a long video: 20 seconds of scene
+with your face in a corner is mostly scene, while 20 seconds of your argument
+about it is yours. This is general information, not legal advice; the
+<a href="${YT_FAIR_USE_URL}" rel="noopener">YouTube page</a> is worth reading in full.</p>`,
+  },
+  {
+    q: 'What does a reaction or a podcast look like in vertical?',
+    a: 'It depends on what is in the frame. One person talking is followed by the crop. Two hosts in the same shot are stacked, one in each half, with the captions on the seam between them. A screen with your webcam in a corner becomes the screen on top and your face, enlarged, below.',
+    detail: `${demoBlock('split')}
+<p>The layout is chosen by itself when it is left on <strong>auto</strong>, and
+the reframe editor lets you draw the crop by hand for a scene it got wrong. The
+<a href="/podcast-to-shorts">podcast to Shorts</a> page goes further into
+two-person shows, and <a href="/auto-reframe">auto reframe</a> into the
+rest.</p>`,
+  },
+  {
+    q: 'Which Harry Potter moments work as shorts?',
+    a: 'One clear opinion that a stranger can follow without the rest of the video: a change from the book you loved or hated, a casting verdict, a theory about what comes next, a detail other viewers missed, a disagreement with your co-host. A scene-by-scene recap rarely works, because each part needs the one before it.',
+    detail: `<p>OpenShorts has no rules about Harry Potter. It ranks every stretch of your
+transcript for how well it would play to someone who was not there, so saying
+the point in one go, with the name of the character or the scene in the sentence,
+gives it better material than "that part was great".</p>`,
+  },
+  {
+    q: 'How do I avoid spoilers in my clips?',
+    a: 'Watch every clip before you post it, because the AI does not know what counts as a spoiler. Check the hook too: it is written on the first seconds of the picture, where people see it before they can scroll away. You can rewrite the hook, trim the cut or simply leave that clip out.',
+    detail: `<p>The books have been out for decades, but the changes the series makes to
+them are new, and plenty of viewers will watch days after each Sunday. If a clip
+gives away something from the latest episode, say the episode number in the hook
+or hold it back for a few days.</p>`,
+  },
+  {
+    q: 'Can it clip my weekly episode review automatically?',
+    a: 'Yes, on the paid plans. Connect your YouTube channel in the Autopilot tab and it checks for new videos about once an hour, clips each one, and emails you when the clips are ready. With autopublish on, it schedules the best ones, one a day, on the accounts you choose.',
+    detail: `<p>Autopilot clips the first 30 minutes of each video by default (you can set
+10 to 90), one automatic video a day, and only videos published after you switch
+it on. For a show with spoilers, leave autopublish off and approve the clips
+yourself. The <a href="/platforms/youtube#autopilot">Autopilot section of the
+YouTube clipper</a> has all the rules.</p>`,
+  },
+  {
+    q: 'How much does it cost?',
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 30 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    detail: `<p>January 2027 has five episode Sundays. A 30-minute review of each is 150
+minutes of source video, and the $${STARTER.monthly.price}/month plan includes
+${STARTER.monthly.minutes}. An hour-long podcast every week needs the
+$${CREATOR.monthly.price} plan, with ${CREATOR.monthly.minutes} minutes. All plans
+are on the <a href="/pricing">pricing page</a>.</p>`,
+  },
+]
+
+const harryPotterClips = () => ({
+  path: '/harry-potter-clips',
+  title: withBrand('Harry Potter Series Clips: Reactions Into Shorts'),
+  description:
+    `Turn your Harry Potter series reactions, reviews and podcasts into TikToks, Shorts and Reels, with the episode dates. From $${CLOUD.lowPrice}/month, or self-host free.`,
+  h1: 'Harry Potter series clips: turn your reactions and reviews into Shorts',
+  lede: `HBO's Harry Potter series is out. OpenShorts turns the video you make about it, a reaction, a review or a podcast, into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 30 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'Harry Potter series clips' }],
+  published: '2026-12-25',
+  updated: '2026-12-25',
+  pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'Link to your reaction, review or podcast' },
+  related: ['/podcast-to-shorts', '/platforms/youtube-shorts', '/auto-reframe', '/platforms/tiktok'],
+  tldr: [
+    'Harry Potter and the Philosopher\'s Stone started on 25 December 2026 with two episodes, and a new one arrives every Sunday from 3 January to 7 February 2027. If you talk about it on camera or on a podcast, each long video holds several short ones.',
+    'This page is about clipping your own video, not the episodes. Those belong to Warner Bros., which has had fan videos removed from YouTube, so below you will also find what is known about copyright and reactions.',
+  ],
+  body: `
+${ytEmbed('5wUzpKCAD6k', 'Harry Potter and the Philosopher\'s Stone | Official Final Trailer | HBO Max', 'The final trailer of Harry Potter and the Philosopher\'s Stone, from the official <a href="https://www.youtube.com/@hbomax" rel="noopener">HBO Max</a> YouTube channel.')}
+
+${qaSections(hpQa)}
+
+<h2>What it does not do</h2>
+<ul>
+<li><strong>It does not download or clip HBO Max episodes.</strong> Bring a video you made or have permission to use.</li>
+<li><strong>It does not generate Harry Potter scenes or characters.</strong> The clips are cut from your footage.</li>
+<li><strong>It does not protect you from a copyright claim.</strong> Cropping, captions and a hook do not change who owns a scene.</li>
+<li><strong>It does not recognise spoilers.</strong> Review each clip before it goes out.</li>
+<li><strong>Free clips carry a watermark.</strong> Upgrading removes it from clips already made.</li>
+</ul>
+
+${sources([
+  `Premiere, episode count and Sunday schedule: Warner Bros. Discovery, <a href="${HP_RELEASE_URL}" rel="noopener">HBO's trailer release for Harry Potter and the Philosopher's Stone</a>, and <a href="${HP_HELP_URL}" rel="noopener">HBO Max Help</a>. Both checked ${HP_CHECKED}.`,
+  `Copyright notices against a fan channel: <a href="${HP_STRIKES_URL}" rel="noopener">Dexerto</a>, 24 November 2026, checked ${HP_CHECKED}.`,
+  `Fair use: YouTube Help, <a href="${YT_FAIR_USE_URL}" rel="noopener">Fair use on YouTube</a>, checked ${HP_CHECKED}.`,
+  'Layouts: <code>split_layout.py</code>, <code>camera_inset.py</code> and <code>reframe_v2.py</code>; Autopilot rules: <code>cloud/autopilot.py</code>.',
+  `OpenShorts plan minutes: <a href="/pricing">pricing</a>. Source: <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+])}
+${trademarkNote('Harry Potter, HBO and HBO Max', 'Warner Bros., HBO or J.K. Rowling')}
+`,
+  faq: qaFaq(hpQa),
+  extraNodes: [
+    {
+      '@type': 'HowTo',
+      '@id': `${SITE.url}/harry-potter-clips#howto`,
+      name: 'How to turn a Harry Potter series reaction or review into Shorts',
+      description:
+        'Turn your own reaction, review or podcast about the Harry Potter series into vertical 9:16 clips for TikTok, YouTube Shorts and Instagram Reels.',
+      supply: [{ '@type': 'HowToSupply', name: 'A reaction, review or podcast you recorded or have permission to use' }],
+      tool: [{ '@type': 'HowToTool', name: 'OpenShorts (self-hosted with Docker, or OpenShorts Cloud)' }],
+      step: hpSteps.map(([name, text]) => ({ '@type': 'HowToStep', name, text })),
     },
   ],
 })
@@ -3465,27 +3417,24 @@ const RELATED = {
   '/alternatives': ['/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/opus-clip-pricing', '/alternatives/klap'],
   '/alternatives/opus-clip': ['/opus-clip-pricing', '/opus-ai', '/alternatives'],
   '/alternatives/klap': ['/alternatives', '/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/alternatives/2short'],
-  '/alternatives/vizard': ['/vizard-ai', '/vizard-ai-video-to-text', '/alternatives'],
-  '/alternatives/submagic': ['/submagic-reviews', '/alternatives', '/alternatives/opus-clip'],
+  '/alternatives/vizard': ['/vizard-ai', '/alternatives', '/opusclip-vs-vizard'],
+  '/alternatives/submagic': ['/alternatives', '/alternatives/opus-clip', '/free-ai-clipping-tools-compared'],
   '/alternatives/vidyo-ai': ['/alternatives', '/alternatives/opus-clip', '/alternatives/sendshort'],
   '/alternatives/2short': ['/alternatives', '/youtube-to-shorts-converter', '/alternatives/klap'],
   '/alternatives/sendshort': ['/alternatives', '/alternatives/submagic', '/alternatives/vidyo-ai'],
   '/opus-clip-pricing': ['/opus-ai', '/alternatives/opus-clip', '/alternatives'],
   '/opus-ai': ['/opus-clip-pricing', '/alternatives/opus-clip', '/alternatives'],
-  '/vizard-ai': ['/alternatives/vizard', '/vizard-ai-video-to-text', '/alternatives'],
-  '/vizard-ai-video-to-text': ['/vizard-ai', '/youtube-transcript-generator', '/alternatives/vizard'],
-  '/submagic-reviews': ['/alternatives/submagic', '/alternatives', '/opus-clip-pricing'],
+  '/vizard-ai': ['/alternatives/vizard', '/youtube-transcript-generator', '/alternatives'],
   '/alternativas': ['/alternatives', '/alternatives/opus-clip', '/opus-clip-pricing'],
-  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/open-source-video-clipper', '/alternatives/opus-clip', '/tools'],
-  '/open-source-video-clipper': ['/self-hosted-ai-clip-maker', '/how-openshorts-works', '/open-source-ai-video-generator', '/free-ai-clip-generator'],
-  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/open-source-video-clipper', '/how-openshorts-works', '/free-ai-clip-generator'],
+  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/alternatives/opus-clip', '/tools'],
+  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/self-hosted-ai-clip-maker', '/how-openshorts-works', '/free-ai-clip-generator'],
   '/how-openshorts-works': ['/auto-reframe', '/podcast-to-shorts', '/gta-5-clips', '/youtube-to-shorts-converter'],
-  '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works', '/auto-clip'],
-  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube', '/auto-clip'],
+  '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works'],
+  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube'],
   '/youtube-to-shorts-converter': ['/how-to/clip-a-youtube-video', '/platforms/youtube-shorts', '/podcast-to-shorts', '/how-openshorts-works', '/video-aspect-ratio-converter'],
   '/mcp': ['/automate-shorts-api', '/n8n-youtube-shorts-automation', '/youtube-automation'],
-  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/auto-clip'],
-  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/auto-clip', '/mcp'],
+  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/youtube-automation'],
+  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/youtube-automation', '/mcp'],
   '/alternatives/choppity': ['/alternatives', '/podcast-to-shorts', '/platforms/youtube', '/alternatives/opus-clip'],
   '/alternatives/getmunch': ['/alternatives', '/platforms', '/alternatives/sendshort', '/alternatives/vidyo-ai'],
 }
@@ -3506,16 +3455,14 @@ export function buildPages() {
     opusClipPricing(),
     opusAi(),
     vizardAi(),
-    videoToText(),
-    submagicReview(),
     alternativasIndex(),
     freeClipGenerator(),
-    openSourceClipper(),
     openSourceVideoGenerator(),
     howItWorks(),
     gtaClips(),
     gta6Clips(),
     wowForeverClips(),
+    harryPotterClips(),
     podcastToShorts(),
     youtubeConverter(),
     mcpAgentsPage(),
@@ -3523,6 +3470,7 @@ export function buildPages() {
     n8nTemplate(),
     opusVsVizard(),
     pricingPage(),
+    affiliatesPage(),
   ].map((p) => ({
     ...p,
     related: p.related || RELATED[p.path],
@@ -3531,7 +3479,7 @@ export function buildPages() {
   // The tool and autopilot modules name their own neighbours. The topic hubs
   // (/platforms, /use-cases, /how-to) come last: they list only pages that
   // are actually built, so they are built from everything else.
-  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages()]
+  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages(), ...blogPages()]
   return [...rest, ...hubPages(rest)]
 }
 
@@ -3543,32 +3491,29 @@ export function relatedFor(page, all) {
     '/tools/ai-thumbnail-maker': 'Thumbnails, 10 titles and a chaptered description from your video.',
     '/ai-ugc-video-generator': 'A product URL in, a 20-25 s ad with a lip-synced AI actor out.',
     '/tools/tiktok-transcript-generator': 'Paste a TikTok link, get its captions as text, TXT or SRT.',
-    '/vizard-ai': 'A review: what it does, pricing, the free plan, pros and cons.',
+    '/vizard-ai': 'A review: what it does, pricing, the free plan, video to text.',
     '/alternatives/vidyo-ai': 'Vidyo.ai became Quso: what changed and what it costs.',
     '/alternatives/2short': 'Cheapest per hour, unwatermarked free plan, links only.',
     '/alternatives/sendshort': 'A short-video suite; long-video clipping from $29/month.',
     '/opus-clip-pricing': 'Free, Starter $15 and Pro $29 explained, and what a credit is.',
     '/opus-ai': 'What Opus AI (OpusClip) is, whether it is free, what it costs.',
-    '/vizard-ai-video-to-text': 'Transcript, subtitles or clips: which one you are asking for.',
-    '/submagic-reviews': 'Pricing, the captions, Magic Clips and the per-video cap.',
     '/alternativas': 'Todas las comparativas, en español, ordenadas por pregunta.',
     '/alternatives/opus-clip': 'The free routes without the watermark trap, and where each wins.',
-    '/alternatives/klap': 'Klap reviewed: one free video, per-clip billing, the alternative.',
+    '/alternatives/klap': 'The free Klap alternative: a free plan you keep, not one free video.',
     '/alternatives/vizard': 'When to leave Vizard, when to stay, and how to move.',
-    '/alternatives/submagic': 'Captions-first, now with Magic Clips, metered per video.',
+    '/alternatives/submagic': 'Submagic reviewed: captions-first, Magic Clips, no free plan.',
     '/free-ai-clip-generator': 'What free means, and where no watermark is actually true.',
-    '/open-source-video-clipper': 'Self-hosting with Docker, and the MIT licence carve-out.',
     '/open-source-ai-video-generator': 'Text-to-video or clips from your footage: which you want.',
     '/how-openshorts-works': 'The full pipeline, stage by stage.',
     '/gta-5-clips': 'Stream VODs, webcam inset kept, no per-minute meter.',
     '/gta-6-clips': 'Console captures and stream VODs, facecam kept, silent footage handled.',
     '/wow-forever-clips': 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips.',
+    '/harry-potter-clips': 'Reactions, reviews and podcasts about the HBO series, cut into Shorts.',
     '/podcast-to-shorts': 'Podcast clips with both speakers kept in frame.',
     '/youtube-to-shorts-converter': 'Paste a link, get 9:16 clips with subtitles.',
     '/mcp': 'Drive the whole pipeline from Claude, ChatGPT or n8n.',
     '/automate-shorts-api': 'One POST in, one signed webhook out, no polling.',
     '/n8n-youtube-shorts-automation': 'The importable workflow: channel in, approved shorts out.',
-    '/auto-clip': 'Every new upload on your channel clipped on its own, with the rules.',
     '/youtube-automation': 'Autopilot, n8n or the API: automate a real channel, not a content farm.',
     '/tools': 'Free transcript, metadata and 9:16 tools, no sign-up.',
     '/youtube-transcript-generator': 'Paste a link, get the transcript with timestamps, TXT or SRT.',

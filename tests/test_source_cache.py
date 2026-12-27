@@ -51,6 +51,69 @@ def test_video_id(url, vid):
     assert source_cache.video_id(url) == vid
 
 
+@pytest.mark.parametrize("url,canonical", [
+    ("https://www.youtube.com/watch?v=q6fgVVmdpgY", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://m.youtube.com/watch?v=q6fgVVmdpgY&list=PL1&t=9", "https://m.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://music.youtube.com/watch?v=q6fgVVmdpgY", "https://music.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://youtu.be/q6fgVVmdpgY?si=abc", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    ("https://www.youtube.com/shorts/q6fgVVmdpgY", "https://www.youtube.com/watch?v=q6fgVVmdpgY"),
+    # Not one cached video: passed on as it came.
+    ("https://www.twitch.tv/videos/123", "https://www.twitch.tv/videos/123"),
+    ("https://cdn.example/a.mp4?v=1", "https://cdn.example/a.mp4?v=1"),
+    ("not a url", "not a url"),
+])
+def test_canonical_url(url, canonical):
+    assert source_cache.canonical_url(url) == canonical
+
+
+@pytest.mark.parametrize("url", [
+    URL,
+    "https://youtu.be/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/shorts/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/watch?a=1;v=AAAAAAAAAAA&v=q6fgVVmdpgY",
+    "https://www.youtube.com/watch?v=q6fgVVmdpgY#/watch?v=AAAAAAAAAAA",
+    "https://www.youtube.com/watch?v=q6fgVVmdpgY&v=AAAAAAAAAAA",
+])
+def test_the_downloader_and_the_cache_name_the_same_video(url):
+    youtube = pytest.importorskip("yt_dlp.extractor.youtube")
+    link = source_cache.canonical_url(url)
+    assert youtube.YoutubeIE.suitable(link)
+    assert youtube.YoutubeIE._match_id(link) == source_cache.video_id(url) == "q6fgVVmdpgY"
+
+
+def test_the_probe_asks_for_the_video_the_cache_names(monkeypatch):
+    metering = pytest.importorskip("cloud.metering")
+    yt_dlp = pytest.importorskip("yt_dlp")
+    import security_utils
+    monkeypatch.setattr(security_utils, "assert_public_url", lambda u: u)
+    monkeypatch.delenv("STATIC_PROXY_URLS", raising=False)
+    monkeypatch.delenv("PROXY_URL", raising=False)
+    asked = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            asked.append(url)
+            return {"duration": 600, "formats": []}
+
+        @staticmethod
+        def sanitize_info(info, **k):
+            return dict(info)
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    assert metering.probe_url_minutes(
+        "https://www.youtube.com/shorts/q6fgVVmdpgY?list=PLxxxxxxxxxxxxxxxx") == 10.0
+    assert asked == ["https://www.youtube.com/watch?v=q6fgVVmdpgY"]
+
+
 def test_off_without_a_directory(monkeypatch, tmp_path):
     monkeypatch.delenv("SOURCE_CACHE_DIR")
     job, path = _download(tmp_path)
@@ -139,6 +202,24 @@ def test_least_recently_used_goes_first_past_the_cap(tmp_path, monkeypatch):
     assert left == ["aaaaaaaaaaa.mp4", "ccccccccccc.mp4"]
 
 
+def test_a_source_too_big_to_be_worth_its_room_is_not_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0.000002")       # 2 kB
+    _, small = _download(tmp_path, "a", b"x" * 1000)
+    _, giant = _download(tmp_path, "b", b"x" * 5000)
+    other = "https://youtu.be/bbbbbbbbbbb"
+    assert source_cache.store(URL, small, "small")
+    assert not source_cache.store(other, giant, "giant")
+    assert source_cache.fetch(other, str(tmp_path / "c")) is None
+    assert source_cache.fetch(URL, str(tmp_path / "a")) is not None   # the small one stays
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0")              # no limit
+    assert source_cache.store(other, giant, "giant")
+    # One kept under a larger limit goes at the next clean-up, the others stay.
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0.000002")
+    source_cache.prune()
+    assert source_cache.fetch(other, str(tmp_path / "b")) is None
+    assert source_cache.fetch(URL, str(tmp_path / "a")) is not None
+
+
 def test_only_whole_free_downloads_are_kept():
     ok = {"winner": "HD-static1", "attempts": [
         {"label": "HD-static1", "ok": False, "paid": False},
@@ -183,14 +264,16 @@ def test_storing_a_new_download_drops_the_old_transcript(tmp_path):
     assert source_cache.fetch_transcript(URL, 600.0) is None
 
 
-def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path):
+def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path, monkeypatch):
+    real_sleep = time.sleep
+    monkeypatch.setattr(source_cache.time, "sleep", lambda _s: real_sleep(0.01))
     order = []
     started = threading.Event()
 
     def first():
         with source_cache.claim(URL):
             started.set()
-            time.sleep(0.5)
+            real_sleep(0.05)
             job, path = _download(tmp_path, name="first")
             source_cache.store(URL, path, "Some Title")
             order.append("stored")

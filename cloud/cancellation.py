@@ -44,7 +44,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from . import analytics, config, database
+from . import analytics, config, database, metering
 from .auth import get_current_user_required, get_session_user_required
 from .models import CancellationFeedback, Subscription
 
@@ -77,7 +77,7 @@ RETENTION_COUPON = os.environ.get("RETENTION_COUPON_ID", "").strip()
 
 
 # Reasons for which the last step offers a month on hold before the cancel.
-PAUSE_REASONS = ("not_using_it", "one_off_project")
+PAUSE_REASONS = ("not_using_it", "one_off_project", "too_expensive", "other", "too_complex")
 
 
 class CancelRequest(BaseModel):
@@ -203,13 +203,31 @@ async def _offer_for(sub) -> Optional[dict]:
         return None
 
 
+async def _balance_preview(user_id) -> dict:
+    """Remaining & rollover minutes shown in the cancel modal before forfeiting."""
+    try:
+        bal = await metering.get_balance(user_id)
+        return {
+            "rollover_minutes": float(bal.get("rollover_minutes") or 0),
+            "remaining_minutes": float(bal.get("remaining") or 0),
+        }
+    except Exception:
+        return {"rollover_minutes": 0.0, "remaining_minutes": 0.0}
+
+
 @router.get("/api/billing/retention-offer")
 async def retention_offer(request: Request):
     user = await get_session_user_required(request, "API keys cannot manage billing. Sign in to the dashboard.")
     sub = await _renewing_sub(user.id)
     offer = await _offer_for(sub)
     pause = _pause_for(sub)
-    out = {"eligible": bool(offer), **(offer or {})}
+    bal = await _balance_preview(user.id)
+    out = {
+        "eligible": bool(offer),
+        **(offer or {}),
+        "rollover_minutes": bal["rollover_minutes"],
+        "remaining_minutes": bal["remaining_minutes"],
+    }
     if pause:
         out.update(pause_eligible=True, pause_from=pause["pause_from"].isoformat(),
                    pause_reasons=list(PAUSE_REASONS))

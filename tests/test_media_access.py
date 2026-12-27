@@ -55,6 +55,10 @@ def cloud(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
     monkeypatch.setattr(app_module, "_media_secret", lambda: SECRET)
 
+    async def _active(uid):
+        return True
+    monkeypatch.setattr(app_module, "_media_user_active", _active)
+
     async def fake_user(request):
         auth = request.headers.get("authorization", "")
         return _User(auth.split()[-1]) if auth else None
@@ -94,6 +98,14 @@ class TestCloudMedia:
     def test_owner_media_token_in_query(self, cloud):
         token = media_auth.mint_user_token(OWNER, SECRET)
         assert _get(f"{CLIP}?mt={token}").status_code == 200
+
+    def test_a_banned_owners_media_token_is_refused(self, cloud, monkeypatch):
+        async def _banned(uid):
+            return False
+        monkeypatch.setattr(app_module, "_media_user_active", _banned)
+        token = media_auth.mint_user_token(OWNER, SECRET)
+        assert _get(f"{CLIP}?mt={token}").status_code == 403
+        assert _get(CLIP, cookies={media_auth.MEDIA_COOKIE_NAME: token}).status_code == 403
 
     def test_someone_elses_media_token_is_refused(self, cloud):
         token = media_auth.mint_user_token(OTHER, SECRET)
@@ -239,3 +251,33 @@ class TestRenderBody:
             "videoUrl": f"https://api.example.test{CLIP}?mt=abc.123.def"}}
         asyncio.run(app_module._check_render_body(None, body))
         assert body["props"]["videoUrl"] == f"https://api.example.test{CLIP}"
+
+    def test_a_free_job_cannot_render_from_its_clean_twin(self, tmp_path, monkeypatch):
+        # The render service reads the file from disk: handed the clean twin
+        # of a marked job it wrote an unmarked remotion_ file back.
+        import watermarked
+        job_dir = tmp_path / JOB
+        job_dir.mkdir()
+        watermarked.mark_job(str(job_dir))
+        monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "_job_record", lambda job_id: {"user_id": None})
+
+        async def no_check(request, record):
+            return None
+        monkeypatch.setattr(app_module, "_assert_job_owner", no_check)
+
+        def body(name):
+            return {"jobId": JOB, "props": {
+                "durationInFrames": 30, "fps": 30, "width": 1080, "height": 1920,
+                "videoUrl": f"https://api.example.test/videos/{JOB}/{name}"}}
+
+        asyncio.run(app_module._check_render_body(None, body("wm_t_clip_1.mp4")))
+        for name in ("t_clip_1.mp4", "subtitled_3_t_clip_1.mp4", "t_metadata.json",
+                     ".owner", "t%5Fclip_1.mp4"):
+            with pytest.raises(app_module.HTTPException) as e:
+                asyncio.run(app_module._check_render_body(None, body(name)))
+            assert e.value.status_code == 400, name
+        # Once the owner pays the marker goes and the twins are theirs.
+        watermarked.unmark_job(str(job_dir))
+        asyncio.run(app_module._check_render_body(None, body("t_clip_1.mp4")))

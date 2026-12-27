@@ -49,9 +49,9 @@ export const NAV_GROUPS = [
       { href: '/gta-5-clips', label: 'GTA 5 clips', sub: { en: 'Gaming', es: 'Videojuegos' } },
       { href: '/gta-6-clips', label: 'GTA 6 clips', sub: { en: 'Console captures', es: 'Capturas de consola' } },
       { href: '/wow-forever-clips', label: 'WoW Forever clips', sub: { en: 'Raids and streams', es: 'Bandas y directos' } },
+      { href: '/harry-potter-clips', label: 'Harry Potter series clips', sub: { en: 'Reactions and reviews', es: 'Reacciones y reseñas' } },
       { href: '/auto-reframe', label: 'Auto reframe 9:16' },
-      { href: '/auto-clip', label: 'Auto clip', sub: 'Autopilot' },
-      { href: '/youtube-automation', label: 'YouTube automation' },
+      { href: '/youtube-automation', label: 'YouTube automation', sub: 'Autopilot' },
       { href: '/ai-ugc-video-generator', label: 'AI UGC video ads', sub: { en: 'AI actors', es: 'Actores IA' } },
       { href: '/how-to', label: { en: 'How-to guides', es: 'Guías' }, sub: { en: 'Clip, self-host, automate', es: 'Recortar, autoalojar, automatizar' } },
     ],
@@ -96,8 +96,8 @@ export const NAV_LINKS = [
 ]
 
 export const NAV_STRINGS = {
-  en: { cta: 'Get free clips', ctaHint: 'First video free up to 60 min, no card. No watermark from $12/month, or self-host free (MIT).', openApp: 'Open app', login: 'Log in', menu: 'Menu', main: 'Main', github: 'OpenShorts on GitHub' },
-  es: { cta: 'Clips gratis', ctaHint: 'Primer vídeo gratis hasta 60 min, sin tarjeta. Sin marca de agua desde 12 $/mes, o autoalojado gratis (MIT).', openApp: 'Abrir la app', login: 'Iniciar sesión', menu: 'Menú', main: 'Principal', github: 'OpenShorts en GitHub' },
+  en: { cta: 'Get free clips', ctaHint: 'First video free up to 30 min, no card. No watermark from $12/month, or self-host free (MIT).', openApp: 'Open app', login: 'Log in', menu: 'Menu', main: 'Main', github: 'OpenShorts on GitHub' },
+  es: { cta: 'Clips gratis', ctaHint: 'Primer vídeo gratis hasta 30 min, sin tarjeta. Sin marca de agua desde 12 $/mes, o autoalojado gratis (MIT).', openApp: 'Abrir la app', login: 'Iniciar sesión', menu: 'Menú', main: 'Principal', github: 'OpenShorts en GitHub' },
 }
 
 const pick = (v, lang) => (v && typeof v === 'object' ? v[lang] || v.en : v)

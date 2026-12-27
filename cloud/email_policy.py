@@ -11,6 +11,7 @@ just Google) accounts:
     support inbox and burns sender reputation with PrivateEmail.
 """
 import os
+import re
 import time
 
 _DOMAINS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -63,6 +64,68 @@ def normalize_email(email: str) -> str:
     if domain in _DOT_INSENSITIVE:
         local = local.replace(".", "")
     return f"{local}@{domain}"
+
+
+# More providers that deliver "+tag" to the plain address, and that never let
+# anybody have a "+" in their own. They came after accounts existed, so they
+# decide what a NEW account is called (account_email) and whether two spellings
+# are one mailbox; never the name an existing account is kept under.
+_PLUS_ALIASING_NEW = frozenset({
+    "msn.com", "live.co.uk", "live.fr", "hotmail.fr", "hotmail.es", "hotmail.it",
+    "hotmail.co.uk", "hotmail.de", "outlook.es", "outlook.fr", "outlook.de", "outlook.it",
+    "zoho.com", "pm.me", "yandex.ru", "yandex.com",
+})
+
+
+def mailbox_email(email: str) -> str:
+    """``normalize_email`` for a new account: one name per mailbox, whichever
+    of its provider's spellings was typed."""
+    local, at, domain = normalize_email(email).rpartition("@")
+    if domain in _PLUS_ALIASING_NEW:
+        local = local.split("+", 1)[0] or local
+    if domain == "googlemail.com":
+        domain = "gmail.com"
+    return f"{local}{at}{domain}"
+
+
+async def account_email(session, email: str) -> str:
+    """The address an account is looked up and created under: the one it was
+    created with when there is one, else its mailbox's."""
+    known, mailbox = normalize_email(email), mailbox_email(email)
+    if known == mailbox:
+        return known
+    from sqlalchemy import select
+    from .models import User
+    found = (await session.execute(
+        select(User.id).where(User.email == known))).scalar_one_or_none()
+    return known if found is not None else mailbox
+
+
+# A temp-mail service now mints a new domain every few days, each with its own
+# "mail.<domain>" on a fresh server: no list knows it in advance, and each one
+# brings a run of email sign-ups that spend their free minutes.
+# A real custom domain (a company, a school) almost never brings more than a
+# couple of email sign-ups in a week, so past ``DOMAIN_SIGNUPS_PER_WEEK`` new
+# email accounts on one domain refuse more; Google sign-in is unaffected. The
+# big mailbox providers and academic/government domains are exempt.
+DOMAIN_SIGNUPS_PER_WEEK = 5
+_MAILBOX_PROVIDERS = _PLUS_ALIASING | {
+    "gmx.de", "gmx.net", "gmx.com", "web.de", "yandex.ru", "yandex.com", "mail.ru",
+    "qq.com", "163.com", "126.com", "aol.com", "zoho.com", "msn.com", "yahoo.co.jp",
+    "yahoo.fr", "yahoo.es", "yahoo.co.uk", "hotmail.fr", "hotmail.es", "hotmail.co.uk",
+    "outlook.es", "outlook.fr", "libero.it", "orange.fr", "free.fr", "laposte.net",
+    "t-online.de", "naver.com", "daum.net", "seznam.cz", "wp.pl", "o2.pl", "interia.pl",
+    "rediffmail.com", "uol.com.br", "bol.com.br", "tutanota.com", "tuta.io", "pm.me",
+}
+_ACADEMIC = re.compile(r"(^|\.)(edu|gov|mil)(\.[a-z]{2})?$|(^|\.)(ac|edu|gov)\.[a-z]{2}$")
+
+
+def signup_velocity_applies(email: str) -> bool:
+    """Whether the per-domain weekly sign-up ceiling covers this address."""
+    domain = (email or "").rsplit("@", 1)[-1].strip().lower()
+    if not domain or domain in _MAILBOX_PROVIDERS:
+        return False
+    return not _ACADEMIC.search(domain)
 
 
 def disposable_count() -> int:

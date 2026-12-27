@@ -21,6 +21,22 @@ services:
       WORKER_TOKEN: ${WORKER_TOKEN:?set WORKER_TOKEN}
       GEMINI_API_KEY: ${GEMINI_API_KEY:?set GEMINI_API_KEY}
       WORKER_SLOTS: ${WORKER_SLOTS:-4}
+      # 1 on a worker with a GPU (image built with GPU=1): the API host sends
+      # the source alone and prepares no transcript or scenes for it.
+      WORKER_SOURCE_ONLY: ${WORKER_SOURCE_ONLY:-0}
+      # 1 on a worker with video-site accounts of its own (the cookies below,
+      # set by its operator and never sent by the API): it fetches a job's
+      # link itself instead of waiting for the API host to send the source.
+      WORKER_DOWNLOADS: ${WORKER_DOWNLOADS:-0}
+      # How many of its jobs fetch a link at once (the rest are sent their
+      # source), and how long it stops asking after a run of failed fetches.
+      WORKER_DOWNLOAD_SLOTS: ${WORKER_DOWNLOAD_SLOTS:-2}
+      WORKER_DOWNLOAD_PAUSE_SECONDS: ${WORKER_DOWNLOAD_PAUSE_SECONDS:-900}
+      YOUTUBE_COOKIES: ${YOUTUBE_COOKIES:-}
+      YOUTUBE_COOKIES_2: ${YOUTUBE_COOKIES_2:-}
+      YOUTUBE_COOKIES_3: ${YOUTUBE_COOKIES_3:-}
+      YT_ACCOUNT_SLOTS: ${YT_ACCOUNT_SLOTS:-1}
+      YT_ACCOUNT_MIN_INTERVAL: ${YT_ACCOUNT_MIN_INTERVAL:-12}
       TRANSCRIBE_BACKEND: ${TRANSCRIBE_BACKEND:-parakeet}
       AUTO_LAYOUT: ${AUTO_LAYOUT:-1}
       FFMPEG_THREADS: ${FFMPEG_THREADS:-2}

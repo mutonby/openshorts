@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 from sqlalchemy import select
 
-from . import database
+from . import database, storage
 from .config import settings
 from .models import UserVideo
 
@@ -86,13 +86,13 @@ async def _served_files(owner, job_id):
             select(UserVideo.r2_key, UserVideo.size_bytes)
             .where(UserVideo.user_id == owner, UserVideo.job_id == job_id)
         )).all()
-    prefix = f"users/{owner}/{job_id}/"
     files = {}
     for key, size in rows:
-        # Only an object of this owner's own job: the row is trusted for the
-        # name, not for where it points.
-        if isinstance(key, str) and key.startswith(prefix) and "/" not in key[len(prefix):]:
-            files[key[len(prefix):]] = (key, size)
+        # Only an object of this owner's own job (at its top or in its private
+        # folder): the row is trusted for the name, not for where it points.
+        name = storage.job_file_name(key, owner, job_id)
+        if name:
+            files[name] = (key, size)
     if len(_served) >= _MAX_JOBS:
         _served.clear()
     _served[(owner, job_id)] = (now, files)

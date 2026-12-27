@@ -74,6 +74,9 @@ li{margin-bottom:.45rem}
 table{width:100%;border-collapse:collapse;margin:1.25rem 0 1.5rem;font-size:.9rem;
   display:block;overflow-x:auto;white-space:nowrap}
 @media(min-width:52rem){table{display:table;white-space:normal}}
+.glance table{display:table;white-space:normal;table-layout:fixed;overflow-wrap:break-word}
+.glance th:first-child{width:26%}
+@media(max-width:40rem){.glance table{font-size:.8rem}.glance th,.glance td{padding:.55rem .45rem}}
 th,td{text-align:left;padding:.7rem .9rem;border-bottom:1px solid var(--rule);vertical-align:top}
 th{font-size:.7rem;font-family:var(--mono);letter-spacing:.08em;text-transform:uppercase;
   color:var(--muted);font-weight:500}
@@ -219,7 +222,7 @@ const I18N = {
       guides: 'Guides',
       more: 'More comparisons',
       note: `OpenShorts self-hosted is free and open source under MIT. OpenShorts Cloud
-  is the hosted service: your first video free up to 60 minutes, then 20 free
+  is the hosted service: your first video free up to 30 minutes, then 20 free
   minutes a month, paid plans from $12/month.`,
       lastUpdated: 'Last updated',
     },
@@ -274,6 +277,10 @@ const hreflangLinks = (page) => {
 
 /* Tools and hubs are sites-within-the-site, not authored articles. */
 const WEBSITE_PATHS = new Set(['/', '/tools'])
+/* A page can carry its own social image (`image`, a path under public/);
+ * every other page shares the site's. */
+const pageImage = (page) => (page.image ? `${SITE.url}${page.image}` : SITE.ogImage)
+
 const ogType = (page) =>
   page.ogType || (page.tool || page.noindex || WEBSITE_PATHS.has(page.path) ? 'website' : 'article')
 
@@ -325,7 +332,7 @@ const articleNode = (page) => ({
   mainEntityOfPage: `${SITE.url}${page.path}`,
   author: { '@id': `${SITE.url}/#organization` },
   publisher: { '@id': `${SITE.url}/#organization` },
-  image: SITE.ogImage,
+  image: pageImage(page),
 })
 
 const buildGraph = (page) => {
@@ -381,8 +388,8 @@ const FOOTER_COLUMNS = [
     ['/gta-5-clips', 'GTA 5 clips'],
     ['/gta-6-clips', 'GTA 6 clips'],
     ['/wow-forever-clips', 'WoW Forever clips'],
+    ['/harry-potter-clips', 'Harry Potter series clips'],
     ['/auto-reframe', 'Auto reframe'],
-    ['/auto-clip', 'Auto clip'],
     ['/youtube-automation', 'YouTube automation'],
     ['/ai-ugc-video-generator', 'AI UGC video generator', { optional: true }],
   ]],
@@ -415,7 +422,6 @@ const FOOTER_COLUMNS = [
     ['/how-to/best-time-to-post-youtube-shorts', 'Best time to post YouTube Shorts'],
     ['/how-openshorts-works', 'How it works'],
     ['/self-hosted-ai-clip-maker', 'Self-hosted AI clip maker'],
-    ['/open-source-video-clipper', 'Open source video clipper'],
     ['/mcp', 'MCP server and API'],
     ['/automate-shorts-api', 'Automate shorts with the API'],
     ['/n8n-youtube-shorts-automation', 'n8n YouTube Shorts automation'],
@@ -425,15 +431,15 @@ const FOOTER_COLUMNS = [
 const FOOTER_PRODUCT = [
   [`${SITE.url}/`, 'OpenShorts'],
   ['/pricing', 'Pricing'],
+  ['/affiliates', 'Affiliate program'],
   ['/open-source-ai-video-generator', 'Open source AI video generator'],
+  ['/blog', 'Blog'],
   [SITE.repo, 'Source on GitHub'],
 ]
 
 const FOOTER_MORE = [
   ['/opus-ai', 'Opus AI'],
   ['/vizard-ai', 'Vizard AI'],
-  ['/vizard-ai-video-to-text', 'Vizard AI video to text'],
-  ['/submagic-reviews', 'Submagic review'],
   ['/alternatives/vidyo-ai', 'Vidyo.ai (Quso)'],
   ['/alternatives/2short', '2short AI'],
   ['/alternatives/sendshort', 'SendShort'],
@@ -502,6 +508,14 @@ const ANALYTICS = `
         trackScreenViews: true,
         trackOutgoingLinks: true,
         trackAttributes: true,
+        // An Aikount invoice opens with the token in its link: count the click without it.
+        filter: function (event) {
+          var props = event && event.payload && event.payload.properties;
+          for (var k in props || {}) {
+            if (typeof props[k] === "string") props[k] = props[k].replace(/(\\/p\\/invoices\\/)[^/?#]+/, "$1:token");
+          }
+          return true;
+        },
       });
       var s = document.createElement("script");
       s.src = "/op1.js";
@@ -546,6 +560,33 @@ const ATTRIBUTION = `
   })();
 </script>`
 
+/* An affiliate link that lands on a static page (`/pricing?ref=CODE`).
+ *
+ * The click is recorded by the app alone (src/lib/affiliate.js): it needs
+ * marketing consent and these pages have no banner to ask for it. So nothing
+ * is stored here; the code, and whatever says the visit came from a paid ad,
+ * is passed on in the links to our own pages. Inert without the portal URL. */
+const AFFILIATE_LINKS = `
+<script>
+  (function () {
+    var portal = "%VITE_AFFILIATE_PORTAL_URL%";
+    if (!portal || portal.charAt(0) === "%") return;
+    try {
+      var q = new URLSearchParams(location.search);
+      if (!q.get("ref")) return;
+      var keep = ["ref", "gclid", "gbraid", "wbraid", "gad_source", "msclkid"];
+      document.addEventListener("DOMContentLoaded", function () {
+        Array.prototype.forEach.call(document.querySelectorAll('a[href^="/"]'), function (a) {
+          var u = new URL(a.getAttribute("href"), location.origin);
+          if (u.origin !== location.origin) return;
+          keep.forEach(function (k) { if (q.get(k)) u.searchParams.set(k, q.get(k)); });
+          a.setAttribute("href", u.pathname + u.search + u.hash);
+        });
+      });
+    } catch (e) { /* no URL API */ }
+  })();
+</script>`
+
 /* The body CTA. Until now the only link to the app on these pages was the fixed
  * nav button, so a reader who finished the article had nothing to click: the
  * pages sit at positions 1.8-4 with a 0.2-1.6% CTR and no path into the
@@ -559,12 +600,12 @@ const ATTRIBUTION = `
  * work. */
 /* The line under every "Get free clips" button: the visitor arrives from a
  * "free" or "no watermark" answer, so the button says what free means here. */
-export const CTA_MICROCOPY = `First video free up to 60 min · no card · no watermark from $${EDITIONS.cloud.lowPrice}/month, or self-host free (MIT)`
+export const CTA_MICROCOPY = `First video free up to 30 min · no card · no watermark from $${EDITIONS.cloud.lowPrice}/month, or self-host free (MIT)`
 
 const DEFAULT_CTA = {
   label: 'Try it',
   title: 'Paste a link, get vertical clips',
-  body: 'Your first video free up to 60 minutes, then 20 free minutes a month, no credit card. Or self-host it free under MIT.',
+  body: 'Your first video free up to 30 minutes, then 20 free minutes a month, no credit card. Or self-host it free under MIT.',
   button: 'Get free clips',
 }
 
@@ -634,17 +675,17 @@ ${page.noindex ? '' : `<link rel="canonical" href="${canonical}">\n`}<meta name=
 ${hreflangLinks(page)}<link rel="icon" type="image/png" href="/logo-openshorts.png">
 <link rel="stylesheet" href="/fonts.css">
 ${ANALYTICS}
-${page.noindex ? '' : ATTRIBUTION}
+${page.noindex ? '' : ATTRIBUTION}${page.noindex ? '' : AFFILIATE_LINKS}
 <meta property="og:type" content="${ogType(page)}">
 <meta property="og:url" content="${canonical}">
 <meta property="og:title" content="${esc(page.title)}">
 <meta property="og:description" content="${esc(page.description)}">
-<meta property="og:image" content="${SITE.ogImage}">
+<meta property="og:image" content="${pageImage(page)}">
 <meta property="og:site_name" content="${SITE.name}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(page.title)}">
 <meta name="twitter:description" content="${esc(page.description)}">
-<meta name="twitter:image" content="${SITE.ogImage}">
+<meta name="twitter:image" content="${pageImage(page)}">
 <style>${CSS}</style>
 <script type="application/ld+json">${JSON.stringify(buildGraph(page))}</script>
 </head>

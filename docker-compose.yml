@@ -1,9 +1,13 @@
+# Ports are published on this machine only (127.0.0.1). The self-host edition
+# has no login: anyone who reaches port 8000 can run jobs and read their
+# files. To open it to a network you trust, set BIND_ADDRESS (0.0.0.0, or the
+# address of one interface) in .env, and put your own access control in front.
 services:
   backend:
     build: .
     container_name: openshorts-backend
     ports:
-      - "8000:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
     volumes:
       - .:/app
       - /app/__pycache__
@@ -16,7 +20,7 @@ services:
       target: dev
     container_name: openshorts-frontend
     ports:
-      - "5175:5173"
+      - "${BIND_ADDRESS:-127.0.0.1}:5175:5173"
     volumes:
       - ./dashboard:/app
       - /app/node_modules
@@ -29,8 +33,10 @@ services:
       context: .
       dockerfile: render-service/Dockerfile
     container_name: openshorts-renderer
-    ports:
-      - "3100:3100"
+    # Not published: the backend reaches it as http://renderer:3100 on the
+    # compose network, and it serves every job's files without asking who.
+    expose:
+      - "3100"
     volumes:
       - ./output:/output
     environment:

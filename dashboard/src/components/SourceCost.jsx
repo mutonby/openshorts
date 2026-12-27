@@ -13,6 +13,7 @@ import { useAuth } from '../contexts/AuthContext';
 // Shortest stretch the server accepts (app.MIN_RANGE_SECONDS).
 const MIN_RANGE_SECONDS = 60;
 const STEP_SECONDS = 5;
+const LONG_VIDEO_SECONDS = 20 * 60; // 20 min threshold to auto-open timeframe picker
 
 const billable = (seconds) => Math.max(1, Math.floor(seconds / 60 + 1e-9));
 
@@ -56,6 +57,12 @@ export default function SourceCost({ mode, url, fileSeconds, range, onRangeChang
                     if (d?.outcome) {
                         setEstimate(d);
                         track('CostLineSeen', { props: { outcome: d.outcome, minutes: String(d.cost_minutes) } });
+                        const totalSec = (d.source_minutes || 0) * 60;
+                        if (totalSec > LONG_VIDEO_SECONDS) {
+                            setPicking(true);
+                            onRangeChange({ start: 0, end: totalSec });
+                            track('RangePickerAutoOpened', { props: { minutes: String(d.cost_minutes) } });
+                        }
                     }
                 })
                 .catch(() => { /* no line: the submit still says what it costs */ })
@@ -136,7 +143,13 @@ export default function SourceCost({ mode, url, fileSeconds, range, onRangeChang
             </div>
             <p className="text-muted mt-0.5">Billed per minute of video you import. Trims, reframes, hooks and captions on the clips are free.</p>
             {(picking || range) && range && (
-                <div className="mt-3 space-y-2 animate-fade">
+                <div className="mt-3 space-y-2 animate-fade rounded-input border border-brass/35 bg-brass/5 p-3">
+                    {total > LONG_VIDEO_SECONDS && (
+                        <p className="text-xs text-ink flex items-center gap-1.5">
+                            <Scissors size={12} className="text-brass shrink-0" />
+                            <span>Long video detected — clip a specific timeframe to save minutes.</span>
+                        </p>
+                    )}
                     <label className="block">
                         <span className="flex justify-between"><span className="eyebrow">from</span><span className="readout">{clock(start)}</span></span>
                         <input

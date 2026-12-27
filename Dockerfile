@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Base images are pinned by digest (@sha256): the tag is only a label.
 # To update one: docker buildx imagetools inspect <tag> and paste the new digest.
 # Multi-stage build for smaller final image
@@ -40,6 +41,11 @@ RUN if [ "$GPU" != "1" ]; then \
 # on the CPU. So the GPU build writes onnxruntime-gpu again on top (same
 # version, from the lock) and fails unless the CUDA provider is compiled in.
 # get_available_providers() lists what the build has, no GPU needed at build time.
+#
+# mediapipe 0.10.14 is gone from PyPI; the 0.10.15 wheel declares numpy<2 but
+# runs on the lock's numpy 2 (face detection and segmentation give the same
+# results as 0.10.14 did). That one line of pip check is let through; any
+# other broken requirement still fails the build.
 RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements-cpu.lock; fi \
  && pip install --no-cache-dir --no-deps -r "$LOCK" \
  && if [ "$GPU" = "1" ]; then \
@@ -47,7 +53,9 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
         "$(grep -E '^onnxruntime-gpu==' requirements-gpu.lock)" \
       && python -c "import onnxruntime as o, sys; p = o.get_available_providers(); print('onnxruntime providers:', p); sys.exit('CUDAExecutionProvider' not in p)"; \
     fi \
- && pip check \
+ && { pip check > /tmp/pipcheck.txt; \
+      grep -vE '^(No broken requirements found\.|mediapipe 0\.10\.15 has requirement numpy<2, but you have numpy 2\.)' /tmp/pipcheck.txt \
+      && { echo "pip check failed:"; cat /tmp/pipcheck.txt; exit 1; } || true; rm -f /tmp/pipcheck.txt; } \
  && pip install --no-index --no-deps -q -r requirements.txt -r requirements-billing.txt
 
 # osrender (osrender/, Rust): renders a reframed clip in one pass on the GPU
@@ -56,13 +64,18 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
 # final stage installs, so both stages must stay on the same Debian release.
 FROM rust:1-slim-trixie@sha256:7eab7ce19273ce785e0ca7578bdf7bc1fcbae621775a8197379a04c9f6e03cd5 AS osrender
 ARG GPU=0
-COPY osrender /src/osrender
-RUN mkdir -p /out && if [ "$GPU" = "1" ]; then \
+# Install build deps BEFORE copying source so edits under osrender/ never re-run apt-get.
+RUN if [ "$GPU" = "1" ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         pkg-config clang libclang-dev libavcodec-dev libavformat-dev libavutil-dev \
-        libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev \
-      && rm -rf /var/lib/apt/lists/* \
-      && cd /src/osrender && cargo build --release --locked \
+        libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev libass-dev \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY osrender /src/osrender
+RUN --mount=type=cache,id=openshorts-cargo-reg,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=openshorts-osrender-target,target=/src/osrender/target,sharing=locked \
+    mkdir -p /out && if [ "$GPU" = "1" ]; then \
+      cd /src/osrender && cargo build --release --locked \
       && cp target/release/osrender /out/; \
     fi
 
@@ -94,17 +107,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Node.js 22 from NodeSource: Debian's nodejs package is Node 20, which no
 # longer gets security fixes. The bgutil token provider below runs on it.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+# One exact package, checked against its sum (to update: the new version and
+# the SHA256 of each architecture's Packages file in the same repository).
+ARG NODE_VERSION=22.24.0-1nodesource1
+ARG NODE_SHA256_AMD64=384f24b2dc3cf55adcfc940e4859589bf620e2f301bd41211d80a9ea2b3a3a2d
+ARG NODE_SHA256_ARM64=e04ee5cb025493fbf766af7d52429250b335831dcbb1de404e28897f05abe8ea
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) sum="$NODE_SHA256_AMD64" ;; \
+         arm64) sum="$NODE_SHA256_ARM64" ;; \
+         *) echo "no Node.js package pinned for $arch"; exit 1 ;; \
+       esac \
+    && curl -fsSL --retry 3 -o /tmp/nodejs.deb \
+         "https://deb.nodesource.com/node_22.x/pool/main/n/nodejs/nodejs_${NODE_VERSION}_${arch}.deb" \
+    && echo "$sum  /tmp/nodejs.deb" | sha256sum -c - \
+    && apt-get update && apt-get install -y --no-install-recommends /tmp/nodejs.deb \
+    && rm -rf /tmp/nodejs.deb /var/lib/apt/lists/*
 
 # Deno JS runtime — required by yt-dlp for some extractor challenges.
 COPY --from=denoland/deno:bin@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 /deno /usr/local/bin/deno
 
 # Helper token provider, baked in as a local Node script (no separate service).
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /opt/bgutil-provider \
-    && cd /opt/bgutil-provider/server \
-    && npm install --no-audit --no-fund \
+# By commit (2.0.2), and its dependencies from its own lock file. Its plugin in
+# requirements-ytdlp.lock is the same version: raise both together.
+ARG BGUTIL_COMMIT=26475e9d3665b972c4aeb83b4dbaafcf64b88438
+RUN git init -q /opt/bgutil-provider && cd /opt/bgutil-provider \
+    && git fetch -q --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider "$BGUTIL_COMMIT" \
+    && git checkout -q FETCH_HEAD \
+    && cd server \
+    && npm ci --no-audit --no-fund \
     && npx tsc \
     && npm cache clean --force
 ENV BGUTIL_SCRIPT_PATH=/opt/bgutil-provider/server/build/generate_once.js
@@ -123,10 +154,18 @@ ENV PYTHONUNBUFFERED=1
 ENV LD_LIBRARY_PATH=/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cu13/lib
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
-# Latest yt-dlp (nightly — it updates frequently) plus its helper plugin.
-RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]" bgutil-ytdlp-pot-provider
+# yt-dlp (a nightly: it updates frequently) plus its helper plugin, at exact
+# versions and sums, over the older ones of the lock above. In a layer of its
+# own because it moves on its own: raise it whenever YouTube ships a player the
+# installed build cannot read (the JS challenges fail and every format goes
+# missing).
+RUN --mount=type=bind,source=requirements-ytdlp.lock,target=/tmp/ytdlp.lock \
+    pip install --no-cache-dir --no-deps --require-hashes -r /tmp/ytdlp.lock
 
-# Copy application code
+# The app runs as this user; the code below stays root's, so the process that
+# serves it (and every program it starts) can read it and not rewrite it.
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+
 COPY . .
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
@@ -142,21 +181,24 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && cp fonts/openshorts-fontmap.conf /etc/fonts/conf.d/60-openshorts.conf \
     && fc-cache -f
 
-# Create a non-root user (Moved up)
-RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+# The bytecode the app would otherwise write next to its code on first import,
+# and the YOLO model (checked before anything loads it).
+RUN python -m compileall -q /app/*.py /app/cloud \
+    && curl -fsSL --retry 3 -o yolov8n.pt \
+         https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n.pt \
+    && echo "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36  yolov8n.pt" | sha256sum -c - \
+    && HOME=/app python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
-# Create directories including Ultralytics cache config. /app/.cache/huggingface
-# exists in-image (appuser-owned via the chown below) so a persistent volume
+# What the app writes: its data, and the caches libraries keep under its home
+# (/app). /app/.cache/huggingface exists in-image so a persistent volume
 # mounted there inherits writable ownership for the ASR model downloads.
-RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics
-# Fix permissions: /app for code/uploads, /tmp/Ultralytics for AI cache
-RUN chown -R appuser:appuser /app /tmp/Ultralytics
+RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /app/.nv \
+        /app/.config/Ultralytics /app/.config/matplotlib /tmp/Ultralytics \
+    && chown -R appuser:appuser /app/uploads /app/output /app/.cache /app/.nv \
+        /app/.config/Ultralytics /app/.config/matplotlib /tmp/Ultralytics
 
 # Switch to non-root user
 USER appuser
-
-# Pre-download YOLO model on build (now running as appuser)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
 # Expose FastAPI port
 EXPOSE 8000
@@ -179,7 +221,7 @@ EXPOSE 8000
 # for this: when the Coolify health check is enabled it replaces this
 # HEALTHCHECK with its own curl/wget command, and an image without either
 # reports unhealthy forever and every deploy rolls back (2026-08-25).
-HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=2 \
+HEALTHCHECK --interval=3s --timeout=3s --start-period=5s --retries=10 \
   CMD curl -sf http://127.0.0.1:8000/health/ready > /dev/null || exit 1
 
 # serve.py starts uvicorn with exactly those flags: one process by default,

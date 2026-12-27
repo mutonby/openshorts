@@ -9,12 +9,12 @@ faster-whisper==1.2.1
 py3langid==0.3.0
 google-genai==1.75.0
 python-dotenv==1.2.2
-mediapipe==0.10.14
+mediapipe==0.10.15
 boto3==1.43.4
 
 fastapi==0.136.1
 uvicorn==0.46.0
-python-multipart==0.0.27
+python-multipart==0.0.36
 httpx==0.28.1
 Pillow==13.0.0
 beautifulsoup4==4.14.3

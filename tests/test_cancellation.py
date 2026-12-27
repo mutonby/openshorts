@@ -177,7 +177,18 @@ class TestRetentionOffer:
     ])
     def test_no_offer_outside_a_live_monthly_plan(self, env, field, value):
         setattr(env.sub, field, value)
-        assert _offer() == {"eligible": False}
+        out = _offer()
+        assert out["eligible"] is False
+        assert "percent_off" not in out and "pause_eligible" not in out
+        assert "rollover_minutes" in out and "remaining_minutes" in out
+
+    def test_offer_includes_rollover_and_remaining_minutes(self, env, monkeypatch):
+        async def _bal(_uid):
+            return {"rollover_minutes": 45.0, "remaining": 195.0}
+        monkeypatch.setattr(cancellation.metering, "get_balance", _bal)
+        out = _offer()
+        assert out["rollover_minutes"] == 45.0
+        assert out["remaining_minutes"] == 195.0
 
     def test_no_second_offer_or_stacked_discount(self, env):
         env.offer_blocked = True

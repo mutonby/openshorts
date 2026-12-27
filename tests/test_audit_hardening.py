@@ -188,12 +188,35 @@ def test_child_env_drops_server_secrets(monkeypatch):
         assert env[name] == "keep"
 
 
+def test_every_secret_the_cloud_side_reads_is_kept_from_job_processes():
+    """The list is a denylist, so a new secret reaches every process that
+    parses user media until someone remembers it. cloud/ is the API's side
+    (billing, auth, storage, support): a secret-shaped setting read there is
+    either on the list or named here as one a job process needs."""
+    import re
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cloud")
+    job_needs = {"MANAGED_GEMINI_API_KEY"}        # dropped too; app.py passes the job its key
+    shape = re.compile(r"""["']([A-Z][A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY|ACCESS_KEY|_KEY)(?:_ID)?)["']""")
+    missing = set()
+    for name in sorted(os.listdir(root)):
+        if not name.endswith(".py"):
+            continue
+        with open(os.path.join(root, name), encoding="utf-8") as f:
+            for found in shape.findall(f.read()):
+                if found not in app_module.CHILD_ENV_DENYLIST and found not in job_needs:
+                    missing.add((name, found))
+    assert not missing, f"add to app.CHILD_ENV_DENYLIST: {sorted(missing)}"
+
+
 def test_pipeline_code_reads_none_of_the_dropped_secrets():
     """If main.py (or anything it imports) ever needs one of these, the
     denylist would silently break jobs: fail here instead."""
     import ast
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     local = {f[:-3] for f in os.listdir(root) if f.endswith(".py")}
+    # llm_route refreshes the balance in the API; a job reads the shared state
+    # (tests/test_llm_route.py, without a management key).
+    api_side = {("llm_route", "XAI_MANAGEMENT_KEY")}
     seen, stack = set(), ["main", "quality_probe"]
     while stack:
         mod = stack.pop()
@@ -202,7 +225,8 @@ def test_pipeline_code_reads_none_of_the_dropped_secrets():
         seen.add(mod)
         src = open(os.path.join(root, mod + ".py"), encoding="utf-8").read()
         for name in app_module.CHILD_ENV_DENYLIST:
-            assert f'"{name}"' not in src and f"'{name}'" not in src, (mod, name)
+            if (mod, name) not in api_side:
+                assert f'"{name}"' not in src and f"'{name}'" not in src, (mod, name)
         for node in ast.walk(ast.parse(src)):
             names = []
             if isinstance(node, ast.Import):

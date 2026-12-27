@@ -147,7 +147,7 @@ Videos generated with OpenShorts AI Shorts — no camera, no studio, no actors:
 
 | | | |
 |:---:|:---:|:---:|
-| [![Biohacking for Investors](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/cdceec1b/actor.png)](https://openshorts.app/video/cdceec1b) | [![Secret Weapon for Devs](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/d3a80b6b/actor.png)](https://openshorts.app/video/d3a80b6b) | [![El Secreto de los Agentes de IA](https://test-videos-upload-post.s3.eu-west-3.amazonaws.com/videos/8ab7de92/actor.png)](https://openshorts.app/video/8ab7de92) |
+| [![Biohacking for Investors](https://cdn.openshorts.app/gallery/videos/cdceec1b/actor.png)](https://openshorts.app/video/cdceec1b) | [![Secret Weapon for Devs](https://cdn.openshorts.app/gallery/videos/d3a80b6b/actor.png)](https://openshorts.app/video/d3a80b6b) | [![El Secreto de los Agentes de IA](https://cdn.openshorts.app/gallery/videos/8ab7de92/actor.png)](https://openshorts.app/video/8ab7de92) |
 | **Biohacking for Investors** · LOW COST | **Secret Weapon for Devs** · LOW COST | **El Secreto de los Agentes de IA** · PREMIUM |
 
 > Browse all videos at [openshorts.app/gallery](https://openshorts.app/gallery)
@@ -228,6 +228,19 @@ docker compose up --build
 
 ### 4. Open Dashboard
 Navigate to **`http://localhost:5175`**
+
+The ports are published on this machine only. Self-host has no login, so to
+reach it from another machine set `BIND_ADDRESS` in `.env` (for example
+`0.0.0.0`) and put your own access control in front (VPN, reverse proxy with
+auth). For the same reason the page of another web site cannot use the API at
+`localhost`; `SELF_HOST_ORIGINS` (comma-separated addresses) lets one in. That
+goes by what the browser says, and it says nothing to a plain `http://` address
+of your network: there, your own access control is what keeps others out.
+
+If the dashboard and the API have a domain each and the dashboard gets a CORS
+error or a 403, the proxy in front of the API is not passing the name it was
+asked for. Have it do so (nginx: `proxy_set_header Host $host;`) or set
+`SELF_HOST_ORIGINS` to the dashboard's address.
 
 1. Go to **Settings** and enter your API keys (Gemini, fal.ai, ElevenLabs, Upload-Post)
 2. **Clip Generator**: Upload a long-form video to generate viral shorts
@@ -360,7 +373,7 @@ claude mcp add --transport http openshorts http://localhost:8000/mcp
 claude mcp add openshorts -- python mcp_stdio.py
 ```
 
-Tools: `process_video` (URL or `upload_id`; `captions: false` when the source already has subtitles, `auto_hook: false` to skip the hook line, burned by default like the dashboard), `create_upload` (hand the agent a local file: PUT the bytes, then process), `get_job_status`, `list_clips`, `get_quota`, `add_subtitles`, `recut_clip`, `publish_clip`. A prompt like *"clip this podcast and schedule the best 3 to TikTok"* is now a one-liner in your agent of choice.
+Tools: `process_video` (URL or `upload_id`; `captions: false` when the source already has subtitles, `auto_hook: false` to skip the hook line, burned by default like the dashboard), `create_upload` (hand the agent a local file: PUT the bytes, then process), `get_job_status`, `list_clips`, `get_quota`, `add_subtitles`, `recut_clip`, `publish_clip`, and `send_feedback` (optional: the agent reports a tool that is missing, failing or confusing to the team; on a self-hosted instance it points to the GitHub issues instead). A prompt like *"clip this podcast and schedule the best 3 to TikTok"* is now a one-liner in your agent of choice.
 
 ### REST API + API keys
 
@@ -446,12 +459,13 @@ lives in [`examples/n8n/`](examples/n8n/).
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key |
 | `AWS_REGION` | AWS region (default: us-east-1) |
 | `AWS_S3_BUCKET` | Private bucket for clip backup |
-| `AWS_S3_PUBLIC_BUCKET` | Public bucket for gallery/avatars |
+| `AWS_S3_PUBLIC_BUCKET` | Public bucket for gallery/avatars. With the R2 media bucket configured (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_PUBLIC_BASE`) the galleries live there under `gallery/` instead |
 | `MAX_CONCURRENT_JOBS` | Concurrent processing limit (default: 5) |
 | `LLM_BASE_URL` | OpenAI-compatible server for the moment picker (Ollama, vLLM, LM Studio...). Set it and the Gemini key becomes optional |
 | `LLM_MODEL` | Model name on that server (default `llama3.1:8b`) |
 | `LLM_API_KEY` | Bearer token for that server, if it checks one |
 | `LLM_SCORE_BATCH` | Transcript windows per scoring call (default 3 local, 8 Gemini) |
+| `LLM_ROUTE_CLIPS` / `LLM_ROUTE_TITLES` / `LLM_ROUTE_TEXT` | `xai` tries xAI (`XAI_API_KEY`, `XAI_MODEL`) first for that stage's text calls, with Gemini answering anything it does not; default `gemini`. Spending guard: `XAI_BALANCE_FLOOR_USD` (+ `XAI_MANAGEMENT_KEY`, `XAI_TEAM_ID`), `XAI_MONTHLY_BUDGET_USD`, `XAI_DAILY_BUDGET_USD` |
 
 **Client-side (encrypted in localStorage):**
 | Key | Description |

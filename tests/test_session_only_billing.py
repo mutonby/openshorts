@@ -39,12 +39,37 @@ def test_a_session_passes_through(monkeypatch):
 def test_billing_endpoints_are_session_only():
     billing = pytest.importorskip("cloud.billing")
     cancellation = pytest.importorskip("cloud.cancellation")
-    for fn in (billing.end_trial, billing.create_portal, billing.list_invoices,
+    for fn in (billing.create_checkout, billing.end_trial, billing.create_portal, billing.list_invoices,
                cancellation.retention_offer, cancellation.accept_retention_offer,
                cancellation.resume_subscription, cancellation.cancel_subscription):
         src = inspect.getsource(fn)
         assert "get_session_user_required" in src, fn.__name__
         assert "get_current_user_required" not in src, fn.__name__
+
+
+def test_autopilot_settings_are_session_only():
+    """What Autopilot publishes, and whether it publishes on its own, is set
+    from the dashboard: an API key reads the settings but cannot change them."""
+    autopilot = pytest.importorskip("cloud.autopilot")
+    src = inspect.getsource(autopilot.put_autopilot)
+    assert "get_session_user_required" in src
+    assert "get_current_user_required" not in src
+
+
+@pytest.mark.parametrize("call", ["checkout", "autopilot"])
+def test_a_key_is_refused_before_anything_runs(call):
+    """End to end through the real dependency: a 403 with an osk_ key."""
+    billing = pytest.importorskip("cloud.billing")
+    autopilot = pytest.importorskip("cloud.autopilot")
+    headers = {"Authorization": "Bearer osk_" + "a" * 40}
+    with pytest.raises(HTTPException) as e:
+        if call == "checkout":
+            asyncio.run(billing.create_checkout(
+                billing.CheckoutRequest(price_id="price_x"), _request(headers)))
+        else:
+            asyncio.run(autopilot.put_autopilot(
+                autopilot.AutopilotUpdate(enabled=True, autopublish=True), _request(headers)))
+    assert e.value.status_code == 403
 
 
 def test_top_ups_are_credited_only_once_paid(monkeypatch):

@@ -70,7 +70,7 @@ function detectTimezone() {
     }
 }
 
-export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, uploadPostKey, uploadUserId, isManaged }) {
+export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, uploadPostKey, uploadUserId, isManaged, onOpenCalendar }) {
     const [time, setTime] = useState('12:00');
     const [timezone, setTimezone] = useState(detectTimezone);
     const [platforms, setPlatforms] = useState(defaultPlatformFlags);
@@ -200,6 +200,14 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, uploa
                             schedule {clips?.length || 0} clips
                         </>
                     )}
+                </button>
+            ) : isManaged ? (
+                // Managed posts live in the customer's own Upload-Post profile,
+                // under our account: app.upload-post.com asks for another login
+                // and shows an empty calendar, as if the week had been deleted.
+                <button onClick={onOpenCalendar} className="btn-primary flex-1">
+                    <ExternalLink size={16} />
+                    view calendar
                 </button>
             ) : (
                 <a

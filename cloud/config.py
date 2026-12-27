@@ -23,7 +23,7 @@ def is_enabled() -> bool:
 # AUTHORITATIVE quota source (not Stripe price metadata, which a dashboard edit
 # could change). Plan name is resolved from the Stripe price; minutes from here.
 PLAN_MINUTES = {
-    "starter": 100,
+    "starter": 150,
     "creator": 300,
     "pro": 750,
 }
@@ -127,7 +127,13 @@ PARTIAL_MIN_MINUTES = 5
 # Longer first videos, and every later one past the balance, are clipped to
 # the first N minutes automatically instead of hitting the wall.
 # 0 disables the grant.
-FIRST_VIDEO_MAX_MINUTES = 60
+FIRST_VIDEO_MAX_MINUTES = int(os.environ.get("FIRST_VIDEO_MAX_MINUTES", "30"))
+# Slow-lane countries get a tighter first-video cap to protect GPU capacity.
+SLOW_LANE_FIRST_VIDEO_MAX_MINUTES = int(os.environ.get("SLOW_LANE_FIRST_VIDEO_MAX_MINUTES", "15"))
+# Free accounts can download up to this many clips per job before upgrading.
+FREE_DOWNLOAD_LIMIT_PER_JOB = int(os.environ.get("FREE_DOWNLOAD_LIMIT_PER_JOB", "2"))
+# Monthly paid minute rollover cap (multiplier of monthly plan allowance, e.g. 2 = up to 1x rollover).
+ROLLOVER_MAX_MULTIPLIER = int(os.environ.get("ROLLOVER_MAX_MULTIPLIER", "2"))
 # ...and once per client IP in this many days, whatever the account: a pile of
 # Google accounts from one network gets one whole first video, and the rest
 # fall back to the first-N-minutes cut. The IP is kept only as an HMAC
@@ -273,9 +279,13 @@ MAX_PENDING_UPLOADS_PER_USER = _env_int("MAX_PENDING_UPLOADS_PER_USER", 5)
 # registers once per connection; this only stops one stuck in a loop.
 OAUTH_REGISTRATIONS_PER_HOUR = _env_int("OAUTH_REGISTRATIONS_PER_HOUR", 60)
 
-# SaaSShorts analysis: scripts per request and manual description length.
+# SaaSShorts analysis: scripts per request, manual description length, and
+# the length of the short choices that go into the prompt (style, language,
+# actor gender: a word or two each).
 SAAS_MAX_SCRIPTS = _env_int("SAAS_MAX_SCRIPTS", 10)
 SAAS_DESCRIPTION_MAX_CHARS = _env_int("SAAS_DESCRIPTION_MAX_CHARS", 10000)
+SAAS_URL_MAX_CHARS = 4096
+SAAS_CHOICE_MAX_CHARS = 100
 
 
 class Settings:
@@ -289,6 +299,15 @@ class Settings:
     @property
     def jwt_secret(self) -> str:
         return os.environ.get("JWT_SECRET", "")
+
+    @property
+    def r2_private_secret(self) -> str:
+        """Names the per-job folder of the files a free account must not be
+        able to fetch from the public bucket (cloud/storage.private_segment).
+        Defaults to JWT_SECRET; set R2_PRIVATE_SECRET to the old value before
+        rotating that one, or the files already stored are looked for under a
+        new name."""
+        return os.environ.get("R2_PRIVATE_SECRET", "") or self.jwt_secret
 
     @property
     def frontend_url(self) -> str:

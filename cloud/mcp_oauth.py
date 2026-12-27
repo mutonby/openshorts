@@ -32,14 +32,17 @@ side, the same as revoking the key in the account page.
 """
 import base64
 import hashlib
+import html
 import json
+import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -63,10 +66,40 @@ def _now():
 # --------------------------------------------------------------------------- #
 def base_url(request: Request) -> str:
     """The origin the client is talking to, so the metadata names the host the
-    client actually used (mcp.openshorts.app or api.openshorts.app both route
-    here). uvicorn runs with --proxy-headers, so the scheme is the public one."""
+    client actually used: the API answers under more than one name (an MCP
+    alias next to the API's own), and an MCP client refuses metadata whose
+    ``resource`` is not the URL it connected to (RFC 9728 3.3).
+
+    The Host header is the client's to write, though, and these URLs tell a
+    client where to send the user and their tokens. With PUBLIC_API_URL set,
+    a request's own origin is used only when it is that origin or a sibling
+    name of it (same scheme and port, same parent domain); anything else gets
+    PUBLIC_API_URL. Unset (self-host), the request's origin as before."""
     u = request.base_url
-    return f"{u.scheme}://{u.netloc}"
+    own = f"{u.scheme}://{u.netloc}"
+    public = os.environ.get("PUBLIC_API_URL", "").strip().rstrip("/")
+    if not public:
+        return own
+    try:
+        p = urlsplit(public)
+        host = (u.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return public
+    if not p.scheme or not p.hostname:
+        return own
+    origin = f"{p.scheme}://{p.netloc}"
+    if u.scheme != p.scheme or u.port != p.port or not host:
+        return origin
+    public_host = p.hostname.lower()
+    parent = public_host.split(".", 1)[1] if public_host.count(".") >= 2 else None
+    if host == public_host or (parent and host.endswith("." + parent)
+                               and _HOSTNAME_RE.match(host)):
+        # Rebuilt from its parts: the netloc may carry userinfo.
+        return f"{p.scheme}://{host}" + (f":{p.port}" if p.port else "")
+    return origin
+
+
+_HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
 def resource_metadata(base: str) -> dict:
@@ -100,19 +133,21 @@ def server_metadata(base: str) -> dict:
 
 def valid_redirect_uri(uri: str) -> bool:
     """https anywhere, or plain http only on the loopback (CLI clients open a
-    local listener to catch the redirect). No fragments, no wildcards."""
+    local listener to catch the redirect). No fragments, no wildcards, and
+    only an address every URL parser reads the same way: plain printable
+    ASCII, no backslash, no user:password@, an ordinary host name."""
+    if not uri.isascii() or not uri.isprintable() or " " in uri or "\\" in uri:
+        return False
     try:
         p = urlsplit(uri)
     except ValueError:
         return False
-    if p.fragment or not p.netloc:
+    if p.fragment or not p.netloc or "@" in p.netloc:
         return False
     host = (p.hostname or "").lower()
-    if p.scheme == "https":
-        return True
-    if p.scheme == "http":
-        return host in ("localhost", "127.0.0.1", "::1")
-    return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return p.scheme in ("https", "http")
+    return p.scheme == "https" and bool(_HOSTNAME_RE.match(host))
 
 
 def pkce_matches(code_verifier: str, code_challenge: str) -> bool:
@@ -150,18 +185,20 @@ def _oauth_error(status: int, error: str, description: str):
 # --------------------------------------------------------------------------- #
 # Discovery
 # --------------------------------------------------------------------------- #
+# Built per request from the host the client used: never kept by a cache, so
+# one client's answer is never served to another.
+_DISCOVERY_HEADERS = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+
 @router.get("/.well-known/oauth-protected-resource")
 @router.get("/.well-known/oauth-protected-resource/mcp")
 async def protected_resource(request: Request):
-    return JSONResponse(resource_metadata(base_url(request)),
-                        headers={"Access-Control-Allow-Origin": "*"})
+    return JSONResponse(resource_metadata(base_url(request)), headers=_DISCOVERY_HEADERS)
 
 
 @router.get("/.well-known/oauth-authorization-server")
 @router.get("/.well-known/oauth-authorization-server/mcp")
 async def authorization_server(request: Request):
-    return JSONResponse(server_metadata(base_url(request)),
-                        headers={"Access-Control-Allow-Origin": "*"})
+    return JSONResponse(server_metadata(base_url(request)), headers=_DISCOVERY_HEADERS)
 
 
 @router.get("/.well-known/openai-apps-challenge", include_in_schema=False)
@@ -257,7 +294,8 @@ async def _load_client(client_id: str) -> Optional[OAuthClient]:
 
 def _client_allows(client: OAuthClient, redirect_uri: str) -> bool:
     try:
-        return redirect_uri in json.loads(client.redirect_uris)
+        return (valid_redirect_uri(redirect_uri)
+                and redirect_uri in json.loads(client.redirect_uris))
     except ValueError:
         return False
 
@@ -288,14 +326,28 @@ async def _validate_authorize(params: dict):
     return client, None
 
 
+def _authorize_error_page(error: str, description: str):
+    """A malformed authorization request, shown to the user instead of sent
+    back to the client. Registration is open, so a registered redirect_uri
+    proves nothing about who owns it: redirecting there before the user has
+    seen the consent screen would make this endpoint an open redirector
+    (RFC 9700 4.11.2). Real clients always send a valid request."""
+    body = (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<title>Authorization error</title></head><body>"
+        "<h1>This connection request is not valid</h1>"
+        f"<p>{html.escape(description)}</p>"
+        f"<p><code>{html.escape(error)}</code></p>"
+        "<p>Start the connection again from your app.</p></body></html>")
+    return HTMLResponse(body, status_code=400, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/oauth/authorize")
 async def authorize(request: Request):
     params = {k: request.query_params.get(k) for k in AUTHORIZE_PARAMS if request.query_params.get(k)}
     client, err = await _validate_authorize(params)
     if err:
-        return RedirectResponse(add_query(params["redirect_uri"], error=err[0],
-                                          error_description=err[1], state=params.get("state")),
-                                status_code=302)
+        return _authorize_error_page(*err)
     return RedirectResponse(consent_url(settings.frontend_url, params), status_code=302)
 
 
@@ -429,7 +481,12 @@ async def _refresh(form: dict):
     """Persistent linking: a new access token, the same refresh token. The
     access token is the key's secret, stored only hashed, so refreshing swaps
     it in place: the old access token stops working, the key keeps its row,
-    name and history, and revoking it still disconnects the client."""
+    name and history, and revoking it still disconnects the client.
+
+    The refresh token is not rotated and ``client_id`` is checked only when
+    sent: Gemini's persistent linking keeps one refresh token for the life of
+    the link, and a client that refreshes without its id would lose the
+    connection. The refresh token is a 256-bit secret bound to its client."""
     refresh = str(form.get("refresh_token") or "")
     client_id = str(form.get("client_id") or "")
     async with database.session() as session:
@@ -446,7 +503,14 @@ async def _refresh(form: dict):
         key.key_hash, key.prefix = key_hash, prefix
         rt.last_used_at = _now()
         granted = scopes.effective(key.scope, key.name) or scopes.MCP_SCOPE
+        owner = getattr(key, "user_id", None)
         await session.commit()
+    # The old secret no longer names the key, but the owner check of a GET
+    # remembers it (cloud/owner_cache.py): forget it, as a revoke does, so the
+    # old access token stops at once everywhere and not at the end of the TTL.
+    if owner is not None:
+        from . import owner_cache
+        owner_cache.forget_user(owner)
     return _token_response(raw, refresh, granted)
 
 

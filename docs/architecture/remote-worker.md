@@ -13,7 +13,9 @@ unless the API has `REMOTE_WORKER_TOKEN` and `REMOTE_WORKER_SLOTS` > 0.
 2. The API fetches the source itself, `main.py <the job's command>
    --prepare-only`: download and the cut to the paid minutes, then
    `SOURCE_READY <path>`. The worker has no proxy and no cookie, and a
-   datacenter address that never downloaded before is bot-checked at once.
+   datacenter address that never downloaded before is bot-checked at once
+   (unless its operator gave it accounts: "A worker that fetches the link
+   itself" below).
 3. The worker polls `GET /internal/worker/jobs/{id}` until `ready`, fetches the
    source (`.../source`), and runs `main.py -i <source> -o output/<id>` with
    the job's options, at the same relative paths the API host uses.
@@ -30,6 +32,73 @@ Everything the worker sends lands as files in the job directory
 `.remote.done`), never in the memory of the instance that answered. During a
 deploy handover either container can answer the worker while the one that
 dispatched the job keeps following it.
+
+## A worker with a GPU of its own
+
+The same `worker.py` runs from the GPU image (`--build-arg GPU=1`) on a host
+with a card, with the container given the GPU: it then transcribes, finds the
+scenes and encodes on that card, like the API host does. Set
+`WORKER_SOURCE_ONLY=1` on it. Its claim says so (`source_only`, kept in the
+claim file), and the API host's `--prepare-only` run for that job downloads
+and cuts the source and nothing more: no transcription and no scene pass
+(`remote_worker.source_only_env`). Preparing them there made such a worker
+wait for a host that is busy by definition (a job only goes out while another
+waits for a slot), while its own card sat idle. A transcript the download
+cache already holds for the source still travels: it costs the API host
+nothing. The worker is no more trusted for it: it still holds no download
+credential and gets the source from the API host.
+
+## A worker that fetches the link itself
+
+With every source downloaded on the API host, that host's cores, its link and
+its video-site accounts carry every job, and a worker waits for the file
+longer than it takes to render it. A worker whose operator gave it accounts
+of its own (`YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_2`.. in the worker's
+environment, used through `yt_account` exactly as on the API host, from the
+worker's own address) sets `WORKER_DOWNLOADS=1`:
+
+- Its claim says so (`downloads`, kept in the claim file). For a link of a
+  site on the closed list (`remote_worker.safe_link`, checked again by the
+  worker) the API host runs no `--prepare-only`: the claim goes straight to
+  `ready` with the link (`set_ready_link`, `app._worker_link`). A whole copy
+  already in the API host's download cache is still sent the usual way: it
+  costs nobody's account a request. A cut is never served from that cache,
+  so the worker fetches it.
+- The worker runs `main.py -u <link> -o output/<id> --keep-original`. Where
+  the user's stretch starts (`SOURCE_START_SECONDS`) travels only in this
+  mode: a worker that is sent the source gets it already cut.
+- No credential crosses: the accounts are the operator's, set on that
+  machine, and a name like `YOUTUBE_COOKIES` in a job's options is dropped
+  like any other name off the list.
+- The source it fetched goes back with the clips (an ordinary `.mp4` of the
+  job directory, within the per-file limit), because the editor on the API
+  host works from it. One over the limit is not sent: the job completes and
+  its editor has no source.
+- A link the worker cannot fetch (its accounts are limited, the video needs
+  another route) ends as `done` with `no_source`: the job runs again on the
+  API host with its own routes, and the breaker is not told. The worker
+  knows the source arrived by main.py's own `PROXY_ROUTE=` line.
+- It fetches at most `WORKER_DOWNLOAD_SLOTS` (2) links at the same moment.
+  A fetch per slot from one address, on a few accounts, had the media
+  refused for a large share of them, and each refused link is a job that
+  reaches the API host minutes late. A claim made while that many of its
+  jobs are still fetching does not say `downloads`, so that job is sent its
+  source the usual way: the offer is made per claim (`worker.claim_body`),
+  and the number can grow while the hand-backs stay rare. A job that
+  offered and is not ready within seconds was not given as a link (the API
+  host had a copy): it stops counting as a fetch while it waits.
+- It stops offering for `WORKER_DOWNLOAD_PAUSE_SECONDS` (900) once
+  `WORKER_DOWNLOAD_STRIKES` (4) of its last eight fetches could not get the
+  source, and while every account of its own rests (`yt_account.all_resting`,
+  the worker's own state files). Meanwhile it works as a worker that never
+  downloads.
+- A job whose video is already in its directory on the API host (a job
+  resumed after a deploy) is not given as a link: the worker never replaces a
+  file that was there before it, so its own copy could not come back.
+
+One account lives on one host: its pacing and its rest are files of that
+host, so an account configured on the worker is not also configured on the
+API host.
 
 ## Which jobs go
 
@@ -83,8 +152,12 @@ the API host.
   before it (the source). The dotfiles of a job directory are what the API
   trusts (owner, manifest, the free-plan mark, encode recipes), so they are
   written on the API host only: the API sets `.marked` for a free job before
-  the worker is given it, and remote jobs run with `HOOK_LAZY=0` so no recipe
-  is needed.
+  the worker is given it. A worker that says it sends hook recipes
+  (`hook_recipes` in its claim) runs with `HOOK_LAZY=1` like this host and
+  sends each recipe under its plain name (`hookrecipe_<hooked>.json` + `.png`,
+  `worker.Uploader.publish_recipes`); the API reads the JSON as numbers and a
+  plain clip name, checks the image is a PNG and writes the dotfiles itself
+  (`remote_worker.adopt_recipe`). An older worker runs with `HOOK_LAZY=0`.
 - One upload request per job at a time (`upload_lock`, a file lock both
   containers of a deploy share). Files land atomically, and the claim and the
   budget are checked again at that moment on what is on disk:
@@ -132,7 +205,11 @@ it may hold at once), `REMOTE_LEASE_SECONDS`, `REMOTE_MAX_SECONDS`,
 `REMOTE_MAX_FILE_MB`, `REMOTE_MAX_JOB_MB`, `REMOTE_BREAKER_FAILURES`,
 `REMOTE_BREAKER_SECONDS`, `REMOTE_QUIET_MINUTES` (minutes of the hour, UTC,
 like `55-5`, with no new claim: when the worker's host shares its link with
-something that peaks at fixed times), `REMOTE_SOURCE_MBPS` (cap for all source
+something that peaks at fixed times), `REMOTE_QUIET_WORKERS` (the worker names
+those minutes are for, comma separated; unset: every worker), `REMOTE_STANDBY_WORKERS`
+(worker names kept in reserve: one of them is handed a job only while a job it
+could take has waited `REMOTE_STANDBY_AFTER_SECONDS`, 1800, so a worker on a
+shared host idles until the queue backs up), `REMOTE_SOURCE_MBPS` (cap for all source
 transfers together, 0 for none), `PREPARE_TRANSCRIPT` (`1`, `cache` or unset:
 whether the source's transcript is prepared for the worker), `PREPARE_SCENES`
 (`1` or unset: whether the source's scene probabilities are), `SCENE_HOST_SLOTS` (2),
@@ -146,7 +223,9 @@ tripped the breaker, leaving the worker idle exactly when the API host was
 short of CPU.
 
 Worker: `WORKER_API_URL` (https), `WORKER_TOKEN`, `WORKER_SLOTS`,
-`GEMINI_API_KEY`, plus the pipeline defaults the API host sets for itself
+`GEMINI_API_KEY`, `WORKER_SOURCE_ONLY` (`1` on a worker with a GPU: the source
+alone, see above), `WORKER_DOWNLOADS` (`1` with `YOUTUBE_COOKIES`.. of its
+own: it fetches links itself, `WORKER_DOWNLOAD_SLOTS` at a time), plus the pipeline defaults the API host sets for itself
 (`AUTO_LAYOUT`, `TRANSCRIBE_BACKEND`, `FFMPEG_THREADS`, `CLIP_WORKERS`...): only
 per-job options travel with a job.
 
@@ -204,3 +283,28 @@ What limits a CPU worker is rarely its slots:
 - **Encoder effort.** Most of a CPU job is libx264. `X264_PRESET` (for example
   `veryfast`) replaces every tier's preset at the same CRF: less CPU per clip
   for a somewhat larger file. Leave it unset on a GPU host.
+
+## Light-source jobs
+
+A free job with `LIGHT_SOURCE=1` (docs/architecture/proxy-routing.md) sent to
+a worker that does not fetch links itself and that said `light_windows` in
+its claim (`remote_worker.light_windows`). A worker image older than this says
+nothing, would drop the unknown option and render the light copy as the
+source, so its light jobs are prepared with the whole source; so are every
+worker's while the API host has `REMOTE_LIGHT_SOURCE=0`:
+
+- The API host's `--prepare-only` downloads the light copy and keeps how its
+  windows are fetched in `.light-handle.json` (the extraction and a route
+  key, never a proxy URL; never sent anywhere). The worker is sent the light
+  copy, a tenth of the whole source's size, and the job option `LIGHT_SOURCE`.
+- main.py on the worker transcribes and picks the clips from it, then prints
+  `LIGHT_WINDOWS_WANTED <spans>`. worker.py posts the spans (numbers only,
+  `light_source.valid_spans`) to `/internal/worker/jobs/{id}/windows`; the API
+  host runs `main.py --fetch-windows` once with its own routes, and serves
+  the plan and each window file named in it (`.../windows/{name}`). worker.py
+  writes the plan last; main.py cuts the clips from the windows.
+- Windows that cannot be had (`.light-failed`) make main.py exit 75 after
+  `LIGHT_WINDOWS_UNAVAILABLE`, and the worker hands the job back as
+  `no_source`: the API host runs it with its own routes.
+- A prepare that could not keep a handle (no extraction at hand) sends the
+  whole source as before, without the option.

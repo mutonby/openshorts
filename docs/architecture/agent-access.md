@@ -3,7 +3,10 @@
 ## Main endpoints
 
 - `POST /api/process`: submit a video for processing. Optional `source_start` /
-  `source_end` (seconds) clip and bill only that stretch.
+  `source_end` (seconds) clip and bill only that stretch. In the cloud a
+  caller that submits in a loop gets a 429 with `Retry-After`
+  (`SUBMITS_PER_CREDENTIAL` per credential and `SUBMITS_PER_ADDRESS` per
+  address in `SUBMIT_WINDOW_SECONDS`), counted before anything else runs.
 - `GET /api/status/{job_id}`: poll job status and logs.
 - `POST /api/edit`: apply AI video effects.
 - `POST /api/subtitle`: generate and apply subtitles (auto-transcribes dubbed videos).
@@ -32,18 +35,44 @@
 `cloud/auth.get_current_user_optional` accepts them (`Bearer osk_...` or
 `X-API-Key`) and resolves the owner, so metering, entitlement, plan priority and
 job ownership apply to agents with zero endpoint changes. Key management, OAuth
-consent, account erasure and billing (cancel, resume, retention offer, end
-trial, Stripe portal, invoices) refuse API-key auth
-(`cloud/auth.get_session_user_required`): a leaked key cannot mint
-replacements nor touch money.
+consent, account erasure, billing (checkout, cancel, resume, retention offer,
+end trial, Stripe portal, invoices) and changing the Autopilot settings refuse
+API-key auth (`cloud/auth.get_session_user_required`): a leaked key cannot mint
+replacements, touch money nor switch on publishing to the user's socials.
 
 ## MCP server (`mcp_server.py`, always mounted)
 
-Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 8
+Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 9
 tools. Each tool calls back into this same app in-process
 (`httpx.ASGITransport`) forwarding the caller's auth headers, so it can never
 drift from the REST behaviour. Cloud mode 401s without a resolvable user;
 self-host stays BYOK-open.
+
+## Agent feedback (`cloud/agent_feedback.py`, MCP `send_feedback`)
+
+The agent reports a tool that is missing, keeps failing, is confusing or could
+be better: `kind` (missing / broken / confusing / idea), `message` (20-2000
+chars), optional `impact` (blocked / worked_around / friction) and `tool_name`.
+The tool posts to `POST /api/agent-feedback` (any signed-in caller; in
+`scopes._MCP_ROUTES`, so OAuth tokens reach it). Self-host has no such route:
+the tool answers `sent: false` and points to the GitHub issues, not an error.
+
+- Stored in `agent_feedback` after `scrub`: credentials (ours and other
+  providers'), `password: ...` style values, long opaque runs, emails and the
+  query or fragment of every link (signatures, the id of the user's video)
+  become placeholders. The instruction to leave user content out is not
+  relied on.
+- The row references no user (plan and auth kind only), so it is not in
+  `account.USER_OWNED_TABLES`; the analytics event names no user either.
+- 20 reports per account per hour, in memory (engine process); filler is a 422.
+- The admin alert is held for the daily digest and carries kind, impact and a
+  tool-shaped name; never the text. Read the reports inside the API container
+  with `python -m cloud.agent_feedback [N]`.
+- The text is untrusted (written by someone else's model): data, never
+  instructions, for a person or an agent triaging it.
+- The MCP suggests reporting only on unexpected failures (a 5xx from the API,
+  a tool that raised), worded as an option (`FEEDBACK_NUDGE`); a 4xx is the
+  caller's to fix. A failed `send_feedback` never suggests retrying.
 
 ## stdio transport (`mcp_stdio.py`)
 
@@ -75,8 +104,16 @@ want one (Gemini connected apps require "persistent linking"): `grant_type=
 refresh_token` swaps the key's secret in place and returns the same refresh
 token, and a revoked key refuses it. `POST /oauth/revoke` (RFC 7009, always 200)
 revokes the OAuth key behind an access or refresh token; hand-made keys are
-never revocable there. The `/mcp` 401 carries
+never revocable there. A refresh forgets the owner check's memory of the old
+secret (`owner_cache.forget_user`). The `/mcp` 401 carries
 `WWW-Authenticate: Bearer resource_metadata=...` so clients find the flow.
+Those URLs and the metadata name the host the client used only when it is
+`PUBLIC_API_URL`'s or a sibling name of it (same scheme, port and parent
+domain: the MCP alias); any other Host header gets `PUBLIC_API_URL`, and none
+of them is cacheable. A malformed `GET /oauth/authorize` (wrong
+`response_type`, no PKCE) renders an error page instead of redirecting:
+registration is open, so a registered `redirect_uri` proves nothing before the
+user has seen the consent screen.
 The key carries the granted scope (`api_keys.scope`, `cloud/scopes.py`). The only
 scope is `openshorts`, the default every client asks for (unknown scopes are
 dropped, not refused); it reaches `/mcp`, the endpoints the MCP tools call
@@ -96,6 +133,10 @@ stuck in a loop. Agent upload slots (`POST /api/uploads`) are capped at
 `POST /api/process` takes `webhook_url` + optional `webhook_secret`
 (HMAC-SHA256, `X-OpenShorts-Signature`). Validated with
 `security_utils.assert_public_url` at submit AND at delivery (DNS rebinding).
+The delivery itself (`app._post_webhook`) runs inside `ssrf_guard.guarded()`,
+which checks the address the socket connects to: the check before it and the
+connection are two DNS lookups. No redirect is followed, no proxy from the
+environment is used, and the log keeps the URL without its query string.
 Fired once per job from `run_job_wrapper` after the R2 archive so the payload can
 carry durable download links; survives redeploys via the resume manifest.
 `PUBLIC_API_URL` sets the absolute-URL base when behind a proxy.

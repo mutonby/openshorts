@@ -9,6 +9,7 @@ FFMPEG_ENCODER env values:
 Only the codec/quality args live here; surrounding args (-movflags, -pix_fmt,
 audio codecs, filters) stay at each call site.
 """
+import contextlib
 import os
 import subprocess
 from fractions import Fraction
@@ -31,24 +32,26 @@ _X264_ARGS = {
     INTERMEDIATE: ["-c:v", "libx264", "-preset", "fast", "-crf", "18"],
 }
 
-# NVENC -cq is not 1:1 with x264 CRF: benchmarked on the prod GPU (RTX 4000
-# Ada), cq ≈ crf + 7 lands in the same file-size ballpark, with vbr + AQ for
-# quality. Presets p1-p7: p5 ≈ "medium", p4 ≈ "fast". QUALITY ran p5 until
-# oct-2026, then p4, then p3: same hq tune and AQs, ~25% less engine time per
-# frame for files ~13% larger at an SSIM to the source within 0.001 of p4. On
-# a shared card the engine time matters more than the small gain.
+# NVENC -cq is not 1:1 with x264 CRF: cq ≈ crf + 6..7 lands in the same
+# file-size ballpark. Presets p1-p7: QUALITY ran p5, then p4, then p3 with
+# tune=hq + spatial/temporal AQ. Dropping tune=hq, AQ (whose CUDA lookahead
+# kernels contend with rendering kernels and stall NVENC), and implicit
+# quarter-res multipass in favor of p1 + multipass=disabled + cq=24 yields
+# ~1.7-1.9x higher multi-stream NVENC throughput with equal or higher SSIM
+# across 24/30/60fps sources and virtually identical file sizes.
 # -pix_fmt yuv420p is REQUIRED: with RGB input (the bgr24 rawvideo pipe from
 # OpenCV) nvenc otherwise emits H.264 in gbrp/GBR colorspace, which ffmpeg
 # reads fine but web players render as a magenta/green mess.
 _NVENC_ARGS = {
-    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-              "-rc", "vbr", "-cq", "25", "-b:v", "0",
-              "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p"],
-    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-                   "-rc", "vbr", "-cq", "25", "-b:v", "0", "-spatial-aq", "1",
+    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p1", "-multipass", "disabled",
+              "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"],
+    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p1",
+                   "-multipass", "disabled",
+                   "-rc", "vbr", "-cq", "24", "-b:v", "0",
                    "-pix_fmt", "yuv420p"],
-    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p3",
-               "-rc", "vbr", "-cq", "29", "-b:v", "0", "-spatial-aq", "1",
+    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p1",
+               "-multipass", "disabled",
+               "-rc", "vbr", "-cq", "28", "-b:v", "0",
                "-pix_fmt", "yuv420p"],
 }
 
@@ -312,6 +315,28 @@ def _intermediate_nvenc_args():
             "-b:v", "0", "-pix_fmt", "yuv420p"]
 
 
+def cut_gop():
+    """Keyframe spacing of the cut, in frames (``CUT_GOP``, 0 = the encoder's).
+
+    The layout checks read a few frames per scene from the cut by seeking, and
+    a seek decodes again from the keyframe before the frame asked. At the
+    encoders' default of 250 frames a 60 s 1080p cut's ~100 samples cost 155
+    CPU-s; one keyframe a second brings that to 55, for a file under 1% larger
+    on NVENC (benched 23-nov-2026). The cut is never delivered, so the spacing
+    of the clips that are stays the encoder's.
+    """
+    try:
+        n = int(os.environ.get("CUT_GOP", "30").strip() or 0)
+    except ValueError:
+        n = 30
+    return max(0, n)
+
+
+def cut_gop_args():
+    n = cut_gop()
+    return ["-g", str(n)] if n else []
+
+
 def finished_before_crash(result, outputs):
     """True when ffmpeg died on a signal AFTER finishing every output.
 
@@ -365,8 +390,17 @@ def escape_filter_value(value):
     The only reliable answer is to keep apostrophes OUT of any path that is
     interpolated into a filter. Callers generate their own filenames, so they
     control this: use a neutral name, never one derived from a video title.
+
+    So an apostrophe is refused here, not escaped. Inside quotes ``\'`` does
+    not escape anything: the quote ends there, and what follows is read as
+    more filter options. A file named after an upload could add options of
+    its own that way (a second ``filename=``, a ``drawtext`` reading a file
+    of this host), with the ``:`` and ``/`` this very function hands back.
     """
-    return value.replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+    value = str(value)
+    if "'" in value:
+        raise ValueError("a path with an apostrophe cannot go into a filter graph")
+    return value.replace('\\', '/').replace(':', '\\:')
 
 
 # An mp4 that ffmpeg abandoned before writing the moov atom is a few dozen
@@ -470,6 +504,28 @@ def cut_rate_filter(input_video):
     return ["-vf", f"fps={target.numerator}/{target.denominator}"]
 
 
+def extract_audio_clip(input_video, audio_out_path, start, end):
+    """Extract and loudness-normalise only the audio of [start, end] into an
+    AAC file (.m4a). Zero video decode, runs in ~0.1-0.4s in parallel with GPU
+    video analysis so fused osrender can mux audio directly without cut_clip.
+    Returns audio_out_path if the clip has an audio track, else None."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", str(start), "-to", str(end),
+        "-i", input_video,
+        "-vn", *audio_encode_args(),
+        audio_out_path,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         text=True, errors="replace", timeout=300)
+    if res.returncode == 0 and os.path.isfile(audio_out_path) and os.path.getsize(audio_out_path) >= 256:
+        return audio_out_path
+    with contextlib.suppress(OSError):
+        if os.path.exists(audio_out_path):
+            os.remove(audio_out_path)
+    return None
+
+
 def cut_clip(input_video, clip_temp_path, start, end, clip_number):
     """Cut [start, end] out of the source into ``clip_temp_path``.
 
@@ -497,6 +553,7 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
         '-i', input_video,
         *rate,
         *encode_args,
+        *cut_gop_args(),
         *audio_encode_args(),
         clip_temp_path
     ]
@@ -510,7 +567,8 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
             del gpu_args[i:i + 2]
         gpu_command = ['ffmpeg', '-y', '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
                        '-ss', str(start), '-to', str(end), '-i', input_video,
-                       *rate, *gpu_args, *audio_encode_args(), clip_temp_path]
+                       *rate, *gpu_args, *cut_gop_args(), *audio_encode_args(),
+                       clip_temp_path]
 
     def _run_one(cmd):
         result = subprocess.run(cmd, stdout=subprocess.DEVNULL,

@@ -50,3 +50,47 @@ def test_non_ascii_email_is_refused_not_a_500(monkeypatch):
     r = c.post("/api/auth/review-login", json={"email": "josé@example.com", "password": "correct-horse"})
     assert r.status_code == 401
     assert c.post("/api/auth/login-method", json={"email": "review@example.com"}).json() == {"password": True}
+
+
+def test_wrong_passwords_run_out(monkeypatch):
+    monkeypatch.setenv("REVIEW_LOGIN_EMAIL", "review@example.com")
+    monkeypatch.setenv("REVIEW_LOGIN_PASSWORD", "correct-horse")
+    monkeypatch.setattr(auth, "_review_failures", [])
+    c = _client()
+    body = {"email": "review@example.com", "password": "guess"}
+    for _ in range(auth.REVIEW_LOGIN_MAX_PER_ADDRESS):
+        assert c.post("/api/auth/review-login", json=body).status_code == 401
+    assert c.post("/api/auth/review-login", json=body).status_code == 429
+    # The right password is refused too while the address is blocked: a count
+    # that let it through would stop nobody.
+    assert c.post("/api/auth/review-login",
+                  json={"email": "review@example.com", "password": "correct-horse"}).status_code == 429
+
+
+def test_the_block_is_per_address_with_a_ceiling_for_all(monkeypatch):
+    monkeypatch.setenv("REVIEW_LOGIN_EMAIL", "review@example.com")
+    monkeypatch.setenv("REVIEW_LOGIN_PASSWORD", "correct-horse")
+    monkeypatch.setattr(auth, "_review_failures", [])
+    for _ in range(auth.REVIEW_LOGIN_MAX_PER_ADDRESS):
+        auth._review_login_failed("203.0.113.5", now=1000.0)
+    assert auth._review_login_blocked("203.0.113.5", now=1001.0)
+    assert not auth._review_login_blocked("198.51.100.7", now=1001.0)
+    # It lifts when the window has passed.
+    assert not auth._review_login_blocked("203.0.113.5",
+                                          now=1001.0 + auth.REVIEW_LOGIN_WINDOW_SECONDS)
+    # Many addresses, one guess each: the ceiling for all of them.
+    monkeypatch.setattr(auth, "_review_failures", [])
+    for i in range(auth.REVIEW_LOGIN_MAX_TOTAL):
+        auth._review_login_failed(f"203.0.113.{i}", now=2000.0)
+    assert auth._review_login_blocked("192.0.2.1", now=2001.0)
+
+
+def test_nothing_is_counted_while_the_login_is_off(monkeypatch):
+    monkeypatch.delenv("REVIEW_LOGIN_EMAIL", raising=False)
+    monkeypatch.delenv("REVIEW_LOGIN_PASSWORD", raising=False)
+    monkeypatch.setattr(auth, "_review_failures", [])
+    c = _client()
+    for _ in range(20):
+        assert c.post("/api/auth/review-login",
+                      json={"email": "a@b.com", "password": "x"}).status_code == 401
+    assert auth._review_failures == []
