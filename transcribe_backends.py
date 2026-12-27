@@ -292,14 +292,17 @@ def _hf_offline():
     no effect. Patching both avoids per-file ETag round-trips on cached models
     without changing any model constructor signature.
     """
-    prev_env = os.environ.get("HF_HUB_OFFLINE")
-    os.environ["HF_HUB_OFFLINE"] = "1"
+    # Before the variable is set: a first import under it would read "offline"
+    # as the caller's own setting and restore that, and the retry that
+    # downloads a missing model would stay offline.
     hfc = sys.modules.get("huggingface_hub.constants")
     if hfc is None:
         try:
             import huggingface_hub.constants as hfc
         except Exception:
             hfc = None
+    prev_env = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
     prev_const = getattr(hfc, "HF_HUB_OFFLINE", None) if hfc is not None else None
     if hfc is not None:
         hfc.HF_HUB_OFFLINE = True
