@@ -5,19 +5,21 @@
 # by default. Local docker-compose targets the `dev` stage explicitly.
 
 # ---- deps + dev server (local) ----
-FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS dev
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS dev
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+COPY package.json bun.lock ./
+RUN --mount=type=cache,target=/root/.bun/install/cache,sharing=locked \
+    bun install --frozen-lockfile
 COPY . .
 EXPOSE 5173
-CMD ["npm", "run", "dev", "--", "--host"]
+CMD ["bun", "run", "dev", "--host"]
 
 # ---- production build ----
-FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS build
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS build
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+COPY package.json bun.lock ./
+RUN --mount=type=cache,target=/root/.bun/install/cache,sharing=locked \
+    bun install --frozen-lockfile
 COPY . .
 # Vite bakes env at BUILD time. Set VITE_API_URL to the backend's public URL
 # (Coolify: add it as a build variable on the frontend service). Empty = same-origin.
@@ -35,7 +37,7 @@ ENV VITE_AFFILIATE_PORTAL_URL=$VITE_AFFILIATE_PORTAL_URL
 # File that says which A/B tests are on (src/lib/experiments.js). Empty = none.
 ARG VITE_AB_FLAGS_URL=""
 ENV VITE_AB_FLAGS_URL=$VITE_AB_FLAGS_URL
-RUN npm run build
+RUN bun run build
 
 # ---- static serving (nginx) ----
 FROM nginx:alpine@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11 AS prod

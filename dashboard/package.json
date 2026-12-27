@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
+    "build": "bunx --bun vite build",
+    "lint": "bun lint --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
     "smoke": "bash scripts/smoke-app.sh"
   },

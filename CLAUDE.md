@@ -11,11 +11,11 @@ OpenShorts is an AI-powered vertical video generator that turns long YouTube vid
 ```bash
 docker compose up --build        # full stack: backend :8000 (FastAPI), frontend :5175 (Vite proxies the API)
 
-cd dashboard && npm install
-npm run dev                      # dev server with HMR (:5173)
-npm run build                    # production build (CI runs this)
-npm run lint                     # ESLint, --max-warnings 0
-npm run smoke                    # after build: opens #/app, #/login, #/ in headless Chrome (CI runs it; CHROME=... locally)
+cd dashboard && bun install       # Bun 1.5
+bun run dev                      # dev server with HMR (:5173)
+bun run build                    # production build (CI runs this)
+bun run lint                     # bun lint, reads eslint.config.js, --max-warnings 0
+bun run smoke                    # after build: opens #/app, #/login, #/ in headless Chrome (CI runs it; CHROME=... locally)
 
 pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8000
@@ -145,7 +145,7 @@ Ingest (yt-dlp or upload) → transcription (word timestamps) → scene detectio
 
 ## CI: a green pipeline closes the task, not the push
 
-- Before pushing, run locally what CI runs: `pytest tests/ -v` and `npm run build` (+ `npm run lint`) in `dashboard/`.
+- Before pushing, run locally what CI runs: `pytest tests/ -v` and `bun run build` (+ `bun run lint`) in `dashboard/`.
 - After every `git push`, wait for the commit's workflow and confirm it is green: `ci-wait` if available, or `gh run watch $(gh run list -c $(git rev-parse HEAD) -L1 --json databaseId -q ".[0].databaseId") --exit-status`.
 - If it is red: fix, push, check again. Never report the task as done with a red CI.
 - Every push to `main` redeploys the API; the dashboard app redeploys only when the push changes `dashboard/`. Batch small commits (tests, docs) with the next real change when possible.
