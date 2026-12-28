@@ -39,6 +39,7 @@ _LOCAL_EXACT = frozenset({
     ("GET", "/api/billing/invoices"),
     ("POST", "/api/billing/checkout"),
     ("POST", "/api/billing/portal"),
+    ("POST", "/api/billing/pay-invoice"),
 })
 # The remote worker's calls after its claim read and write only the job
 # directory (remote_worker.py, file locks), as either container of a deploy
