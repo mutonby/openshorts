@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { apiJson } from '../lib/api';
 import { track } from '../lib/analytics';
 import { useBackFromStripe } from '../lib/backFromStripe';
+import { usePayOverdue } from '../lib/payOverdue';
 import ApiKeysCard from './ApiKeysCard';
 import McpConnectCard from './McpConnectCard';
 import DeleteAccountCard from './DeleteAccountCard';
@@ -26,6 +27,7 @@ const fmtDay = (iso) => (iso ? new Date(iso).toLocaleDateString('en-US', { month
 export default function AccountPage() {
   const { me, refreshMe, logout, plan, minutes, balance } = useAuth();
   const [busy, setBusy] = useState(false);
+  const { pay, paying } = usePayOverdue();
   // `busy` disables the billing buttons only after a re-render; this ref stops
   // a double click in the same tick (a restart or a top-up charges the card).
   const inFlightRef = useRef(false);
@@ -224,15 +226,15 @@ export default function AccountPage() {
             fixes it — this is the whole reason the account reads as free. */}
         {PAYMENT_ISSUE_STATES.includes(me.status) && (
           <div className="mb-4 rounded-card border border-warn/40 bg-warn/5 p-3 text-sm text-ink2">
-            <b className="text-ink">We couldn't charge your card.</b>{' '}
+            <b className="text-ink">Your last payment didn't go through.</b>{' '}
             {me.status === 'incomplete'
-              ? 'Your payment was never completed, so the plan never started.'
-              : 'Your plan is paused and you\'re on free minutes until it goes through.'}{' '}
-            <button onClick={openPortal} disabled={busy}
+              ? 'It was never completed, so the plan never started.'
+              : 'Your plan is paused and you\'re on free minutes until it does.'}{' '}
+            <button onClick={me.status === 'paused' ? openPortal : pay} disabled={busy || paying}
                     className="underline underline-offset-2 hover:text-ink">
-              Update your card
+              {me.status === 'paused' ? 'Update your card' : 'Pay the pending invoice'}
             </button>{' '}
-            and it resumes right away.
+            to get your plan's minutes.
           </div>
         )}
 
