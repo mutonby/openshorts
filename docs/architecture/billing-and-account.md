@@ -205,6 +205,13 @@ Stripe customer portal, so this flow is the only way to cancel;
 the account page). The webhook alert for a portal cancel stays for cancels made
 from the Stripe Dashboard.
 
+A renewal whose charge failed (`past_due`, `unpaid`) shows `BillingNotice.jsx` on
+every screen and a line on the account page. Both open
+`POST /api/billing/pay-invoice`: Stripe's payment page for the open invoice, or
+the portal when there is none. The portal alone is not a way to pay: a card saved
+there becomes the customer's default, but it does not settle the open invoice and
+the subscription's own payment method goes before it.
+
 For `PAUSE_REASONS` (not using it, one-off project) the last step first offers
 a month on hold (`POST /api/billing/pause`, monthly live plans, once per
 subscription). It sets Stripe `pause_collection` (`behavior: void`,

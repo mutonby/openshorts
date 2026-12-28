@@ -185,10 +185,11 @@ async def create_checkout(body: CheckoutRequest, request: Request):
         blocked = await _blocking_sub_status(user.id)
         if blocked in ("past_due", "unpaid"):
             # Their card failed. Telling them "you already have a plan" is both
-            # false (they get no minutes) and a dead end — point at the portal.
+            # false (they get no minutes) and a dead end: point at the notice
+            # that opens the unpaid invoice (/api/billing/pay-invoice).
             raise HTTPException(status_code=409, detail=(
                 "Your last payment didn't go through, so we can't start a new plan "
-                "yet. Update your card under Manage billing and it resumes right away."))
+                "yet. Pay the pending invoice from your account page and your plan resumes."))
         if blocked == config.ON_HOLD:
             raise HTTPException(status_code=409, detail=(
                 "Your plan is paused. Restart it from your account page "
@@ -309,6 +310,40 @@ async def create_portal(request: Request):
         customer=customer_id, return_url=f"{settings.frontend_url}/#/account",
     ))
     return {"url": session.url}
+
+
+def _open_invoice_url(sub_obj) -> str | None:
+    """Stripe's payment page for the subscription's unpaid invoice, if it has one."""
+    invoice = sub_obj.get("latest_invoice")
+    if not invoice or isinstance(invoice, str) or invoice.get("status") != "open":
+        return None
+    return invoice.get("hosted_invoice_url")
+
+
+@router.post("/api/billing/pay-invoice")
+async def pay_invoice(request: Request):
+    """Where to pay a renewal that failed: ``{"url", "kind"}``.
+
+    ``invoice`` is Stripe's page for that invoice, payable with any card; paying
+    it brings the plan back through the ``invoice.paid`` webhook. The portal only
+    stores a card for later charges, so it is the answer (``portal``) just when
+    there is no open invoice. Reads from Stripe, charges nothing itself."""
+    user = await get_session_user_required(request, "API keys cannot manage billing. Sign in to the dashboard.")
+    async with database.session() as session:
+        sub = (await session.execute(
+            select(Subscription).where(Subscription.user_id == user.id)
+        )).scalar_one_or_none()
+    if sub and sub.status in ("past_due", "unpaid", "incomplete"):
+        _init_stripe()
+        try:
+            url = _open_invoice_url(await asyncio.to_thread(lambda: stripe.Subscription.retrieve(
+                sub.stripe_subscription_id, expand=["latest_invoice"])))
+        except stripe.StripeError as exc:
+            print(f"[billing] open invoice not read: {type(exc).__name__}", flush=True)
+            url = None
+        if url:
+            return {"url": url, "kind": "invoice"}
+    return {**await create_portal(request), "kind": "portal"}
 
 
 # --------------------------------------------------------------------------- #
