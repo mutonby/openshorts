@@ -1,4 +1,14 @@
 {
- "experiments": {},
+ "experiments": {
+  "avisar-antes-de-subir-de-que-hace-falta-8d27": {
+   "allocation": 1.0,
+   "metric": "first_clips",
+   "salt": "3b2248bb0ca1",
+   "share": 0.5,
+   "status": "running",
+   "surface": "subir-video",
+   "until": 1798790450
+  }
+ },
  "version": 1
 }
