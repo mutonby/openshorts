@@ -48,6 +48,9 @@ import { firstTouchProps } from './attribution';
 //   - ClipDownloaded     — one clip saved (`surface`: results | library;
 //                          `clip_index`, `score`)
 //   - ProjectReopened    — a past project opened again from the library
+//   - frontend_critical_error — an uncaught browser error (lib/errorTracking.js)
+//   - dom_translation_guard_hit — page translation moved a node React was
+//                          about to touch (lib/domTranslationGuard.js)
 // What people do to a clip on the server (edit tools, social post, the zip of
 // every clip) is reported by the API itself: cloud/usage_events.py.
 // The Started → Redirected → Subscribed chain is what separates "never reached

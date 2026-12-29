@@ -824,6 +824,11 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
         setPosting(true);
         setPostResult(null);
+        const trackPostFailed = (message) => track('SocialPostFailed', { props: {
+            platforms: selectedPlatforms.join(','),
+            // Without the links and addresses a platform's answer may carry.
+            reason: message.replace(/https?:\/\/\S+|\S+@\S+/g, '…').slice(0, 160),
+        } });
 
         try {
             const payload = {
@@ -879,7 +884,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                 const failMsg = `Failed on ${outcome.failed.join('; ')}`;
                 const needsReconnect = /reconnect|expired|oauth|token|unauthorized|re-?auth/i.test(failMsg);
                 setPostResult({ success: false, msg: failMsg, needsReconnect });
-                track('SocialPostFailed', { props: { platforms: selectedPlatforms.join(',') } });
+                trackPostFailed(failMsg);
             } else {
                 setPostResult({ success: true, msg: (outcome.done ? "Posted successfully!" : "Still publishing: check your accounts in a few minutes.") + freeLeft });
                 setTimeout(() => {
@@ -897,6 +902,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
             const msg = String(e?.message || 'Unknown error');
             const needsReconnect = e?.status === 409 || /reconnect|expired|oauth|token|not connected|re-?auth/i.test(msg);
             setPostResult({ success: false, msg: needsReconnect ? msg : `Failed: ${msg}`, needsReconnect });
+            trackPostFailed(msg);
         } finally {
             setPosting(false);
         }

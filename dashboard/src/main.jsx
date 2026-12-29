@@ -14,6 +14,9 @@ import { track } from './lib/analytics'
 import { applyConsent } from './lib/consent'
 import { loadExperiments } from './lib/experiments'
 import CookieBanner from './components/CookieBanner'
+import ErrorBoundary from './components/ErrorBoundary'
+import { installDomTranslationGuard } from './lib/domTranslationGuard'
+import { installErrorTracking } from './lib/errorTracking'
 
 const App = lazy(() => import('./App.jsx'))
 const Legal = lazy(() => import('./Legal.jsx'))
@@ -152,6 +155,10 @@ function Root() {
   return <Landing onLaunchApp={handleLaunchApp} />;
 }
 
+const send = (event, props) => track(event, { props });
+installErrorTracking(send);
+installDomTranslationGuard(send);
+
 // Before React mounts: AuthContext rewrites the URL on auth redirects, which
 // would destroy the referrer and any UTM params we still need to read.
 captureAttribution();
@@ -166,11 +173,13 @@ applyConsent();
 // would see version A turn into B. The static page stays up meanwhile.
 loadExperiments().then(() => createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <AuthProvider>
-      <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm lowercase">loading…</div>}>
-        <Root />
-      </Suspense>
-      <CookieBanner />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <Suspense fallback={<div className="min-h-screen bg-paper flex items-center justify-center text-muted text-sm lowercase">loading…</div>}>
+          <Root />
+        </Suspense>
+        <CookieBanner />
+      </AuthProvider>
+    </ErrorBoundary>
   </StrictMode>,
 ))
