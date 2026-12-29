@@ -179,18 +179,20 @@ const ytClipFaq = [
   { q: 'Do I need to download the YouTube video first?', a: 'No. Paste the link and OpenShorts fetches the video itself, so there is no downloader or converter step. Only for private or members-only videos do you download the file from YouTube Studio and upload it instead.' },
   { q: 'Can it auto clip every new video on my channel?', a: `Yes, with Autopilot on a paid plan (from $${CLOUD.lowPrice}/month). It checks your connected channel about once an hour and clips each new video on its own: only videos published after you switch it on, at most one a day, up to the minute cap you set. With autopublish on, it schedules the best clips one a day.` },
   { q: 'How is it different from Opus Clip or Vizard?', a: `All three take a YouTube link and return vertical clips. Opus Clip and Vizard are closed cloud products with free plans of 60 credits a month (checked ${longDate(COMPETITORS['opus-clip'].checked)}); OpenShorts is open source and can be self-hosted, and its hosted plans are billed monthly from $${CLOUD.lowPrice}. Vizard has the more complete hand-editing timeline, and Opus Clip the larger caption-style library.` },
+  { q: 'What is a YouTube clipper?', a: 'A YouTube clipper is a tool, or a person, that takes the best moments of a long video and turns them into short clips. OpenShorts is the tool kind: it makes vertical clips with captions from a long video.' },
+  { q: 'How do you become a YouTube clipper?', a: 'Pick a type of video you know well, such as podcasts, interviews or streams. Get permission from the creator before you use their videos. Choose moments that make sense on their own, start each clip at the interesting part, and check the captions before you post.' },
+  { q: 'What makes a good clip from a long YouTube video?', a: 'A good clip has one clear idea, a strong first line and an ending that does not feel cut off. Someone who has never seen the full video should still understand it.' },
 ]
 
 const youtubeClipMaker = () => common('/platforms/youtube', {
-  // "clip a youtube video" and "youtube clipper" outweigh "youtube clip maker"
-  // (which the H1 keeps); 58 characters with the brand.
-  title: 'YouTube Clipper: Clip a YouTube Video With AI | OpenShorts',
-  description: `Clip a YouTube video from its link: AI picks the 15-60 s moments, reframes them to 9:16 and adds captions. First video free up to ${FIRST_VIDEO_MINUTES} min, watermarked.`,
-  h1: 'YouTube clip maker: clip a YouTube video from its link',
+  // "youtube clipper" outweighs "youtube clip maker"; 58 characters with the brand.
+  title: 'YouTube Clipper: Turn Long Videos into Shorts | OpenShorts',
+  description: 'OpenShorts is a YouTube clipper that turns long videos into short vertical clips with captions, for YouTube Shorts, TikTok and Reels.',
+  h1: 'YouTube clipper for turning long videos into Shorts',
   breadcrumb: [{ name: 'Platforms', path: '/platforms' }, { name: 'YouTube clip maker' }],
   // Autopilot section added when /auto-clip was folded in here (Dec 2026).
   updated: '2026-12-01',
-  lede: `OpenShorts is an AI YouTube clip maker: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. ${ANSWER_PRICE}`,
+  lede: `OpenShorts is a YouTube clipper for creators and small teams. Give it a long video and it makes short vertical clips with captions, for YouTube Shorts, TikTok and Reels. You can use the Cloud version in your browser or run the open source version on your own server. ${ANSWER_PRICE}`,
   tool: { entry: 'tool-paste-link', html: widget('https://www.youtube.com/watch?v=...', 'YouTube video link') },
   cta: {
     label: 'Clip a video',
@@ -354,6 +356,7 @@ creators' moments do it with the creator's permission, often through a
 clipping programme the creator runs, or at the risk of strikes.</p>
 
 ${faqBlock(ytClipFaq)}
+<p><a href="/how-to/clip-a-youtube-video">See how to clip a YouTube video step by step.</a></p>
 
 ${sources([
   '<a href="https://support.google.com/youtube/answer/10332730" rel="noopener">YouTube Help: Create and share clips</a> (clips are 5 to 60 seconds and play from the original video), checked 28 October 2026.',
