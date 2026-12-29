@@ -75,12 +75,15 @@ done
 
 # A page whose code cannot load must end on the error screen, not blank and not
 # reloading for ever.
+# Another port and profile: stopping npx can leave its server alive on the first one.
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
+PORT=$((PORT + 1))
+BASE="http://127.0.0.1:${PORT}"
 cp -R dist "$WORK/broken"
 rm "$WORK"/broken/assets/App-*.js
 serve --outDir "$WORK/broken"
 "$CHROME" --headless=new --no-sandbox --disable-gpu --no-first-run \
-  --user-data-dir="$WORK/profile" --virtual-time-budget=20000 \
+  --user-data-dir="$WORK/profile-broken" --virtual-time-budget=20000 \
   --dump-dom "$BASE/#/app" > "$WORK/dom.html" 2>/dev/null || true
 if grep -qF 'Something went wrong' "$WORK/dom.html"; then
   echo "smoke: error screen ok"
