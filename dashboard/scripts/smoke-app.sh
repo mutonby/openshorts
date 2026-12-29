@@ -23,13 +23,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-npx vite preview --host 127.0.0.1 --port "$PORT" --strictPort > "$WORK/server.log" 2>&1 &
-SERVER=$!
-for _ in $(seq 1 60); do
-  curl -fs -o /dev/null "$BASE/" && break
-  sleep 0.5
-done
-curl -fs -o /dev/null "$BASE/" || { echo "smoke: preview server did not start" >&2; cat "$WORK/server.log" >&2; exit 2; }
+serve() {
+  npx vite preview --host 127.0.0.1 --port "$PORT" --strictPort "$@" > "$WORK/server.log" 2>&1 &
+  SERVER=$!
+  for _ in $(seq 1 60); do
+    curl -fs -o /dev/null "$BASE/" && break
+    sleep 0.5
+  done
+  curl -fs -o /dev/null "$BASE/" || { echo "smoke: preview server did not start" >&2; cat "$WORK/server.log" >&2; exit 2; }
+}
+serve
 
 # route | text the rendered page must contain (case-insensitive)
 CHECKS=(
@@ -69,4 +72,19 @@ PY
   fi
   if [ "$bad" = 0 ]; then echo "smoke: $route ok (${#text} chars)"; else failed=1; fi
 done
+
+# A page whose code cannot load must end on the error screen, not blank and not
+# reloading for ever.
+kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
+cp -R dist "$WORK/broken"
+rm "$WORK"/broken/assets/App-*.js
+serve --outDir "$WORK/broken"
+"$CHROME" --headless=new --no-sandbox --disable-gpu --no-first-run \
+  --user-data-dir="$WORK/profile" --virtual-time-budget=20000 \
+  --dump-dom "$BASE/#/app" > "$WORK/dom.html" 2>/dev/null || true
+if grep -qF 'Something went wrong' "$WORK/dom.html"; then
+  echo "smoke: error screen ok"
+else
+  echo "smoke: a missing chunk does not show the error screen"; failed=1
+fi
 exit "$failed"
