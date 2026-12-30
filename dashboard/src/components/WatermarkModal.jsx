@@ -13,7 +13,7 @@ const getAmount = (e) => e?.amount ?? e?.unit_amount ?? 0;
 const fmt = (amount, currency) => new Intl.NumberFormat('en-US', {
   style: 'currency',
   currency: (currency || 'usd').toUpperCase(),
-  maximumFractionDigits: 0,
+  minimumFractionDigits: 0, maximumFractionDigits: 0,
 }).format((amount || 0) / 100);
 
 // eslint-disable-next-line react-refresh/only-export-components

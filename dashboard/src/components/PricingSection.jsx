@@ -33,7 +33,7 @@ const pricingSource = () => {
 };
 
 const fmt = (amount, currency) =>
-  new Intl.NumberFormat('en-US', { style: 'currency', currency: (currency || 'usd').toUpperCase(), maximumFractionDigits: 0 }).format((amount || 0) / 100);
+  new Intl.NumberFormat('en-US', { style: 'currency', currency: (currency || 'usd').toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 0 }).format((amount || 0) / 100);
 
 // Free tier + 3 paid tiers with monthly/annual toggle + one-off minute pack.
 export default function PricingSection({ onRequireLogin }) {

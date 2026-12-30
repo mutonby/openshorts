@@ -322,7 +322,7 @@ export default function AccountPage() {
                 className="border border-rule hover:border-brass rounded-card p-4 text-left transition-colors disabled:opacity-50">
                 <div className="text-ink font-medium">+{t.minutes} min</div>
                 <div className="readout mt-1">
-                  {new Intl.NumberFormat('en-US', { style: 'currency', currency: (t.currency || 'usd').toUpperCase(), maximumFractionDigits: 0 }).format(getAmount(t) / 100)}
+                  {new Intl.NumberFormat('en-US', { style: 'currency', currency: (t.currency || 'usd').toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(getAmount(t) / 100)}
                 </div>
               </button>
             ))}

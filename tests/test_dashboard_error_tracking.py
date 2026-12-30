@@ -151,3 +151,27 @@ console.log(JSON.stringify([untouched, p.childNodes.map((n) => n.name), font.chi
     assert children == ["b", "a", "font", "new"]
     assert left_in_font == 0
     assert sent == [["dom_translation_guard_hit", {"method": "insertBefore", "url": "https://app.test/x", "lang": "en"}]]
+
+
+def test_browser_compat_fills_in_blocked_storage_and_missing_segmenter():
+    out = _node("""
+delete Intl.Segmenter;
+const m = await load('browserCompat.js');
+const blocked = {};
+for (const name of ['localStorage', 'sessionStorage'])
+  Object.defineProperty(blocked, name, { configurable: true, get() { throw new Error('Access is denied'); } });
+m.installBrowserCompat(blocked);
+blocked.localStorage.setItem('a', 1);
+const working = { localStorage: { getItem: () => null }, sessionStorage: { getItem: () => null } };
+const before = working.localStorage;
+m.installBrowserCompat(working);
+const split = (granularity) => [...new Intl.Segmenter('en', { granularity }).segment('hi 👋 yo')].map((s) => [s.segment, s.index]);
+console.log(JSON.stringify({
+  a: blocked.localStorage.getItem('a'), missing: blocked.localStorage.getItem('b'), other: blocked.sessionStorage.length,
+  kept: working.localStorage === before, words: split('word'), graphemes: split('grapheme').length,
+}));
+""")
+    assert out == {
+        "a": "1", "missing": None, "other": 0, "kept": True,
+        "words": [["hi", 0], [" ", 2], ["👋", 3], [" ", 5], ["yo", 6]], "graphemes": 7,
+    }

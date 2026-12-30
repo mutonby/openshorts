@@ -26,7 +26,7 @@ export default function LoginModal({ onClose, queued = false }) {
     if (!picked?.amount) return '';
     try {
       const money = new Intl.NumberFormat('en-US', {
-        style: 'currency', currency: (picked.currency || 'usd').toUpperCase(), maximumFractionDigits: 0,
+        style: 'currency', currency: (picked.currency || 'usd').toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 0,
       }).format(picked.amount / 100);
       return ` (${money}/${picked.interval === 'year' ? 'yr' : 'mo'})`;
     } catch (_) { return ''; }
