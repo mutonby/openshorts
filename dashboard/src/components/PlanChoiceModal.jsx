@@ -9,7 +9,7 @@ import SegmentedControl from './ui/SegmentedControl';
 const PLAN_ORDER = ['starter', 'creator', 'pro'];
 const FREE_MINUTES = 20;
 const getAmount = (e) => e?.amount ?? e?.unit_amount ?? 0;
-const fmt = (a, c) => new Intl.NumberFormat('en-US', { style: 'currency', currency: (c || 'usd').toUpperCase(), maximumFractionDigits: 0 }).format((a || 0) / 100);
+const fmt = (a, c) => new Intl.NumberFormat('en-US', { style: 'currency', currency: (c || 'usd').toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 0 }).format((a || 0) / 100);
 
 // Welcome popup after sign-up, instead of dumping the user on the pricing page.
 // Free is the default (any Google or permanent-email account qualifies), paid

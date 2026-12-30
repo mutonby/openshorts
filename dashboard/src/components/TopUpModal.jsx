@@ -183,7 +183,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
   };
 
   const fmt = (a, c) => new Intl.NumberFormat('en-US', {
-    style: 'currency', currency: (c || 'usd').toUpperCase(), maximumFractionDigits: 0,
+    style: 'currency', currency: (c || 'usd').toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 0,
   }).format((a || 0) / 100);
 
   // A video longer than the minutes left. With under a minute left the 402
