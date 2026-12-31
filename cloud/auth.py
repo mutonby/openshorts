@@ -309,6 +309,9 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
     # Normalize (strip +tags / Gmail dots) so aliases can't mint extra accounts.
     async with database.session() as session:
         email = await email_policy.account_email(session, payload.email)
+        if email_policy.refuses_new_account(email) and (await session.execute(
+                select(User.id).where(User.email == email))).scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail=disposable_msg)
 
     if review_login_enabled() and email == _review_email():
         return {"ok": True, "password_required": True}

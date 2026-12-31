@@ -716,6 +716,39 @@ class TestBanBlocksAccess:
 
 
 @needs_db
+class TestThrowawayMailboxes:
+    """They open no account; one that already exists keeps signing in."""
+
+    def test_magic_link(self, clean, monkeypatch):
+        from cloud import auth, email_policy, emails
+        sent = []
+
+        async def send(to, *_a, **_kw):
+            sent.append(to)
+
+        async def deliverable(_email):
+            return email_policy.MX_OK
+        monkeypatch.setattr(emails, "send_magic_link_email", send)
+        monkeypatch.setattr(email_policy, "mx_verdict", deliverable)
+        _run(_seed("old@uqu.me"))
+        app = FastAPI()
+        app.include_router(auth.router)
+        c = TestClient(app)
+        r = c.post("/api/auth/magic-link", json={"email": "new@uqu.me"})
+        assert r.status_code == 400 and "permanent" in r.json()["detail"]
+        assert not sent
+        assert c.post("/api/auth/magic-link", json={"email": "old@uqu.me"}).status_code == 200
+        assert sent == ["old@uqu.me"]
+
+    def test_google(self, clean):
+        from cloud import oauth
+        uid = _run(_seed("old@uqu.me"))
+        assert str(_run(oauth._google_user("old@uqu.me", "g-old"))[0]) == str(uid)
+        with pytest.raises(oauth._Disposable):
+            _run(oauth._google_user("new@uqu.me", "g-new"))
+
+
+@needs_db
 class TestDeleteAccount:
     @pytest.fixture(autouse=True)
     def quiet(self, monkeypatch):
