@@ -41,11 +41,35 @@ def _load_list(path: str) -> set:
 
 _DISPOSABLE = _load_list(_DOMAINS_FILE)
 
+# The whole public list of throwaway domains (CC0):
+# https://github.com/disposable-email-domains/disposable-email-domains
+# Only for NEW accounts. ``is_disposable`` also decides the free minutes of
+# accounts that already exist, so the two lists stay apart.
+_SIGNUP_DISPOSABLE = _load_list(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "disposable_signup_domains.txt"))
+
+# They forward to a real mailbox: not throwaway, whatever a list says.
+_ALIAS_SERVICES = frozenset({
+    "simplelogin.com", "simplelogin.co", "simplelogin.fr", "slmail.me", "slmails.com", "aleeas.com",
+    "privaterelay.appleid.com", "duck.com", "mozmail.com", "relay.firefox.com",
+    "passmail.net", "passinbox.com", "addy.io", "anonaddy.com", "anonaddy.me",
+})
+
 
 def is_disposable(email: str) -> bool:
     """True if the address's domain is a known disposable/temp-mail provider."""
     domain = (email or "").rsplit("@", 1)[-1].strip().lower()
     return domain in _DISPOSABLE
+
+
+def refuses_new_account(email: str) -> bool:
+    """True if nobody may open an account with this address: its domain, or the
+    one it hangs from, is a throwaway one. Ask only when there is no account."""
+    labels = (email or "").rsplit("@", 1)[-1].strip().lower().rstrip(".").split(".")
+    suffixes = [".".join(labels[i:]) for i in range(len(labels) - 1)]
+    if any(s in _ALIAS_SERVICES for s in suffixes):
+        return False
+    return any(s in _DISPOSABLE or s in _SIGNUP_DISPOSABLE for s in suffixes)
 
 
 def normalize_email(email: str) -> str:

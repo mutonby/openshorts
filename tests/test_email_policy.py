@@ -266,3 +266,21 @@ class TestMxIpBlocklist:
     def test_new_farm_domains_blocked_by_name(self):
         assert ep.is_disposable("rekewar535@micropaste.com") is True
         assert ep.is_disposable("gegohef955@fulldiets.com") is True
+
+
+class TestNewAccounts:
+    """The long public list: only for addresses that have no account yet."""
+
+    @pytest.mark.parametrize("email", [
+        "a@uqu.me", "a@gmeenramy.com", "A@Mailinator.com", "a@x.mailinator.com"])
+    def test_throwaway_mailboxes_open_no_account(self, email):
+        assert ep.refuses_new_account(email)
+
+    @pytest.mark.parametrize("email", [
+        "a@gmail.com", "a@mycompany.io", "a@simplelogin.com", "a@privaterelay.appleid.com",
+        "a@duck.com", "a@mozmail.com", "a@com", "", None])
+    def test_real_mailboxes_and_alias_services_do(self, email):
+        assert not ep.refuses_new_account(email)
+
+    def test_it_does_not_touch_who_already_has_minutes(self):
+        assert not ep.is_disposable("a@uqu.me")

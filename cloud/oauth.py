@@ -119,6 +119,8 @@ async def google_callback(request: Request):
         user_id, user_email = await _google_user(email, google_sub)
     except _Suspended:
         return RedirectResponse(f"{settings.frontend_url}/#/auth/callback?error=suspended")
+    except _Disposable:
+        return RedirectResponse(f"{settings.frontend_url}/#/auth/callback?error=disposable")
     evidence.record_event(user_id=user_id, email=user_email, kind="login",
                           method="google", request=request)
 
@@ -136,6 +138,10 @@ class _Suspended(Exception):
     """The Google account maps to a banned account (cloud/support_ops.py)."""
 
 
+class _Disposable(Exception):
+    """A new account on a throwaway address: Google accounts can have one."""
+
+
 async def _google_user(email, google_sub):
     """Find (or create, or link) the account for a Google sign-in."""
     async with database.session() as session:
@@ -151,6 +157,8 @@ async def _google_user(email, google_sub):
                     select(User).where(User.email == email)
                 )).scalar_one_or_none()
                 if user is None:
+                    if email_policy.refuses_new_account(email):
+                        raise _Disposable()
                     from .account import free_plan_denial_for_signup
                     user = User(email=email, google_sub=google_sub, last_login_at=_now(),
                                 free_plan_denied=await free_plan_denial_for_signup(session, email))
