@@ -68,3 +68,10 @@ def _fresh_owner_cache():
     owner_cache.clear()
     yield
     owner_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _tests_sign_up_with_example_com(monkeypatch):
+    """Reserved domains can't open accounts in production; here they do."""
+    from cloud import email_policy
+    monkeypatch.setattr(email_policy, "REFUSE_RESERVED", False)

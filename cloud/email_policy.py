@@ -55,6 +55,11 @@ _ALIAS_SERVICES = frozenset({
     "passmail.net", "passinbox.com", "addy.io", "anonaddy.com", "anonaddy.me",
 })
 
+# Reserved for documentation and tests (RFC 2606, RFC 6761): nobody has a mailbox
+# there, so an account on one can never be reached.
+_RESERVED = frozenset({"example.com", "example.net", "example.org", "example", "test", "invalid", "localhost"})
+REFUSE_RESERVED = True  # the test suite turns it off: it signs up with example.com
+
 
 def is_disposable(email: str) -> bool:
     """True if the address's domain is a known disposable/temp-mail provider."""
@@ -69,6 +74,8 @@ def refuses_new_account(email: str) -> bool:
     suffixes = [".".join(labels[i:]) for i in range(len(labels) - 1)]
     if any(s in _ALIAS_SERVICES for s in suffixes):
         return False
+    if REFUSE_RESERVED and _RESERVED & {*suffixes, labels[-1]}:
+        return True
     return any(s in _DISPOSABLE or s in _SIGNUP_DISPOSABLE for s in suffixes)
 
 
