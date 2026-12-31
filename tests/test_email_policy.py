@@ -284,3 +284,12 @@ class TestNewAccounts:
 
     def test_it_does_not_touch_who_already_has_minutes(self):
         assert not ep.is_disposable("a@uqu.me")
+
+
+@pytest.mark.parametrize("email", ["a@example.com", "a@mail.example.org", "a@corp.test", "a@x.invalid"])
+def test_reserved_domains_open_no_account_in_production(email, monkeypatch):
+    from cloud import email_policy as m
+    assert not m.refuses_new_account(email)  # what the rest of the suite signs up with
+    monkeypatch.setattr(m, "REFUSE_RESERVED", True)
+    assert m.refuses_new_account(email)
+    assert not m.refuses_new_account("a@testing.com") and not m.refuses_new_account("a@example.com.co")
