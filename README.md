@@ -311,6 +311,15 @@ LLM_MODEL=qwen2.5:14b                                # any chat model that follo
 ```
 
 Works with Ollama, LM Studio, vLLM, llama.cpp server, LocalAI and OpenRouter.
+
+A hosted OpenAI-compatible gateway can stand in for a local server too. MartLLM,
+for instance, takes these three lines in `.env`:
+
+```bash
+LLM_BASE_URL=https://api.martllm.com/v1
+LLM_MODEL=deepseek/deepseek-v3.2
+LLM_API_KEY=your-martllm-key
+```
 The dashboard stops asking for a Gemini key when this is set. Two things to
 know:
 
