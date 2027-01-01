@@ -41,8 +41,12 @@ def _load_list(path: str) -> set:
 
 _DISPOSABLE = _load_list(_DOMAINS_FILE)
 
-# The whole public list of throwaway domains (CC0):
-# https://github.com/disposable-email-domains/disposable-email-domains
+# Public lists of throwaway domains, joined: all of
+# https://github.com/disposable-email-domains/disposable-email-domains (CC0), plus
+# what at least 3 of six name (that one, disposable/disposable-email-domains,
+# 7c/fakefilter, wesbos/burner-email-providers, FGRibreau/mailchecker and
+# groundcat/disposable-email-domain-list), without popular sites, public suffixes
+# or schools: they also carry real companies.
 # Only for NEW accounts. ``is_disposable`` also decides the free minutes of
 # accounts that already exist, so the two lists stay apart.
 _SIGNUP_DISPOSABLE = _load_list(os.path.join(
