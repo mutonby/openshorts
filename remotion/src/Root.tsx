@@ -5,7 +5,10 @@ import type { ShortVideoProps } from "./lib/types";
 import { shortVideoPropsSchema } from "./lib/types";
 
 const DEFAULT_PROPS: ShortVideoProps = {
-  videoUrl: "",
+  // Ships in remotion/public so Studio + CLI render can load it without any
+  // external dependency. Override per-render via input props (render-service)
+  // to point at the actual source clip.
+  videoUrl: "demo-clip.mp4",
   durationInFrames: 900, // 30s at 30fps
   fps: 30,
   width: 1080,
