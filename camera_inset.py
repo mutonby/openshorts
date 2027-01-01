@@ -22,6 +22,8 @@ import os
 
 from ffmpeg_utils import blurred_backdrop
 
+ENABLED = os.environ.get("CAMERA_INSET", "0") == "1"
+
 CORNER_MARGIN = 0.20   # a subject this far from an edge (as a fraction of the
                        # frame) still counts as anchored to it
 

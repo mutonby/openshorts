@@ -748,8 +748,9 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     # asking Gemini: offered as a fourth choice it answered "screencast" on all
     # five clips that had one, while camera_inset.detect finds all five with no
     # false positives. The box is fixed for the whole video, so it is found once.
+    run_inset = (not force_strategy and not passthrough and camera_inset.ENABLED)
     inset = None
-    if content_ranges and screencast_layout.ENABLED:
+    if (content_ranges and screencast_layout.ENABLED) or run_inset:
         try:
             inset = camera_inset.detect(input_video)
         except Exception as e:
@@ -762,9 +763,11 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     insets = {}
     wide_count = 0
     inset_count = 0
+    screen_handled = set()
     if content_ranges:
         for scene_idx, (plan, centre) in screencast_layout.detect_screencast_scenes(
                 input_video, scenes, strategies, content_ranges).items():
+            screen_handled.add(scene_idx)
             # An inset beats both screen plans: it is the only one that can show
             # the screen whole AND the person at a readable size. But only on
             # the scenes the camera is actually in: the box is found once per
@@ -798,6 +801,21 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
                 if not crop:
                     crop = _wide_crop(input_video, orig_w, orig_h, out_w, out_h,
                                       start_f, end_f, centre)
+                if crop:
+                    focus_crops[start_f] = crop
+    if run_inset:
+        for scene_idx, (start_f, end_f) in enumerate(scene_boundaries):
+            if scene_idx in screen_handled or strategies[scene_idx] in ('SPLIT', 'ALTERNATE'):
+                continue
+            if inset and camera_inset.present_in_scene(input_video, inset, start_f, end_f):
+                strategies[scene_idx] = 'INSET'
+                insets[start_f] = inset
+                inset_count += 1
+            elif strategies[scene_idx] == 'GENERAL':
+                strategies[scene_idx] = 'WIDE'
+                wide_count += 1
+                crop = _wide_crop(input_video, orig_w, orig_h, out_w, out_h,
+                                  start_f, end_f, None)
                 if crop:
                     focus_crops[start_f] = crop
     if screencasts:
