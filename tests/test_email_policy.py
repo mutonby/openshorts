@@ -293,3 +293,15 @@ def test_reserved_domains_open_no_account_in_production(email, monkeypatch):
     monkeypatch.setattr(m, "REFUSE_RESERVED", True)
     assert m.refuses_new_account(email)
     assert not m.refuses_new_account("a@testing.com") and not m.refuses_new_account("a@example.com.co")
+
+
+@pytest.mark.parametrize("email", ["a@tempinbox.xyz", "a@mail.tempinbox.xyz", "a@temp-mail.io", "a@tempm.com"])
+def test_domains_only_the_wider_list_has(email):
+    from cloud.email_policy import refuses_new_account
+    assert refuses_new_account(email)
+
+
+@pytest.mark.parametrize("email", ["a@gmail.com", "a@yandex.net", "a@compaq.com", "a@shop.ddns.net", "a@passinbox.com"])
+def test_real_mail_those_lists_also_carry_is_allowed(email):
+    from cloud.email_policy import refuses_new_account
+    assert not refuses_new_account(email)
