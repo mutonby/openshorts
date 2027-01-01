@@ -159,3 +159,50 @@ def test_ids_that_are_not_ids_never_reach_an_api_path():
         assert called == []
     finally:
         mcp_server._TOOL_IMPLS.pop("__probe", None)
+
+
+class TestTranslateTools:
+    def test_forwards_elevenlabs_key_header(self):
+        from types import SimpleNamespace
+        import mcp_server
+        req = SimpleNamespace(
+            headers={"Authorization": "Bearer osk_1", "X-ElevenLabs-Key": "el_secret", "X-Other": "ignored"},
+            app=None,
+        )
+        client = mcp_server._client(req)
+        try:
+            assert client.headers["authorization"] == "Bearer osk_1"
+            assert client.headers["x-elevenlabs-key"] == "el_secret"
+            assert "x-other" not in client.headers
+        finally:
+            asyncio.run(client.aclose())
+
+    def test_translate_and_languages_dispatch(self):
+        import json as _json
+        import httpx
+        from mcp_server import _tool_list_dub_languages, _tool_translate_clip
+
+        seen = []
+
+        def handler(req):
+            seen.append((req.method, req.url.path, req.read().decode()))
+            if req.url.path == "/api/translate/languages":
+                return httpx.Response(200, json={"languages": {"es": "Spanish"}})
+            return httpx.Response(200, json={"success": True, "new_video_url": "/videos/j/translated_es_c.mp4"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://api")
+        try:
+            langs, err = asyncio.run(_tool_list_dub_languages(client, {}))
+            assert not err and langs == {"languages": {"es": "Spanish"}}
+
+            out, err = asyncio.run(_tool_translate_clip(client, {
+                "job_id": "j", "clip_index": 0, "target_language": "es", "source_language": "en",
+            }))
+            assert not err
+            assert out["download_url"] == "/videos/j/translated_es_c.mp4"
+            assert seen[1][0] == "POST" and seen[1][1] == "/api/translate"
+            assert _json.loads(seen[1][2]) == {
+                "job_id": "j", "clip_index": 0, "target_language": "es", "source_language": "en",
+            }
+        finally:
+            asyncio.run(client.aclose())
