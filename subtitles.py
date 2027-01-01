@@ -165,6 +165,79 @@ def caption_offset_seconds():
         return 0.0
 
 
+# Devanagari -> Latin romanization for Hindi captions (issue #220): viewers
+# often want Hinglish ("Namaste, aap kaise hain?") instead of Devanagari or an
+# English translation. A small table is enough for caption text and avoids a
+# new dependency; non-Devanagari characters pass through unchanged.
+_DEVANAGARI_VOWELS = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+    "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au",
+}
+_DEVANAGARI_CONSONANTS = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+    "ष": "sh", "स": "s", "ह": "h", "क़": "q", "ख़": "kh",
+    "ग़": "gh", "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f",
+}
+_DEVANAGARI_MATRAS = {
+    "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri",
+    "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "ॅ": "e",
+}
+_DEVANAGARI_SIGNS = {"ं": "n", "ँ": "n", "ः": "h", "़": ""}
+
+
+def romanize_devanagari(text):
+    """Romanize Devanagari (Hindi) text to Latin, e.g. नमस्ते -> namaste.
+
+    The inherent "a" of a word-final consonant is dropped (आप -> aap, not
+    aapa), matching how Hinglish is normally written. Text without
+    Devanagari is returned unchanged.
+    """
+    if not text or not any("\u0900" <= ch <= "\u097f" for ch in text):
+        return text
+    out = []
+    chars = list(text)
+    for index, ch in enumerate(chars):
+        nxt = chars[index + 1] if index + 1 < len(chars) else ""
+        if ch in _DEVANAGARI_CONSONANTS:
+            out.append(_DEVANAGARI_CONSONANTS[ch])
+            if nxt == "्" or nxt in _DEVANAGARI_MATRAS:
+                continue  # virama/matra decides the vowel, handled next
+            # Inherent "a", dropped word-finally when the word already has a
+            # vowel sound before it (schwa deletion).
+            word_so_far = "".join(out)
+            if nxt and not nxt.isspace() or not any(
+                    v in word_so_far for v in "aeiou"):
+                out.append("a")
+        elif ch in _DEVANAGARI_VOWELS:
+            out.append(_DEVANAGARI_VOWELS[ch])
+        elif ch in _DEVANAGARI_MATRAS:
+            out.append(_DEVANAGARI_MATRAS[ch])
+        elif ch in _DEVANAGARI_SIGNS:
+            out.append(_DEVANAGARI_SIGNS[ch])
+        elif ch == "्":
+            continue
+        elif "०" <= ch <= "९":
+            out.append(str(ord(ch) - ord("०")))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def caption_romanize_enabled():
+    """Opt-in Hinglish captions via CAPTION_ROMANIZE=1 (issue #220).
+
+    Default off keeps today's behaviour. Applied in ``_collect_word_blocks``
+    so burned-in captions and SRT/VTT downloads match.
+    """
+    return os.environ.get("CAPTION_ROMANIZE", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
                          fits=None):
     """
@@ -186,10 +259,13 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
     flat_words = merge_continuation_words(flat_words)
 
     offset = caption_offset_seconds()
+    romanize = caption_romanize_enabled()
     words = []
     for word_info in flat_words:
         if word_info.get('end', 0) > clip_start and word_info.get('start', 0) < clip_end:
             cleaned_word = _normalize_subtitle_word(word_info.get('word', ''))
+            if romanize:
+                cleaned_word = romanize_devanagari(cleaned_word)
             if not cleaned_word:
                 continue
             words.append({
