@@ -73,6 +73,34 @@ class CliJsonTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("Render failed", stderr.getvalue())
 
+    def test_subtitle_json_and_human_output(self):
+        payload = {"success": True, "new_video_url": "/videos/job1/sub_clip.mp4"}
+        stdout, _ = self.run_cli(
+            ["--json", "subtitle", "job1", "0", "--preset", "hormozi"],
+            [(200, payload)],
+        )
+        self.assertEqual(json.loads(stdout), payload)
+
+        stdout, _ = self.run_cli(
+            ["subtitle", "job1", "0", "--preset", "hormozi"],
+            [(200, payload)],
+        )
+        self.assertIn("/videos/job1/sub_clip.mp4", stdout)
+
+    def test_translate_sends_header_and_prints_new_video_url(self):
+        payload = {"success": True, "new_video_url": "/videos/job1/translated_es_clip.mp4"}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(cli, "_request", return_value=(200, payload)) as req, \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            cli.main(["translate", "job1", "0", "es", "--elevenlabs-key", "el_123"])
+        self.assertIn("/videos/job1/translated_es_clip.mp4", stdout.getvalue())
+        self.assertEqual(
+            req.call_args.kwargs["extra_headers"],
+            {"X-ElevenLabs-Key": "el_123"},
+        )
+        self.assertEqual(stderr.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
