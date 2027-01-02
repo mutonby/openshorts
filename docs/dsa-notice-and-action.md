@@ -8,7 +8,7 @@ then evidence that we knew what was required.
 
 ## What applies to us, and what does not
 
-TONVI TECH SL is a **hosting service** and a **micro enterprise**. That
+TONVI TECH, S.L.U. is a **hosting service** and a **micro enterprise**. That
 combination decides most of this, so check it before adding work:
 
 | Duty | Applies? |
