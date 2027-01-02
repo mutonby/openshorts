@@ -1140,6 +1140,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                     {onEditClip && (
                         <button
                             onClick={() => onEditClip(index)}
+                            title="Trim, extend, split or reorder the parts of the source video used in this clip."
                             className={QUIET_BTN}
                         >
                             <Scissors size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
@@ -1150,6 +1151,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
                     {onReframeClip && (
                         <button
                             onClick={() => onReframeClip(index)}
+                            title="Adjust the crop scene by scene when the automatic framing misses the subject."
                             className={QUIET_BTN}
                         >
                             <Crosshair size={16} className="text-muted group-hover:text-brass transition-colors shrink-0" />
@@ -1175,6 +1177,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
                     <button
                         onClick={handleAutoEdit}
+                        title="Let AI add edits such as zooms and effects to this clip."
                         disabled={isEditing}
                         className={QUIET_BTN}
                     >
@@ -1184,6 +1187,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
                     <button
                         onClick={() => setShowSubtitleModal(true)}
+                        title="Add captions and choose their style and position."
                         disabled={isSubtitling}
                         className={QUIET_BTN}
                     >
@@ -1193,6 +1197,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
                     <button
                         onClick={() => setShowHookModal(true)}
+                        title="Add or change the headline text shown over the video."
                         disabled={isHooking}
                         className={QUIET_BTN}
                     >
@@ -1202,6 +1207,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
                     <button
                         onClick={() => setShowTranslateModal(true)}
+                        title="Replace the speech with an AI voice in another language."
                         disabled={isTranslating}
                         className={QUIET_BTN}
                     >
@@ -1211,6 +1217,7 @@ export default function ResultCard({ clip, index, rank = null, jobId, durable, u
 
                     <button
                         onClick={() => setShowModal(true)}
+                        title="Publish or schedule this clip on social platforms."
                         className="btn-primary flex-col gap-1 py-2.5 sm:py-2 px-1 text-[11px] leading-none rounded-input whitespace-nowrap"
                     >
                         <Share2 size={16} className="shrink-0" /> post
