@@ -29,9 +29,8 @@ const PRIVACY_UPDATED = '2026-12-22'
 
 const TERMS_EN = `
 <h2>1. Who we are</h2>
-<p>OpenShorts Cloud (openshorts.app) is operated by TONVI TECH SL, a company
-incorporated in Spain, CIF B-19780394, with registered address at Calle Puerta
-del Mar 18, 5th floor, 29005 Málaga, Spain ("OpenShorts", "we", "us"). You can
+<p>OpenShorts Cloud (openshorts.app) is operated by TONVI TECH, S.L.U., a company
+incorporated in Spain, CIF B-19780394, with registered address at Paseo de Reding 43, 1.º izquierda, 29016 Málaga, Spain ("OpenShorts", "we", "us"). You can
 reach us at <a href="mailto:info@openshorts.app">info@openshorts.app</a>. These Terms of Service ("Terms") govern your
 use of the hosted service at openshorts.app.</p>
 <p>The open-source edition of OpenShorts that you can download and run on your
@@ -313,9 +312,8 @@ are fixed in days.</p>
 
 const TERMS_ES = `
 <h2>1. Quiénes somos</h2>
-<p>OpenShorts Cloud (openshorts.app) es un servicio prestado por TONVI TECH SL,
-sociedad española con CIF B-19780394 y domicilio en Calle Puerta del Mar 18,
-5ª planta, 29005 Málaga, España ("OpenShorts", "nosotros"). Puedes escribirnos
+<p>OpenShorts Cloud (openshorts.app) es un servicio prestado por TONVI TECH, S.L.U.,
+sociedad española con CIF B-19780394 y domicilio en Paseo de Reding 43, 1.º izquierda, 29016 Málaga, España ("OpenShorts", "nosotros"). Puedes escribirnos
 a <a href="mailto:info@openshorts.app">info@openshorts.app</a>. Estos Términos de Servicio ("Términos") regulan el uso
 del servicio alojado en openshorts.app.</p>
 <p>La edición de código abierto de OpenShorts que puedes descargar y ejecutar
@@ -613,8 +611,7 @@ se resuelven en días.</p>
 
 const PRIVACY_EN = `
 <h2>1. Who is responsible</h2>
-<p>The data controller is TONVI TECH SL (CIF B-19780394), Calle Puerta del Mar
-18, 5th floor, 29005 Málaga, Spain — the company behind OpenShorts
+<p>The data controller is TONVI TECH, S.L.U. (CIF B-19780394), Paseo de Reding 43, 1.º izquierda, 29016 Málaga, Spain — the company behind OpenShorts
 (openshorts.app). For anything about your data, write to <a href="mailto:info@openshorts.app">info@openshorts.app</a>.
 This policy is also available in <a href="/privacidad">Spanish</a>; for
 residents of Spain, the Spanish version prevails in case of discrepancy.</p>
@@ -755,10 +752,10 @@ through a commercial proxy. It sees the URL of the video and carries its
 bytes; it receives no account data of yours.</li>
 <li><strong>Upload-Post</strong> — publishing to social accounts you connect,
 only on your instruction, and the custodian of the platform tokens those
-connections produce. Operated by TONVI TECH SL under this same policy.</li>
+connections produce. Operated by TONVI TECH, S.L.U. under this same policy.</li>
 <li><strong>Aikount</strong> — our own invoicing system, which issues the
 Spanish legal invoice for your payment and therefore receives your billing
-name, address and email from Stripe. Operated by TONVI TECH SL, servers in
+name, address and email from Stripe. Operated by TONVI TECH, S.L.U., servers in
 Germany.</li>
 <li><strong>OpenPanel</strong> — first-party audience measurement, exempt
 from prior consent (section 3). The instance is ours and runs on our own servers in Germany;
@@ -889,8 +886,7 @@ reflects the current version.</p>
 
 const PRIVACY_ES = `
 <h2>1. Responsable del tratamiento</h2>
-<p>El responsable es TONVI TECH SL (CIF B-19780394), Calle Puerta del Mar 18,
-5ª planta, 29005 Málaga, España — la empresa detrás de OpenShorts
+<p>El responsable es TONVI TECH, S.L.U. (CIF B-19780394), Paseo de Reding 43, 1.º izquierda, 29016 Málaga, España — la empresa detrás de OpenShorts
 (openshorts.app). Para cualquier cuestión sobre tus datos, escribe a
 <a href="mailto:info@openshorts.app">info@openshorts.app</a>. Esta política está también disponible en
 <a href="/privacy">inglés</a>; para residentes en España prevalece la versión
@@ -1041,11 +1037,11 @@ descarga se enruta por un proxy comercial. Ve la URL del vídeo y transporta
 sus bytes; no recibe ningún dato de tu cuenta.</li>
 <li><strong>Upload-Post</strong> — publicación en las cuentas sociales que
 conectes, solo siguiendo tu instrucción, y custodio de los tokens de
-plataforma que esas conexiones generan. Operado por TONVI TECH SL bajo esta
+plataforma que esas conexiones generan. Operado por TONVI TECH, S.L.U. bajo esta
 misma política.</li>
 <li><strong>Aikount</strong> — nuestro propio sistema de facturación, que
 emite la factura legal española de tu pago y por tanto recibe de Stripe tu
-nombre fiscal, dirección y email. Operado por TONVI TECH SL, servidores en
+nombre fiscal, dirección y email. Operado por TONVI TECH, S.L.U., servidores en
 Alemania.</li>
 <li><strong>OpenPanel</strong> — medición de audiencia propia, exenta de
 consentimiento previo (apartado 3). La instancia es nuestra y funciona en nuestros propios
@@ -1187,10 +1183,10 @@ const LEGAL_EN = `
 <p>In compliance with Article 10 of Spanish Law 34/2002 (LSSI-CE), the owner of
 openshorts.app is:</p>
 <ul>
-<li><strong>Company:</strong> TONVI TECH SL</li>
+<li><strong>Company:</strong> TONVI TECH, S.L.U.</li>
 <li><strong>Tax ID (CIF):</strong> B-19780394</li>
-<li><strong>Registered address:</strong> Calle Puerta del Mar 18, 5th floor,
-29005 Málaga, Spain</li>
+<li><strong>Registered address:</strong> Paseo de Reding 43, 1.º izquierda,
+29016 Málaga, Spain</li>
 <li><strong>Contact:</strong> <a href="mailto:info@openshorts.app">info@openshorts.app</a> (general and legal notices)
 and <a href="mailto:info@openshorts.app">info@openshorts.app</a> (data protection)</li>
 </ul>
@@ -1206,11 +1202,11 @@ displayed at checkout before you pay.</p>
 <h2>Intellectual property</h2>
 <p>The OpenShorts source code is available under the MIT License in its public
 repository. The openshorts.app site, its branding and its content are property
-of TONVI TECH SL or its licensors. Videos and clips processed through the
+of TONVI TECH, S.L.U. or its licensors. Videos and clips processed through the
 service belong to their respective owners.</p>
 
 <h2>Responsibility</h2>
-<p>TONVI TECH SL acts as a hosting and processing provider for content
+<p>TONVI TECH, S.L.U. acts as a hosting and processing provider for content
 submitted by its users, within the liability regime of Articles 14–17 LSSI-CE
 and Regulation (EU) 2022/2065 (DSA). Notices about allegedly unlawful content
 can be sent to <a href="mailto:info@openshorts.app">info@openshorts.app</a>, which is our single point of contact for
@@ -1228,9 +1224,9 @@ const LEGAL_ES = `
 <p>En cumplimiento del artículo 10 de la Ley 34/2002 (LSSI-CE), el titular de
 openshorts.app es:</p>
 <ul>
-<li><strong>Denominación social:</strong> TONVI TECH SL</li>
+<li><strong>Denominación social:</strong> TONVI TECH, S.L.U.</li>
 <li><strong>CIF:</strong> B-19780394</li>
-<li><strong>Domicilio:</strong> Calle Puerta del Mar 18, 5ª planta, 29005
+<li><strong>Domicilio:</strong> Paseo de Reding 43, 1.º izquierda, 29016
 Málaga, España</li>
 <li><strong>Contacto:</strong> <a href="mailto:info@openshorts.app">info@openshorts.app</a> (general y avisos legales)
 y <a href="mailto:info@openshorts.app">info@openshorts.app</a> (protección de datos)</li>
@@ -1247,11 +1243,11 @@ impuesto aplicable se muestra en el proceso de pago antes de pagar.</p>
 <h2>Propiedad intelectual</h2>
 <p>El código fuente de OpenShorts está disponible bajo Licencia MIT en su
 repositorio público. El sitio openshorts.app, su marca y sus contenidos son
-propiedad de TONVI TECH SL o de sus licenciantes. Los vídeos y clips
+propiedad de TONVI TECH, S.L.U. o de sus licenciantes. Los vídeos y clips
 procesados a través del servicio pertenecen a sus respectivos titulares.</p>
 
 <h2>Responsabilidad</h2>
-<p>TONVI TECH SL actúa como prestador de servicios de alojamiento y
+<p>TONVI TECH, S.L.U. actúa como prestador de servicios de alojamiento y
 procesamiento del contenido remitido por sus usuarios, dentro del régimen de
 responsabilidad de los artículos 14 a 17 de la LSSI-CE y del Reglamento (UE)
 2022/2065 (DSA). Los avisos sobre contenido presuntamente ilícito pueden
@@ -1322,8 +1318,7 @@ agent and lists what section 512(c)(3) requires the notification to contain.</p>
 <p><a href="mailto:info@openshorts.app">info@openshorts.app</a> is our single point of contact for users (Article 12
 DSA) and for Member State authorities, the Commission and the European Board
 for Digital Services (Article 11 DSA). We accept communications in Spanish and
-in English. The service is operated by TONVI TECH SL, CIF B-19780394, Calle
-Puerta del Mar 18, 5th floor, 29005 Málaga, Spain.</p>
+in English. The service is operated by TONVI TECH, S.L.U., CIF B-19780394, Paseo de Reding 43, 1.º izquierda, 29016 Málaga, Spain.</p>
 `
 
 const REPORT_ES = `
@@ -1389,7 +1384,7 @@ designado y detalla lo que la sección 512(c)(3) exige que contenga.</p>
 (artículo 12 de la DSA) y para las autoridades de los Estados miembros, la
 Comisión y la Junta Europea de Servicios Digitales (artículo 11 de la DSA).
 Aceptamos comunicaciones en español y en inglés. El servicio lo opera TONVI
-TECH SL, CIF B-19780394, Calle Puerta del Mar 18, 5ª planta, 29005 Málaga,
+TECH, S.L.U., CIF B-19780394, Paseo de Reding 43, 1.º izquierda, 29016 Málaga,
 España.</p>
 `
 
@@ -1533,13 +1528,13 @@ export function legalPages() {
       path: '/legal-notice',
       title: 'Legal Notice | OpenShorts',
       description:
-        'Legal identification of the operator of openshorts.app (TONVI TECH SL, Spain) as required by Spanish Law 34/2002 (LSSI-CE).',
+        'Legal identification of the operator of openshorts.app (TONVI TECH, S.L.U., Spain) as required by Spanish Law 34/2002 (LSSI-CE).',
       h1: 'Legal Notice',
       breadcrumb: [{ name: 'Legal Notice' }],
       published: PUBLISHED,
       updated: PUBLISHED,
       tldr: [
-        'openshorts.app is operated by TONVI TECH SL, CIF B-19780394, Calle Puerta del Mar 18, 29005 Málaga, Spain — contact <a href="mailto:info@openshorts.app">info@openshorts.app</a>.',
+        'openshorts.app is operated by TONVI TECH, S.L.U., CIF B-19780394, Paseo de Reding 43, 1.º izquierda, 29016 Málaga, Spain — contact <a href="mailto:info@openshorts.app">info@openshorts.app</a>.',
       ],
       body: LEGAL_EN,
     },
@@ -1581,14 +1576,14 @@ export function legalPages() {
       path: '/aviso-legal',
       title: 'Aviso Legal | OpenShorts',
       description:
-        'Identificación legal del titular de openshorts.app (TONVI TECH SL, España) conforme al artículo 10 de la Ley 34/2002 (LSSI-CE).',
+        'Identificación legal del titular de openshorts.app (TONVI TECH, S.L.U., España) conforme al artículo 10 de la Ley 34/2002 (LSSI-CE).',
       h1: 'Aviso Legal',
       breadcrumb: [{ name: 'Aviso Legal' }],
       published: PUBLISHED,
       updated: PUBLISHED,
       lang: 'es',
       tldr: [
-        'openshorts.app es un servicio de TONVI TECH SL, CIF B-19780394, Calle Puerta del Mar 18, 29005 Málaga, España — contacto <a href="mailto:info@openshorts.app">info@openshorts.app</a>.',
+        'openshorts.app es un servicio de TONVI TECH, S.L.U., CIF B-19780394, Paseo de Reding 43, 1.º izquierda, 29016 Málaga, España — contacto <a href="mailto:info@openshorts.app">info@openshorts.app</a>.',
       ],
       body: LEGAL_ES,
     },

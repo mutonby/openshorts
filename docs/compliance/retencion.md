@@ -1,6 +1,6 @@
 # Plazos de conservación reales
 
-**OpenShorts Cloud (openshorts.app) · TONVI TECH SL, B-19780394 · versión de 17 de noviembre de 2026**
+**OpenShorts Cloud (openshorts.app) · TONVI TECH, S.L.U., B-19780394 · versión de 17 de noviembre de 2026**
 
 Esta tabla es la versión larga del apartado 5 de la
 [política de privacidad](https://www.openshorts.app/privacidad). Cada fila

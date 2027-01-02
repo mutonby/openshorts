@@ -1,11 +1,11 @@
 # Subencargados de tratamiento — OpenShorts Cloud
 
-**Responsable:** TONVI TECH SL · NIF B-19780394 · Calle Puerta del Mar 18, 5º,
-29005 Málaga (España) · info@openshorts.app · info@openshorts.app
+**Responsable:** TONVI TECH, S.L.U. · NIF B-19780394 · Paseo de Reding 43, 1.º izquierda,
+29016 Málaga (España) · info@openshorts.app · info@openshorts.app
 **Versión:** 4 de septiembre de 2026 · **Anterior:** — (primera versión)
 
 Lista nominal de todos los terceros que tratan datos personales por cuenta de
-TONVI TECH SL al prestar OpenShorts Cloud, con qué recibe cada uno, dónde está
+TONVI TECH, S.L.U. al prestar OpenShorts Cloud, con qué recibe cada uno, dónde está
 y qué garantiza la transferencia cuando sale del EEE (arts. 28 y 44-49 RGPD).
 Es la versión de referencia del apartado 4 de la
 [política de privacidad](https://www.openshorts.app/privacidad).
@@ -39,15 +39,15 @@ puede pedirlo en info@openshorts.app.
 | Proveedor | Entidad y país | Qué recibe | Garantía | DPA |
 |---|---|---|---|---|
 | **Stripe** | Stripe Payments Europe Ltd. (Irlanda) / Stripe, Inc. (EE. UU.) | Email, nombre y dirección fiscal, datos de tarjeta (nunca pasan por nuestros servidores), historial de pagos | DPF + CCT | Incluido en el Stripe Services Agreement |
-| **Aikount** (sistema propio de facturación) | TONVI TECH SL — servidores en Alemania | `stripe_customer_id`, nombre fiscal, email y dirección importados de Stripe para emitir la factura legal española | Dentro del EEE; **mismo responsable**, no es un tercero | Sistema interno |
+| **Aikount** (sistema propio de facturación) | TONVI TECH, S.L.U. — servidores en Alemania | `stripe_customer_id`, nombre fiscal, email y dirección importados de Stripe para emitir la factura legal española | Dentro del EEE; **mismo responsable**, no es un tercero | Sistema interno |
 | **Namecheap Private Email** | Namecheap, Inc. — EE. UU. | Dirección de email y contenido de los mensajes de servicio | **Sin certificación DPF conocida → CCT obligatorias** | Pendiente de firma/archivo |
 
 ## 4. Distribución y analítica
 
 | Proveedor | Entidad y país | Qué recibe | Garantía | DPA |
 |---|---|---|---|---|
-| **Upload-Post** | TONVI TECH SL | Publicación en las redes que el usuario conecta; **custodia los tokens OAuth** de TikTok/YouTube/Instagram (OpenShorts no almacena ninguno, solo el nombre de perfil) | Mismo responsable | Sistema interno — su política debe cubrir esta custodia |
-| **OpenPanel** (instancia propia) | TONVI TECH SL — servidores en Alemania | Eventos de uso con el uuid de la cuenta como `profileId`. **Nunca el email** (retirado del `identify` del navegador el 4-sep-2026). Solo tras consentimiento | Dentro del EEE; script servido desde el propio dominio | Sistema interno |
+| **Upload-Post** | TONVI TECH, S.L.U. | Publicación en las redes que el usuario conecta; **custodia los tokens OAuth** de TikTok/YouTube/Instagram (OpenShorts no almacena ninguno, solo el nombre de perfil) | Mismo responsable | Sistema interno — su política debe cubrir esta custodia |
+| **OpenPanel** (instancia propia) | TONVI TECH, S.L.U. — servidores en Alemania | Eventos de uso con el uuid de la cuenta como `profileId`. **Nunca el email** (retirado del `identify` del navegador el 4-sep-2026). Solo tras consentimiento | Dentro del EEE; script servido desde el propio dominio | Sistema interno |
 | **Google (iniciar sesión con Google)** | Google Ireland Ltd. / Google LLC | Solo el ámbito `openid email profile`: dirección e identificador de cuenta | DPF + CCT | Google Terms |
 
 ## 5. Descarga de vídeo (proxies)
